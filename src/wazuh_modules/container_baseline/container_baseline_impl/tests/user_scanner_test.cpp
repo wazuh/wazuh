@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+using wazuh::container_baseline::ReadProblems;
 using wazuh::container_baseline::GroupBaselineRow;
 using wazuh::container_baseline::ParseGroupLine;
 using wazuh::container_baseline::ParsePasswdLine;
@@ -137,12 +138,16 @@ TEST(ParseGroupLine, RejectsNonNumericGid)
 
 TEST(ScanContainerUsers, MissingRootfsYieldsEmpty)
 {
-    EXPECT_TRUE(wazuh::container_baseline::ScanContainerUsers(-1).empty());
+    ReadProblems problems;
+    EXPECT_TRUE(wazuh::container_baseline::ScanContainerUsers("/proc/-1/root", problems).empty());
+    EXPECT_FALSE(problems.failed);
 }
 
 TEST(ScanContainerGroups, MissingRootfsYieldsEmpty)
 {
-    EXPECT_TRUE(wazuh::container_baseline::ScanContainerGroups(-1).empty());
+    ReadProblems problems;
+    EXPECT_TRUE(wazuh::container_baseline::ScanContainerGroups("/proc/-1/root", problems).empty());
+    EXPECT_FALSE(problems.failed);
 }
 
 // Groups out of gid order and a duplicated gid, as the host's syscollector reports them.
@@ -174,6 +179,24 @@ TEST(ResolveAccountMemberships, AGroupListsItsPrimaryUsersSortedAndOnce)
 
     EXPECT_EQ(groups[0].members, (std::vector<std::string>{"a", "b", "c"}));
     EXPECT_EQ(users[1].groups, (std::vector<std::string>{"g"}));
+}
+
+TEST(ResolveAccountMemberships, UsersGroupsPastTheLimitAreLeftEmpty)
+{
+    // 1,000 users in a group whose name is 100 KB: 100 MB of group lists.
+    std::vector<UserBaselineRow> users(1000);
+    for (std::size_t i = 0; i < users.size(); ++i)
+    {
+        users[i].name = "u" + std::to_string(i);
+        users[i].gid  = 10;
+    }
+    const std::string group = std::string(100000, 'g') + ":x:10:";
+    auto groups = Groups({group.c_str()});
+
+    EXPECT_FALSE(ResolveAccountMemberships(users, groups));
+    for (const auto& user : users) EXPECT_TRUE(user.groups.empty());
+    ASSERT_EQ(groups.size(), 1u);
+    EXPECT_EQ(groups[0].members.size(), 1000u);
 }
 
 TEST(ResolveAccountMemberships, APrimaryGidWithNoGroupIsLeftOut)

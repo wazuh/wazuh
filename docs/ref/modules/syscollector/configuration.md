@@ -244,8 +244,9 @@ database while it writes it (dpkg and apt, apk, and rpm with dnf, yum and
 microdnf), and the container is refreshed as soon as the process that took the
 lock exits: for apt, `apt-get` itself rather than the `dpkg` runs it starts.
 Each transaction is read once it is complete and its changes are
-reported right away, including each install in a script that runs several in
-a row, and a process that keeps a lock open holds back no other install.
+reported right away, and a process that keeps a lock open holds back no other
+install. A script that runs several installs in a row can have some of them read
+together, as described below.
 Read-only queries (`dpkg -l`, `rpm -q`, `apk info`) take no lock and cause no
 refresh. The new inventory state reaches the indexer on the next
 synchronization cycle.
@@ -302,6 +303,11 @@ rewrites its command line without running a new program (a PostgreSQL backend
 showing its current query), and one that a process outside the container moves
 into it without running a new program, are read at the `interval`.
 
+However often a container changes, at least 2 seconds pass between the end of
+one of these refreshes and its next one, and the changes made meanwhile are read
+by that next one. A container that keeps rewriting a large package database is
+therefore not read without pause. Other containers do not wait for it.
+
 A change to a container's CPU or memory limit, which the runtime makes on the
 host (`docker update --cpus` or `--memory`, or an in-place resize of a
 Kubernetes pod once the node has applied it), re-reads that container within
@@ -316,6 +322,50 @@ the next `interval` pass. A service that an init system inside the container
 starts in a cgroup of its own, such as a systemd unit, is watched once the
 Container Instances module reports that cgroup; what it changes before then is
 read at the `interval`.
+
+A container's files are read up to a size: 4 MiB for `/etc/passwd` and
+`/etc/group`, 64 KiB for `os-release`, 1 MiB for a systemd unit or a file under
+`/var/lib/dpkg/status.d`, 32 MiB for the dpkg and apk databases and 512 MiB for
+an rpm database with its write-ahead log. A file over its limit, or one that is
+not a regular file, such as a named pipe or a device, is treated as if the
+container did not have it. These limits apply too:
+
+- A container with more than 100,000 users, groups or packages is reported with
+  none of them.
+- When the group lists of a container's users add up to more than 64 MiB, its
+  users are reported without groups.
+- A container whose rpm database has a record over 32 MiB, or more than 32 MiB of
+  package data, is reported without packages.
+- A directory with more than 4096 entries is not read, and neither are the files
+  under `/var/lib/dpkg/status.d` past a total of 32 MiB.
+
+All of these are logged:
+
+```
+WARNING: Container inventory: left out data of <table> of container <id>: a file is not of the expected type, or the data is over a limit.
+```
+
+A systemd unit over its limit or that is not a regular file, such as a masked
+one, is reported without its description and executable, and is not logged. When
+the agent itself cannot read a file, for example because the disk is full, or an
+rpm database is inconsistent or, for sqlite, takes more than 30 seconds to read,
+the rows already stored are kept and this is logged:
+
+```
+WARNING: Container inventory: could not read the files behind <table> of container <id>; its stored rows are kept.
+```
+
+Both are logged as warnings at most once a day for each container and table, and
+as debug messages otherwise.
+
+Symbolic links inside a container are followed within its own file system. This
+needs the `openat2` system call, available since Linux 5.6. On a kernel without
+it, an absolute symbolic link is followed on the host instead, so the content of
+the host's file can be reported for the container.
+
+FIM does not resolve the paths it monitors in containers this way: when a
+directory in the middle of a monitored path is an absolute link, FIM can report
+files of the host.
 
 Images without a package manager, which list their packages under
 `/var/lib/dpkg/status.d`, are inventoried but not watched: nothing inside such a

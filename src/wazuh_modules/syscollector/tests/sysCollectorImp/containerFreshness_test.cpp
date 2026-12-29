@@ -12,6 +12,8 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <csignal>
 #include <set>
 
 #include <unistd.h>
@@ -123,6 +125,33 @@ TEST(ContainerFreshnessStartTimeTest, ARunningProcessHasAStartTimeAndAMissingOne
     ASSERT_TRUE(self);
     EXPECT_EQ(processStartTime(static_cast<int>(::getpid())), self) << "stable while it runs";
     EXPECT_FALSE(processStartTime(-1));
+#else
+    GTEST_SKIP() << "/proc is Linux-only";
+#endif
+}
+
+TEST(ContainerFreshnessStartTimeTest, AProcessExitingDuringTheReadIsGone)
+{
+#if defined(__linux__)
+    // Children are reaped at once, so some exit between the open and the read.
+    const auto previous = ::signal(SIGCHLD, SIG_IGN);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds {300};
+
+    while (std::chrono::steady_clock::now() < end)
+    {
+        const auto pid = ::fork();
+        ASSERT_NE(pid, -1);
+
+        if (pid == 0)
+        {
+            ::_exit(0);
+        }
+
+        // Throwing fails the test.
+        while (processStartTime(pid)) {}
+    }
+
+    ::signal(SIGCHLD, previous);
 #else
     GTEST_SKIP() << "/proc is Linux-only";
 #endif
@@ -430,6 +459,47 @@ TEST(ContainerFreshnessAccountWaitTest, AnEventAfterTheWaitArmsANewOne)
     holders.fileChanged("a", ALL, at(3));
     EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(4)).empty());
     EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5)), dueFor({"a"}));
+}
+
+TEST(ContainerFreshnessReadGapTest, AContainerIsHeldFromItsReadUntilTheGapAfterItEnds)
+{
+    LockHolders holders;
+    Processes processes;
+    holders.setReadGap(std::chrono::seconds {2});
+
+    holders.markChanged("a", ALL);
+    ASSERT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, T0), dueFor({"a"})) << "the first is immediate";
+
+    // A long read, during which the container changes again.
+    holders.markChanged("a", ALL);
+    holders.markChanged("b", ALL);
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(10)), dueFor({"b"})) << "others do not wait";
+    EXPECT_FALSE(holders.nextDeadline()) << "nothing to wake for until the read ends";
+
+    EXPECT_TRUE(holders.readFinished(dueFor({"a"}), at(20)));
+    EXPECT_EQ(holders.nextDeadline(), at(22));
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(21.9)).empty());
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(22)), dueFor({"a"}));
+    EXPECT_FALSE(holders.readFinished(dueFor({"a"}), at(23))) << "nothing changed since";
+}
+
+TEST(ContainerFreshnessReadGapTest, AHeldInstallAndProcessChangeAreReadTogetherAfterTheGap)
+{
+    LockHolders holders;
+    Processes processes;
+    holders.setReadGap(std::chrono::seconds {2});
+    holders.setProcessTimes(std::chrono::seconds {0}, std::chrono::seconds {0});
+
+    holders.markChanged("a", ALL);
+    ASSERT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, T0), dueFor({"a"}));
+    holders.note("a", 10, std::nullopt);
+    holders.processStarted("a", 11, std::chrono::seconds {1}, "p", T0);
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5)).empty());
+
+    EXPECT_TRUE(holders.readFinished(dueFor({"a"}), at(6)));
+    EXPECT_EQ(holders.nextDeadline(), at(8));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(8)), dueFor({"a"}));
+    EXPECT_FALSE(holders.nextDeadline());
 }
 
 TEST(ContainerFreshnessAccountWaitTest, AChangeDuringAnInstallIsReadWithoutWaitingForIt)

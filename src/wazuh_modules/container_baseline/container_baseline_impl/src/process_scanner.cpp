@@ -95,15 +95,10 @@ std::vector<std::string> ReadCmdline(pid_t pid)
     std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
     if (!f) return args;
 
-    std::string blob((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    size_t start = 0;
-    for (size_t i = 0; i < blob.size(); ++i) {
-        if (blob[i] == '\0') {
-            if (i > start) args.push_back(blob.substr(start, i - start));
-            start = i + 1;
-        }
+    // Not a stream iterator, which throws when the process exits after the open.
+    for (std::string arg; std::getline(f, arg, '\0');) {
+        if (!arg.empty()) args.push_back(arg);
     }
-    if (start < blob.size()) args.push_back(blob.substr(start));
     return args;
 }
 

@@ -276,6 +276,12 @@ class EXPORTED DBSyncTxn
         virtual void getDeletedRows(ResultCallbackData callbackData);
 
         /**
+         * @brief Keeps the rows this transaction does not synchronize, which closing it deletes otherwise.
+         *
+         */
+        void keepUnsyncedRows();
+
+        /**
          * @brief Get current dbsync transaction handle in the instance.
          *
          * @return TXN_HANDLE to be used in all internal calls.

@@ -48,7 +48,9 @@ std::string ReadProcCgroupPath(const std::string& pid)
     std::ifstream f("/proc/" + pid + "/cgroup");
     if (!f) return {};
 
-    std::string contents((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    // Not a stream iterator, which throws when the process exits after the open.
+    std::string contents;
+    std::getline(f, contents, '\0');
     return SelectCgroupPathFromProcCgroup(contents);
 }
 

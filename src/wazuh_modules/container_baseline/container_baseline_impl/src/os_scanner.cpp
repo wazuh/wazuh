@@ -1,8 +1,10 @@
 #include "os_scanner.hpp"
 
+#include "container_file.hpp"
+
 #include <sys/utsname.h>
 
-#include <fstream>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 
@@ -55,16 +57,21 @@ bool ParseOsReleaseLine(std::string_view line, std::string& key, std::string& va
     return true;
 }
 
-std::vector<OsBaselineRow> ScanContainerOs(pid_t pid)
+std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProblems& problems)
 {
     std::vector<OsBaselineRow> out;
-    const std::string rootfs = "/proc/" + std::to_string(pid) + "/root";
+    std::string content;
 
     // os-release(5) precedence: /etc/os-release, then /usr/lib/os-release.
-    std::ifstream file{rootfs + "/etc/os-release"};
-    if (!file) file = std::ifstream{rootfs + "/usr/lib/os-release"};
-    if (!file) return out; // scratch image — nothing to report.
+    auto state = ReadContainerFile(rootfs, "/etc/os-release", MAX_OS_RELEASE_BYTES, content);
+    if (state == FileState::Absent)
+    {
+        state = ReadContainerFile(rootfs, "/usr/lib/os-release", MAX_OS_RELEASE_BYTES, content);
+    }
+    problems.note(state);
+    if (state != FileState::Ok) return out;
 
+    std::istringstream file{content};
     std::unordered_map<std::string, std::string> kv;
     std::string line, key, value;
     while (std::getline(file, line))

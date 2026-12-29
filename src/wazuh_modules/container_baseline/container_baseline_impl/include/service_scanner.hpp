@@ -1,8 +1,7 @@
 #pragma once
 
 #include "container_context.hpp"
-
-#include <sys/types.h>
+#include "container_file.hpp"
 
 #include <string>
 #include <vector>
@@ -34,10 +33,13 @@ struct ServiceBaselineRow : ContainerScoped
 /// each wins. Exposed for unit testing.
 void ParseUnitFile(const std::string& contents, std::string& description, std::string& executable);
 
-/// @brief Enumerate .service units from the container rootfs
-/// (/proc/<pid>/root/{etc,usr/lib,lib}/systemd/system). Static view: enablement
-/// comes from *.wants symlinks, runtime state is "unknown". A single-process
-/// image with no systemd tree yields an empty result, not an error.
-[[nodiscard]] std::vector<ServiceBaselineRow> ScanContainerServices(pid_t pid);
+/// @brief Enumerate .service units from the container whose root is `rootfs`
+/// ("/proc/<pid>/root"), in {etc,usr/lib,lib}/systemd/system. Static view:
+/// enablement comes from *.wants symlinks, runtime state is "unknown". A
+/// single-process image with no systemd tree yields an empty result, not an
+/// error. A unit that is not a readable unit file, such as a masked one (a link
+/// to /dev/null), is reported without description or executable, and is not a
+/// problem.
+[[nodiscard]] std::vector<ServiceBaselineRow> ScanContainerServices(const std::string& rootfs, ReadProblems& problems);
 
 } // namespace wazuh::container_baseline

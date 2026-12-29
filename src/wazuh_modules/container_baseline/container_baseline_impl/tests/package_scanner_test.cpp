@@ -1,19 +1,26 @@
+#include "container_file.hpp"
 #include "package_scanner.hpp"
 
+#include <db.h>
+#include <sqlite3.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+using wazuh::container_baseline::ReadProblems;
 using wazuh::container_baseline::DetectPackageDbs;
 using wazuh::container_baseline::PackageBaselineRow;
 using wazuh::container_baseline::PackageDbFormat;
 using wazuh::container_baseline::ParseApkBlock;
+using wazuh::container_baseline::ScanContainerPackages;
 
 TEST(ParseApkBlock, ParsesTypicalAlpineEntry)
 {
@@ -164,7 +171,286 @@ TEST_F(DetectPackageDbsTest, DetectsSysimageRpmLocation)
     EXPECT_EQ(found[0], PackageDbFormat::RpmSqlite);
 }
 
+TEST_F(DetectPackageDbsTest, AnUnusableDatabaseHidesTheOlderOne)
+{
+    Touch("/var/lib/rpm/Packages");
+    ASSERT_EQ(0, ::mkfifo((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), 0600));
+    const auto found = DetectPackageDbs(root_);
+    ASSERT_EQ(found.size(), 1u);
+    EXPECT_EQ(found[0], PackageDbFormat::RpmSqlite);
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+}
+
+TEST_F(DetectPackageDbsTest, ReadsDpkgAndStatusD)
+{
+    const std::string block = "Package: base-files\nVersion: 12\nArchitecture: amd64\n";
+    ReadProblems problems;
+
+    Touch("/var/lib/dpkg/status.d/base-files");
+    std::ofstream{root_ + "/var/lib/dpkg/status.d/base-files"} << block;
+    Touch("/var/lib/dpkg/status.d/base-files.md5sums");
+    auto rows = ScanContainerPackages(root_, problems);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].name, "base-files");
+
+    std::ofstream{root_ + "/var/lib/dpkg/status"} << block << "Status: install ok installed\n\n";
+    rows = ScanContainerPackages(root_, problems);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].version, "12");
+    EXPECT_FALSE(problems.failed);
+}
+
+// An RPM header blob: one tag (name), then its value.
+const std::string kBashHeader("\0\0\0\1\0\0\0\5\0\0\3\xe8\0\0\0\6\0\0\0\0\0\0\0\1bash\0", 29);
+
+TEST_F(DetectPackageDbsTest, ReadsRpmSqliteWithItsWal)
+{
+    // The row is only in the write-ahead log until the last connection closes.
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    sqlite3* db = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_open((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), &db));
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE Packages(hnum INTEGER PRIMARY KEY, blob BLOB);"
+                                      "INSERT INTO Packages(blob) VALUES (NULL);", nullptr, nullptr, nullptr));
+
+    sqlite3_stmt* insert = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(db, "INSERT INTO Packages(blob) VALUES (?);", -1, &insert, nullptr));
+    sqlite3_bind_blob(insert, 1, kBashHeader.data(), static_cast<int>(kBashHeader.size()), SQLITE_STATIC);
+    ASSERT_EQ(SQLITE_DONE, sqlite3_step(insert));
+    sqlite3_finalize(insert);
+
+    ReadProblems problems;
+    const auto rows = ScanContainerPackages(root_, problems);
+    sqlite3_close(db);
+
+    EXPECT_FALSE(problems.failed);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].name, "bash");
+}
+
+TEST_F(DetectPackageDbsTest, APackagesViewIsNotRead)
+{
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    sqlite3* db = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_open((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), &db));
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(db, "CREATE VIEW Packages(hnum, blob) AS WITH RECURSIVE r(n) AS "
+                                      "(SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n, zeroblob(64) FROM r;",
+                                      nullptr, nullptr, nullptr));
+    sqlite3_close(db);
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+    EXPECT_TRUE(problems.refused);
+}
+
+TEST_F(DetectPackageDbsTest, ALargeRpmSqliteRecordIsRefused)
+{
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    sqlite3* db = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_open((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), &db));
+    const auto sql = "CREATE TABLE Packages(hnum INTEGER PRIMARY KEY, blob BLOB NOT NULL);"
+                     "INSERT INTO Packages(blob) VALUES (zeroblob(" +
+                     std::to_string(wazuh::container_baseline::MAX_RPM_HEADER_BYTES + 1) + "));";
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr));
+    sqlite3_close(db);
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+    EXPECT_TRUE(problems.refused);
+}
+
+TEST_F(DetectPackageDbsTest, ADamagedRpmSqliteIsAFailedRead)
+{
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    std::ofstream{root_ + "/var/lib/rpm/rpmdb.sqlite"} << std::string(8192, 'x');
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_TRUE(problems.failed);
+    EXPECT_FALSE(problems.refused);
+}
+
+class RpmBdbTest : public DetectPackageDbsTest
+{
+protected:
+    void SetUp() override
+    {
+        DetectPackageDbsTest::SetUp();
+        path_ = root_ + "/var/lib/rpm/Packages";
+        std::filesystem::create_directories(root_ + "/var/lib/rpm");
+
+        DB* db = nullptr;
+        ASSERT_EQ(0, db_create(&db, nullptr, 0));
+        ASSERT_EQ(0, db->set_pagesize(db, 4096));
+        ASSERT_EQ(0, db->open(db, nullptr, path_.c_str(), nullptr, DB_HASH, DB_CREATE, 0600));
+
+        // rpm's metadata record, then one large enough to need overflow pages.
+        Put(db, 0, std::string(4, '\0'));
+        Put(db, 1, kBashHeader + std::string(10000, 'x'));
+        ASSERT_EQ(0, db->close(db, 0));
+    }
+
+    static void Put(DB* db, int id, std::string value)
+    {
+        DBT key {};
+        DBT data {};
+        key.data  = &id;
+        key.size  = sizeof(id);
+        data.data = value.data();
+        data.size = static_cast<u_int32_t>(value.size());
+        ASSERT_EQ(0, db->put(db, nullptr, &key, &data, 0));
+    }
+
+    /// Write a word at an offset of the file.
+    void Patch(std::streamoff offset, uint32_t word) const
+    {
+        std::fstream file{path_, std::ios::binary | std::ios::in | std::ios::out};
+        file.seekp(offset);
+        file.write(reinterpret_cast<const char*>(&word), sizeof(word));
+        ASSERT_TRUE(file.good());
+    }
+
+    /// Link every page of a type to itself, and optionally change its type.
+    void SelfLink(char type, bool empty, char newType) const
+    {
+        std::fstream file{path_, std::ios::binary | std::ios::in | std::ios::out};
+        const auto pages = static_cast<uint32_t>(std::filesystem::file_size(path_) / 4096);
+        int patched = 0;
+
+        for (uint32_t page = 1; page < pages; ++page)
+        {
+            char found = 0;
+            file.seekg(page * 4096 + 25);
+            file.get(found);
+            if (found != type) continue;
+
+            file.seekp(page * 4096 + 16);
+            file.write(reinterpret_cast<const char*>(&page), sizeof(page));
+            if (empty) file.write("\0\0", 2);
+            file.seekp(page * 4096 + 25);
+            file.put(newType);
+            ++patched;
+        }
+        ASSERT_GT(patched, 0);
+    }
+
+    std::string path_;
+};
+
+TEST_F(RpmBdbTest, ReadsPackages)
+{
+    ReadProblems problems;
+    const auto rows = ScanContainerPackages(root_, problems);
+    EXPECT_FALSE(problems.failed);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].name, "bash");
+}
+
+TEST_F(RpmBdbTest, PageCyclesAreNotFollowed)
+{
+    // From an empty hash page, one marked as unused or as metadata, and an overflow page.
+    for (const auto& [type, newType] : {std::pair<char, char>{13, 13}, {13, 0}, {13, 8}, {7, 7}})
+    {
+        SelfLink(type, type == 13, newType);
+        ReadProblems problems;
+        EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+        EXPECT_TRUE(problems.failed);
+        TearDown();
+        SetUp();
+    }
+}
+
+TEST_F(RpmBdbTest, ADatabaseThatDoesNotOpenIsAFailedRead)
+{
+    Patch(16, 99); // the format version.
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_TRUE(problems.failed);
+}
+
+TEST_F(RpmBdbTest, ARecordThatCannotBeReadIsNotTheEnd)
+{
+    // The large record's reference to its first overflow page: type 3, three
+    // unused bytes, the page and the length.
+    std::ifstream file{path_, std::ios::binary};
+    const std::string content{std::istreambuf_iterator<char>{file}, {}};
+    const uint32_t length = static_cast<uint32_t>(kBashHeader.size()) + 10000;
+    const auto at = content.find(std::string{reinterpret_cast<const char*>(&length), sizeof(length)});
+    ASSERT_NE(at, std::string::npos);
+    ASSERT_EQ(content[at - 8], 3);
+    Patch(static_cast<std::streamoff>(at) - 4, 0x00ffffff);
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_TRUE(problems.failed);
+}
+
+TEST_F(RpmBdbTest, ALargeRecordIsRefused)
+{
+    DB* db = nullptr;
+    ASSERT_EQ(0, db_create(&db, nullptr, 0));
+    ASSERT_EQ(0, db->open(db, nullptr, path_.c_str(), nullptr, DB_HASH, 0, 0600));
+    Put(db, 2, std::string(wazuh::container_baseline::MAX_RPM_HEADER_BYTES + 10000, 'x'));
+    ASSERT_EQ(0, db->close(db, 0));
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+    EXPECT_TRUE(problems.refused);
+}
+
+TEST_F(RpmBdbTest, TheDatabaseCopyIsAlwaysRemoved)
+{
+    const auto copies = []()
+    {
+        std::set<std::string> found;
+        for (const auto& entry : std::filesystem::directory_iterator{"/tmp"})
+        {
+            const auto name = entry.path().filename().string();
+            if (name.rfind("wazuh_cbaseline_rpmdb_", 0) == 0) found.insert(name);
+        }
+        return found;
+    };
+    const auto before = copies();
+
+    ReadProblems read;
+    EXPECT_EQ(ScanContainerPackages(root_, read).size(), 1u);
+    EXPECT_EQ(copies(), before);
+
+    ReadProblems failed;
+    Patch(16, 99); // the format version.
+    ScanContainerPackages(root_, failed);
+    EXPECT_TRUE(failed.failed);
+    EXPECT_EQ(copies(), before);
+
+    // Refused once the database is already copied.
+    ReadProblems refused;
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    ASSERT_EQ(0, ::mkfifo((root_ + "/var/lib/rpm/rpmdb.sqlite-wal").c_str(), 0600));
+    ScanContainerPackages(root_, refused);
+    EXPECT_TRUE(refused.refused);
+    EXPECT_EQ(copies(), before);
+}
+
+TEST_F(DetectPackageDbsTest, MorePackagesThanTheLimitAreReportedAsNone)
+{
+    Touch("/lib/apk/db/installed");
+    {
+        std::ofstream installed{root_ + "/lib/apk/db/installed"};
+        for (std::size_t i = 0; i <= wazuh::container_baseline::MAX_TABLE_ROWS; ++i) installed << "P:a\n\n";
+    }
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+}
+
 TEST(ScanContainerPackages, MissingRootfsYieldsEmpty)
 {
-    EXPECT_TRUE(wazuh::container_baseline::ScanContainerPackages(-1).empty());
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages("/proc/-1/root", problems).empty());
+    EXPECT_FALSE(problems.failed);
 }

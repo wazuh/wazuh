@@ -120,6 +120,15 @@ struct ContainerStatus
     /// missing CAP_SYS_ADMIN). Worth logging: interface/address rows are absent
     /// for an environmental reason, not because the container has none.
     bool netns_unreadable{false};
+
+    /// SCAN_* classes whose files the agent failed to read (an I/O error, a
+    /// full disk), so absent rows of theirs must not be read as deletion.
+    /// SCAN_ACCOUNTS in a FIM scan: rows lack their owner and group names.
+    unsigned unreadable_tables{0};
+
+    /// SCAN_* classes with data left out because of what the container holds:
+    /// an unexpected file type, or more than a limit.
+    unsigned refused_tables{0};
 };
 
 using ContainerStatusSink = std::function<void(const ContainerStatus&)>;

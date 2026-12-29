@@ -64,6 +64,19 @@ class ScanErrorLog final
             m_lastErrors.erase(task);
         }
 
+        /// @brief Forgets the errors of every task whose name starts with a prefix.
+        /// @param prefix Start of the names.
+        void forget(const std::string& prefix)
+        {
+            std::lock_guard<std::mutex> lock {m_mutex};
+            auto it {m_lastErrors.lower_bound(prefix)};
+
+            while (it != m_lastErrors.end() && it->first.compare(0, prefix.size(), prefix) == 0)
+            {
+                it = m_lastErrors.erase(it);
+            }
+        }
+
         /// @brief Forgets every logged error, so a restarted module logs them as errors again.
         void clear()
         {

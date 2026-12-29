@@ -1,8 +1,7 @@
 #pragma once
 
 #include "container_context.hpp"
-
-#include <sys/types.h>
+#include "container_file.hpp"
 
 #include <string>
 #include <string_view>
@@ -35,11 +34,11 @@ struct OsBaselineRow : ContainerScoped
 /// @return false for comments, blank lines, or lines without KEY=.
 [[nodiscard]] bool ParseOsReleaseLine(std::string_view line, std::string& key, std::string& value);
 
-/// @brief Read /proc/<pid>/root/etc/os-release (falling back to
-/// /usr/lib/os-release, the documented precedence) for a live PID inside the
-/// target container. A scratch image has neither file — empty result, not an
-/// error, same semantics as the other rootfs scanners.
+/// @brief Read /etc/os-release, or /usr/lib/os-release when it does not exist
+/// (the documented precedence), from the container whose root is `rootfs`
+/// ("/proc/<pid>/root"). A scratch image has neither file — empty result, not
+/// an error, same semantics as the other rootfs scanners.
 /// @return 0 or 1 rows.
-[[nodiscard]] std::vector<OsBaselineRow> ScanContainerOs(pid_t pid);
+[[nodiscard]] std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProblems& problems);
 
 } // namespace wazuh::container_baseline

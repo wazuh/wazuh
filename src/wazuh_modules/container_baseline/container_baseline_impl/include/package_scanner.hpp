@@ -1,8 +1,7 @@
 #pragma once
 
 #include "container_context.hpp"
-
-#include <sys/types.h>
+#include "container_file.hpp"
 
 #include <cstdint>
 #include <string>
@@ -44,6 +43,8 @@ enum class PackageDbFormat
 /// @brief Probe `rootfs` (a "/proc/<pid>/root"-style prefix) for known package
 /// databases. Order is fixed: dpkg, apk, rpm-sqlite, rpm-bdb; rpm-bdb is only
 /// reported when no rpmdb.sqlite exists (rpm ≥ 4.16 leaves both, sqlite wins).
+/// A database that exists but cannot be used still counts, so an older one
+/// next to it is not read in its place.
 [[nodiscard]] std::vector<PackageDbFormat> DetectPackageDbs(const std::string& rootfs);
 
 /// @brief Parse one apk "installed" block (blank-line-separated, one-letter
@@ -52,9 +53,8 @@ enum class PackageDbFormat
 /// @return false if the block has no P (name) line.
 [[nodiscard]] bool ParseApkBlock(const std::vector<std::string>& block, PackageBaselineRow& row);
 
-/// @brief Read every installed package from the container addressed by a live
-/// `pid`, via /proc/<pid>/root/<db path>, across all databases DetectPackageDbs()
-/// finds:
+/// @brief Read every installed package from the container whose root is
+/// `rootfs` ("/proc/<pid>/root"), across all databases DetectPackageDbs() finds:
 ///   - dpkg:       PackageLinuxHelper::parseDpkg() reused verbatim (sysinfo's
 ///                 getDpkgInfo() is equally reusable — it already takes the
 ///                 status-file path — but linking it drags the python-package
@@ -67,6 +67,8 @@ enum class PackageDbFormat
 ///                 matrix, which assumed no BDB parser existed) and the sqlite
 ///                 backend a local SqliteRpmDbWrapper over vendored sqlite3.
 ///   - apk:        local parser (no apk support exists anywhere in sysinfo).
-[[nodiscard]] std::vector<PackageBaselineRow> ScanContainerPackages(pid_t pid);
+/// More than MAX_TABLE_ROWS packages are reported as none, and so is an rpm
+/// database that returns more than one of the largest size can hold.
+[[nodiscard]] std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs, ReadProblems& problems);
 
 } // namespace wazuh::container_baseline

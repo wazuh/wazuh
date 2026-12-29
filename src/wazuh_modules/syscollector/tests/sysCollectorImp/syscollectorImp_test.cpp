@@ -8364,14 +8364,14 @@ TEST_F(SyscollectorImpTest, ForgettingContainerContextsRestoresFirstSync)
 {
     auto& module = Syscollector::instance();
     module.m_knownContainerIds.clear();
-    EXPECT_TRUE(module.m_knownContainerIds.insert("seen").second);
-    EXPECT_FALSE(module.m_knownContainerIds.insert("seen").second);
+    EXPECT_TRUE(module.m_knownContainerIds.emplace("seen", 0u).second);
+    EXPECT_FALSE(module.m_knownContainerIds.emplace("seen", 0u).second);
 
     module.forgetContainerContexts();
 
     // The baseline uses insertion's result to force a first sync quiet.
-    EXPECT_TRUE(module.m_knownContainerIds.insert("seen").second);
-    EXPECT_FALSE(module.m_knownContainerIds.insert("seen").second);
+    EXPECT_TRUE(module.m_knownContainerIds.emplace("seen", 0u).second);
+    EXPECT_FALSE(module.m_knownContainerIds.emplace("seen", 0u).second);
 }
 
 TEST_F(SyscollectorImpTest, FailedSweepsKeepContextAndBudgetUntilRetrySucceeds)
@@ -8858,6 +8858,8 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     std::map<std::string, bool> scanned = {{"a", true}, {"b", true}};
     bool available = true;
     bool partial = false;
+    unsigned unreadableTables = 0;
+    unsigned refusedTables = 0;
     containerListHook = [&](cb_container_id_sink_t sink, void* ctx)
     {
         if (!available)
@@ -8882,6 +8884,8 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
             outcome.partial = partial;
             outcome.netns_host_scoped = partial;
             outcome.netns_unreadable = partial;
+            outcome.unreadable_tables = unreadableTables;
+            outcome.refused_tables = refusedTables;
             status(&outcome, ctx);
         }
 
@@ -8923,6 +8927,34 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     partial = true;
     module.runContainerBaselinePass();
     EXPECT_EQ(flags().at("b"), 1) << "a partial scan still processes the observed rows";
+    events.clear();
+    scanned["b"] = false;
+    module.runContainerBaselinePass();
+    EXPECT_EQ(flags().count("b"), 1u) << "a partial scan keeps the rows it did not read";
+    EXPECT_TRUE(events.empty());
+    partial = false;
+    unreadableTables = CB_CLASS_PROCESSES;
+    module.runContainerBaselinePass();
+    EXPECT_EQ(flags().count("b"), 1u) << "a table that could not be read keeps its rows";
+    EXPECT_TRUE(events.empty());
+
+    auto log = module.m_logFunction;
+    std::vector<std::string> warnings;
+    module.m_logFunction = [&warnings](modules_log_level_t level, const std::string & message)
+    {
+        if (level == LOG_WARNING) warnings.push_back(message);
+    };
+    refusedTables = CB_CLASS_OS | CB_CLASS_PACKAGES;
+    module.runContainerBaselinePass();
+    refusedTables = 0;
+    module.runContainerBaselinePass();
+    refusedTables = CB_CLASS_OS;
+    module.runContainerBaselinePass();
+    refusedTables = 0;
+    module.m_logFunction = log;
+    EXPECT_EQ(warnings.size(), 2u) << "one per table, although it stopped and came back";
+    unreadableTables = 0;
+    scanned["b"] = true;
     module.m_paused = true;
     module.runContainerBaselinePass();
     module.m_paused = false;
@@ -9572,7 +9604,7 @@ TEST_F(SyscollectorImpTest, RefreshRequestsCoalesceAndSurviveAPassThatDidNotRun)
     module.requestContainerRefresh({});
     EXPECT_FALSE(module.m_refreshRequested.load());
 
-    module.restoreRefreshPending(taken);
+    module.finishRefresh(taken, false);
     EXPECT_TRUE(module.m_refreshRequested.load());
     EXPECT_EQ(module.takeRefreshPending(), taken);
 
@@ -9587,6 +9619,86 @@ TEST_F(SyscollectorImpTest, RefreshRequestsCoalesceAndSurviveAPassThatDidNotRun)
     EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"x", 1u}}));
 #else
     EXPECT_TRUE(module.takeRefreshPending().empty()) << "refreshes are Linux-only";
+#endif
+}
+
+// The first rows of a table are not news, even when an earlier walk could not
+// read them; the container's other tables report changes meanwhile.
+TEST_F(SyscollectorImpTest, ATableFirstReadOnALaterWalkIsSeededQuietly)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    int alerts = 0;
+    module.init(info, [&alerts](const std::string&)
+    {
+        ++alerts;
+    },
+    [](const std::string&, Operation_t, const std::string&, const std::string&, uint64_t) {},
+    logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+    module.m_notify = true;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    const auto walk = [&](const std::vector<std::string>& users, const std::vector<std::string>& packages, unsigned unreadable)
+    {
+        containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t status, void* ctx)
+        {
+            for (const auto& user : users)
+            {
+                sink("c1", USERS_TABLE, nlohmann::json {{"container_id", "c1"}, {"user_name", user}}.dump().c_str(), ctx);
+            }
+
+            for (const auto& name : packages)
+            {
+                const nlohmann::json row = {{"container_id", "c1"}, {"name", name}, {"version_", "1"},
+                    {"architecture", "amd64"}, {"type", "rpm"}, {"path", " "}
+                };
+                sink("c1", PACKAGES_TABLE, row.dump().c_str(), ctx);
+            }
+
+            cb_container_status_t outcome {};
+            outcome.container_id = "c1";
+            outcome.unreadable_tables = unreadable;
+            status(&outcome, ctx);
+            return 1;
+        };
+        alerts = 0;
+        module.runContainerBaselinePass();
+        return alerts;
+    };
+
+    EXPECT_EQ(walk({"root"}, {}, CB_CLASS_PACKAGES), 0) << "the first walk is quiet";
+    EXPECT_EQ(walk({"root", "eve"}, {}, CB_CLASS_PACKAGES), 1) << "the tables it read are not";
+    EXPECT_EQ(walk({"root", "eve"}, {"a", "b"}, 0), 0) << "packages are read for the first time";
+    EXPECT_EQ(walk({"root", "eve"}, {"a", "b", "c"}, 0), 1);
+
+    module.destroy();
+    module.m_notify = false;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
 #endif
 }
 
@@ -9906,6 +10018,8 @@ TEST_F(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersEx
     const auto info = std::make_shared<MockSysInfo>();
     EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
     auto& module = Syscollector::instance();
+    // No pass runs here to end the requests taken.
+    module.m_freshnessReadGap = std::chrono::seconds{0};
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
                 false, false, false, false, true, false, false, false, false, false, false, false, false, false,
                 true, 0);
@@ -9979,6 +10093,7 @@ TEST_F(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersEx
 
     module.destroy();
     module.m_processStartTime = processStartTime;
+    module.m_freshnessReadGap = std::chrono::seconds{2};
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_admissionKnown = false;
@@ -10085,6 +10200,8 @@ TEST_F(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds)
     EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
     auto& module = Syscollector::instance();
     module.m_freshnessFileWait = std::chrono::milliseconds{100};
+    // No pass runs here to end the requests taken.
+    module.m_freshnessReadGap = std::chrono::seconds{0};
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
                 false, false, false, false, true, false, false, false, false, false, true, false, false, false,
                 true, 0);
@@ -10128,6 +10245,7 @@ TEST_F(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds)
 
     module.destroy();
     module.m_processStartTime = processStartTime;
+    module.m_freshnessReadGap = std::chrono::seconds{2};
     module.m_freshnessFileWait = std::chrono::seconds{2};
 #else
     GTEST_SKIP() << "Container freshness is Linux-only";
@@ -10179,6 +10297,8 @@ TEST_F(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime)
     EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
     auto& module = Syscollector::instance();
     module.m_freshnessFileWait = std::chrono::milliseconds{50};
+    // No pass runs here to end the requests taken.
+    module.m_freshnessReadGap = std::chrono::seconds{0};
     // Processes only: enough for container freshness.
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
                 false, false, false, false, false, false, false, true, false, false, false, false, false, false,
@@ -10237,6 +10357,7 @@ TEST_F(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime)
 
     module.destroy();
     module.m_freshnessFileWait = std::chrono::seconds{2};
+    module.m_freshnessReadGap = std::chrono::seconds{2};
 #else
     GTEST_SKIP() << "Container freshness is Linux-only";
 #endif
@@ -10317,6 +10438,7 @@ TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitE
     auto& module = Syscollector::instance();
     // With no holders the thread sleeps until the wait ends.
     module.m_freshnessFileWait = std::chrono::milliseconds{300};
+    module.m_freshnessReadGap = std::chrono::milliseconds{300};
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 100,
                 false, false, false, false, false, false, false, false, false, false, true, false, false, false,
                 true, 100);
@@ -10338,6 +10460,18 @@ TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitE
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds{550});
+
+    // Read at once, then held until the gap after that read.
+    module.noteContainerChanged("abc");
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    module.noteContainerChanged("abc");
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    {
+        std::lock_guard<std::mutex> lock(walkedMutex);
+        EXPECT_EQ(walked.size(), 2u) << "not before the gap ends";
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{500});
     module.destroy();
 
     if (worker.joinable())
@@ -10346,9 +10480,10 @@ TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitE
     }
 
     std::lock_guard<std::mutex> lock(walkedMutex);
-    EXPECT_EQ(walked, (std::vector<std::vector<std::string>> {{"abc"}}));
+    EXPECT_EQ(walked, (std::vector<std::vector<std::string>> {{"abc"}, {"abc"}, {"abc"}}));
     module.m_freshnessPollerEnabled = true;
     module.m_freshnessFileWait = std::chrono::seconds{2};
+    module.m_freshnessReadGap = std::chrono::seconds{2};
 #else
     GTEST_SKIP() << "Container freshness is Linux-only";
 #endif
@@ -11633,6 +11768,19 @@ TEST(ScanErrorLogTest, LogsARepeatedErrorOnceUntilTheTaskSucceeds)
     // After a successful run the same error is logged as an error again.
     scanErrors.succeeded("scanServices");
     EXPECT_EQ(scanErrors.failed("scanServices", "other error"), LOG_ERROR);
+}
+
+TEST(ScanErrorLogTest, ForgetsTheTasksWithAPrefix)
+{
+    ScanErrorLog scanErrors;
+
+    EXPECT_EQ(scanErrors.failed("a/x", "m"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("a/y", "m"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("b/x", "m"), LOG_ERROR);
+    scanErrors.forget("a/");
+    EXPECT_EQ(scanErrors.failed("a/x", "m"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("a/y", "m"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("b/x", "m"), LOG_DEBUG);
 }
 
 // A failure that lasts is logged as an error again once per reminder interval.

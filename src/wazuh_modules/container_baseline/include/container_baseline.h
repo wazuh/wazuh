@@ -159,6 +159,15 @@ typedef struct cb_container_status
      * of CAP_SYS_ADMIN — worth logging, since interface rows are then absent
      * for an environmental reason rather than a factual one. */
     int netns_unreadable;
+
+    /* CB_CLASS_* tables whose files the agent failed to read (an I/O error, a
+     * full disk). The caller MUST NOT derive deletions for these tables.
+     * CB_CLASS_ACCOUNTS in a FIM scan: rows lack their owner and group names. */
+    unsigned int unreadable_tables;
+
+    /* CB_CLASS_* tables with data left out because of what the container holds:
+     * an unexpected file type, or more than a limit. */
+    unsigned int refused_tables;
 } cb_container_status_t;
 
 typedef void (*cb_container_status_sink_t)(const cb_container_status_t* status, void* user_data);

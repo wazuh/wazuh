@@ -59,12 +59,14 @@ int main(int argc, char** argv)
     size_t os_rows = 0, ifaces = 0, addrs = 0;
 
     if (what == "all" || what == "os") {
-        for (auto row : ScanContainerOs(pid)) {
+        ReadProblems problems;
+        for (auto row : ScanContainerOs("/proc/" + std::to_string(pid) + "/root", problems)) {
             ApplyIdentity(row, identity);
             const auto [id, json] = BuildOsJson(row);
             std::printf("%s | wazuh-states-inventory-system | %s\n", id.c_str(), json.c_str());
             ++os_rows;
         }
+        if (problems.failed || problems.refused) std::fprintf(stderr, "some files were not read: rows are missing\n");
     }
 
     if (what != "os") {

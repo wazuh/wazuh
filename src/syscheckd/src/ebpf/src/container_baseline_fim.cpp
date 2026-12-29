@@ -60,6 +60,10 @@ namespace
 
     std::recursive_mutex container_state_mutex;
 
+    /// Containers whose missing owner names were logged, so that a container
+    /// cannot fill the log by breaking and repairing its account files.
+    std::set<std::string> owner_names_warned;
+
     // The daemon's non-recursive database lifetime barrier. Entry points own
     // exactly one guard; never acquire it while holding container_state_mutex.
     class ScanGuard
@@ -673,6 +677,15 @@ namespace
                     ++m_partial;
                 }
 
+                if (((status.unreadable_tables | status.refused_tables) & CB_CLASS_ACCOUNTS) != 0 &&
+                    owner_names_warned.insert(id).second)
+                {
+                    LogWarn("Container FIM baseline: files of container '%s' are reported without some owner or "
+                            "group names, because /etc/passwd or /etc/group could not be read, is not a regular "
+                            "file or is over a limit.",
+                            id.c_str());
+                }
+
                 if (status.roots_missing > 0)
                 {
                     // NOT a reason to suppress: the walk looked and the root is not
@@ -708,6 +721,12 @@ namespace
             std::optional<std::set<std::string>> sweepStale(const std::set<std::string>& known)
             {
                 finishCurrent(true);
+
+                for (auto it = owner_names_warned.begin(); it != owner_names_warned.end();)
+                {
+                    const bool live = known.count(*it) != 0 || m_scanned.count(*it) != 0;
+                    it = live ? std::next(it) : owner_names_warned.erase(it);
+                }
 
                 const auto db_ids = distinctContainerIds();
 

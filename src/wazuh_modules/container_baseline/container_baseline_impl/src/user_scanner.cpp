@@ -1,10 +1,13 @@
 #include "user_scanner.hpp"
 
+#include "container_file.hpp"
+
+#include <algorithm>
 #include <charconv>
-#include <fstream>
-#include <map>
-#include <set>
+#include <iterator>
+#include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace wazuh::container_baseline {
@@ -86,72 +89,101 @@ bool ParseGroupLine(std::string_view line, GroupBaselineRow& row)
 namespace {
 
 template <typename Row, typename Parser>
-std::vector<Row> ScanRootfsAccountFile(pid_t pid, const char* rel_path, Parser parse)
+std::vector<Row> ScanRootfsAccountFile(const std::string& rootfs, const char* path, Parser parse, ReadProblems& problems)
 {
     std::vector<Row> out;
+    std::string content;
 
-    // ENOENT here is the distroless case; EACCES/ESRCH means the PID died or
-    // the rootfs is unreadable — all yield the same empty (not error) result,
-    // and the caller decides whether to retry with another PID.
-    std::ifstream file{"/proc/" + std::to_string(pid) + "/root" + rel_path};
-    if (!file) return out;
+    const auto state = ReadContainerFile(rootfs, path, MAX_ACCOUNTS_FILE_BYTES, content);
+    problems.note(state);
+    if (state != FileState::Ok) return out;
 
+    std::istringstream file{content};
     std::string line;
     while (std::getline(file, line)) {
         Row row;
-        if (parse(line, row)) out.push_back(std::move(row));
+        if (!parse(line, row)) continue;
+        if (out.size() == MAX_TABLE_ROWS) {
+            problems.refused = true;
+            return {};
+        }
+        out.push_back(std::move(row));
     }
     return out;
 }
 
 } // namespace
 
-std::vector<UserBaselineRow> ScanContainerUsers(pid_t pid)
+std::vector<UserBaselineRow> ScanContainerUsers(const std::string& rootfs, ReadProblems& problems)
 {
-    return ScanRootfsAccountFile<UserBaselineRow>(pid, "/etc/passwd", ParsePasswdLine);
+    return ScanRootfsAccountFile<UserBaselineRow>(rootfs, "/etc/passwd", ParsePasswdLine, problems);
 }
 
-std::vector<GroupBaselineRow> ScanContainerGroups(pid_t pid)
+std::vector<GroupBaselineRow> ScanContainerGroups(const std::string& rootfs, ReadProblems& problems)
 {
-    return ScanRootfsAccountFile<GroupBaselineRow>(pid, "/etc/group", ParseGroupLine);
+    return ScanRootfsAccountFile<GroupBaselineRow>(rootfs, "/etc/group", ParseGroupLine, problems);
 }
 
-void ResolveAccountMemberships(std::vector<UserBaselineRow>& users, std::vector<GroupBaselineRow>& groups)
+bool ResolveAccountMemberships(std::vector<UserBaselineRow>& users, std::vector<GroupBaselineRow>& groups)
 {
-    // Every entry counts, the dropped duplicates included.
-    std::map<std::string, std::set<int64_t>> listedIn;
-    std::map<int64_t, std::set<std::string>> membersOf;
-    for (const auto& group : groups) {
-        for (const auto& member : group.members) {
-            listedIn[member].insert(group.gid);
-            membersOf[group.gid].insert(member);
-        }
-    }
-    for (const auto& user : users) membersOf[user.gid].insert(user.name);
+    // Only of users that exist: the file can list any number of other names.
+    std::unordered_map<std::string, std::vector<int64_t>> listedIn;
+    for (const auto& user : users) listedIn[user.name];
 
-    std::map<int64_t, std::string> nameOf;
+    std::unordered_map<int64_t, std::size_t> indexOf;
     std::vector<GroupBaselineRow> unique;
     for (auto& group : groups) {
-        if (nameOf.emplace(group.gid, group.name).second) {
-            const auto& members = membersOf[group.gid];
-            group.members.assign(members.begin(), members.end());
+        for (const auto& member : group.members) {
+            if (const auto user = listedIn.find(member); user != listedIn.end()) user->second.push_back(group.gid);
+        }
+
+        // Every entry's members count, the dropped duplicates' included.
+        const auto [entry, first] = indexOf.emplace(group.gid, unique.size());
+        if (first) {
             unique.push_back(std::move(group));
+        } else {
+            auto& members = unique[entry->second].members;
+            std::move(group.members.begin(), group.members.end(), std::back_inserter(members));
         }
     }
     groups = std::move(unique);
 
-    for (auto& user : users) {
-        std::set<int64_t> others;
-        if (const auto listed = listedIn.find(user.name); listed != listedIn.end()) others = listed->second;
-        others.erase(user.gid);
+    for (const auto& user : users) {
+        if (const auto group = indexOf.find(user.gid); group != indexOf.end()) {
+            groups[group->second].members.push_back(user.name);
+        }
+    }
 
+    const auto sortUnique = [](auto& values) {
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+    };
+    for (auto& group : groups) sortUnique(group.members);
+    for (auto& [name, gids] : listedIn) sortUnique(gids);
+
+    std::uint64_t bytes = 0;
+    for (auto& user : users) {
         user.groups.clear();
         const auto addName = [&](int64_t gid) {
-            if (const auto name = nameOf.find(gid); name != nameOf.end()) user.groups.push_back(name->second);
+            const auto group = indexOf.find(gid);
+            if (group == indexOf.end()) return;
+
+            const auto& name = groups[group->second].name;
+            bytes += sizeof(name) + name.size();
+            if (bytes <= MAX_USER_GROUPS_BYTES) user.groups.push_back(name);
         };
         addName(user.gid);
-        for (const auto gid : others) addName(gid);
+        for (const auto gid : listedIn[user.name]) {
+            if (gid != user.gid) addName(gid);
+        }
+
+        // A few long names listing many users expand far past the file's size.
+        if (bytes > MAX_USER_GROUPS_BYTES) {
+            for (auto& each : users) each.groups = {};
+            return false;
+        }
     }
+    return true;
 }
 
 } // namespace wazuh::container_baseline

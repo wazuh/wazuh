@@ -1,6 +1,7 @@
 #pragma once
 
 #include "container_context.hpp"
+#include "container_file.hpp"
 #include "hash_helper.hpp"
 
 #include <sys/types.h>
@@ -57,6 +58,9 @@ struct WalkResult
     /// container went away" into "this directory is gone" — C15's mass false
     /// delete, one root at a time.
     bool root_unreadable{false};
+
+    /// About the account files that owner and group names come from.
+    ReadProblems accounts;
 };
 
 /// @brief Recursively walk `internal_path` inside a container's rootfs, via the

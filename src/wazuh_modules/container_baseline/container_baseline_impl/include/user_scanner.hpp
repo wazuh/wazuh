@@ -1,8 +1,7 @@
 #pragma once
 
 #include "container_context.hpp"
-
-#include <sys/types.h>
+#include "container_file.hpp"
 
 #include <cstdint>
 #include <string>
@@ -58,13 +57,13 @@ struct GroupBaselineRow : ContainerScoped
 /// @brief Parse one group(5) line ("name:passwd:gid:member1,member2").
 [[nodiscard]] bool ParseGroupLine(std::string_view line, GroupBaselineRow& row);
 
-/// @brief Read /proc/<pid>/root/etc/passwd for a live PID inside the target
-/// container. A distroless/scratch image simply has no such file — that is an
-/// empty result, not an error (spike edge-case decision).
-[[nodiscard]] std::vector<UserBaselineRow> ScanContainerUsers(pid_t pid);
+/// @brief Read /etc/passwd from the container whose root is `rootfs`
+/// ("/proc/<pid>/root"). A distroless/scratch image simply has no such file —
+/// that is an empty result, not an error (spike edge-case decision).
+[[nodiscard]] std::vector<UserBaselineRow> ScanContainerUsers(const std::string& rootfs, ReadProblems& problems);
 
-/// @brief Read /proc/<pid>/root/etc/group. Same absent-file semantics.
-[[nodiscard]] std::vector<GroupBaselineRow> ScanContainerGroups(pid_t pid);
+/// @brief Read /etc/group. Same absent-file semantics.
+[[nodiscard]] std::vector<GroupBaselineRow> ScanContainerGroups(const std::string& rootfs, ReadProblems& problems);
 
 /// @brief Give the rows the membership syscollector reports for the host,
 /// which reads it through NSS and cannot be pointed at a container's files:
@@ -74,6 +73,8 @@ struct GroupBaselineRow : ContainerScoped
 /// - a user's groups are its primary group, then the other groups listing it
 ///   by ascending gid, each named after its first entry; a gid with no group
 ///   is left out.
-void ResolveAccountMemberships(std::vector<UserBaselineRow>& users, std::vector<GroupBaselineRow>& groups);
+/// @return false when the users' groups are past MAX_USER_GROUPS_BYTES in
+///         total, and every user's list was left empty instead.
+bool ResolveAccountMemberships(std::vector<UserBaselineRow>& users, std::vector<GroupBaselineRow>& groups);
 
 } // namespace wazuh::container_baseline

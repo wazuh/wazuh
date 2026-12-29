@@ -81,14 +81,15 @@ struct AccountNames
     std::unordered_map<int64_t, std::string> users;
     std::unordered_map<int64_t, std::string> groups;
 
-    static AccountNames ForPid(pid_t pid)
+    static AccountNames ForPid(pid_t pid, ReadProblems& problems)
     {
         AccountNames names;
-        for (const auto& user : ScanContainerUsers(pid))
+        const std::string rootfs = "/proc/" + std::to_string(pid) + "/root";
+        for (const auto& user : ScanContainerUsers(rootfs, problems))
         {
             names.users.emplace(user.uid, user.name);
         }
-        for (const auto& group : ScanContainerGroups(pid))
+        for (const auto& group : ScanContainerGroups(rootfs, problems))
         {
             names.groups.emplace(group.gid, group.name);
         }
@@ -173,7 +174,7 @@ WalkResult WalkContainerPath(pid_t                      pid,
     const MountPolicy mount_policy{context};
     const auto        uid_map = IdMap::FromProc(pid, "uid_map");
     const auto        gid_map = IdMap::FromProc(pid, "gid_map");
-    const auto        names   = AccountNames::ForPid(pid);
+    const auto        names   = AccountNames::ForPid(pid, result.accounts);
     const dev_t       root_dev = root_st.st_dev;
 
     // Emits one row for an already-stat'ed leaf entry. Returns false when the
@@ -218,7 +219,7 @@ WalkResult WalkContainerPath(pid_t                      pid,
         if (S_ISREG(st.st_mode) && hashes.any() &&
             (max_hash_bytes == 0 || static_cast<size_t>(st.st_size) <= max_hash_bytes)) {
             FileHashes digests;
-            if (HashFile(host_path, digests, hashes)) {
+            if (HashFile(host_path, digests, hashes, max_hash_bytes)) {
                 row.hash_md5    = digests.md5;
                 row.hash_sha1   = digests.sha1;
                 row.hash_sha256 = digests.sha256;
