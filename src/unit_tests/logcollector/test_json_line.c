@@ -103,6 +103,65 @@ void test_long_integers_with_labels(void **state) {
     check_event("{\"id\":9007199254740991,\"tags\":{\"n\":9007199254740993},\"z\":9007199254740995}", labels,
                 "{\"tags\":{\"n\":9007199254740993,\"list\":[1,2]},\"z\":9007199254740995,\"id\":\"x\"}");
 }
+void test_escaped_nul_in_values(void **state) {
+    check_unchanged("{\"msg\":\"abc\\u0000def\"}");
+    check_unchanged("{\"msg\":\"\\u0000\"}");
+    check_unchanged("{\"msg\":[\"\\u0000a\",\"a\\u0000\",\"a\\u0000\\u0000b\"]}");
+}
+
+void test_escaped_nul_in_names(void **state) {
+    check_unchanged("{\"k\\u0000z\":1,\"\\u0000\":2,\"k\":3}");
+}
+
+/* An escaped backslash followed by u0000 is plain text */
+void test_escaped_backslash_is_not_a_nul(void **state) {
+    check_unchanged("{\"msg\":\"a\\\\u0000b\"}");
+    check_unchanged("{\"msg\":\"a\\\\\\u0000b\"}");
+}
+
+void test_escaped_nul_with_long_integer(void **state) {
+    check_event("{ \"msg\" : \"1\\u00002\", \"id\" : 9007199254740993 }", NULL,
+                "{\"msg\":\"1\\u00002\",\"id\":9007199254740993}");
+}
+
+/* A name that goes on after a NUL is not the one of the label */
+void test_escaped_nul_in_name_does_not_match_label(void **state) {
+    const wlabel_t labels[] = { { .key = "env", .value = "prod" }, { .key = NULL } };
+
+    check_event("{\"env\\u0000x\":1,\"env\":2}", labels, "{\"env\\u0000x\":1,\"env\":\"prod\"}");
+}
+
+/* Bytes that are not UTF-8 are sent as they are, in the line and in the labels */
+void test_escaped_nul_with_invalid_utf8(void **state) {
+    const wlabel_t labels[] = { { .key = "l", .value = "\xFE" }, { .key = NULL } };
+
+    check_event("{\"a\":\"\xFF\\u0000\"}", labels, "{\"a\":\"\xFF\\u0000\",\"l\":\"\xFE\"}");
+}
+
+/* With no byte free to stand for the NUL, the string is cut at it */
+void test_escaped_nul_without_free_mark(void **state) {
+    const char *marks = "\xFF\xFE\xFD\xFC\xFB\xFA\xF9\xF8\xF7\xF6\xF5\xC1\xC0";
+    char line[128];
+    char expected[128];
+
+    snprintf(line, sizeof(line), "{\"a\":\"%s\",\"b\":\"x\\u0000y\"}", marks);
+    snprintf(expected, sizeof(expected), "{\"a\":\"%s\",\"b\":\"x\"}", marks);
+    check_event(line, NULL, expected);
+}
+
+/* cJSON takes four characters after \\u even if they are not hexadecimal, here a backslash that starts no other escape */
+void test_escaped_nul_after_malformed_escape(void **state) {
+    check_event("{\"a\":\"\\u00e\\\\u0000\",\"b\":\"x\\u0000y\"}", NULL, "{\"a\":\"\",\"b\":\"x\\u0000y\"}");
+}
+
+/* What is not a JSON object without the replacement is not one with it */
+void test_escaped_nul_in_invalid_json(void **state) {
+    assert_null(w_json_line_to_event("{\\u0000\"a\":1}", NULL));
+    assert_null(w_json_line_to_event("{\"a\":\"\\ud83d\\u0000\"}", NULL));
+    assert_null(w_json_line_to_event("{\"a\":\"\\u0000", NULL));
+    assert_null(w_json_line_to_event("{\"a\":\"\\u0000\\", NULL));
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_not_an_object),
@@ -113,6 +172,15 @@ int main(void) {
         cmocka_unit_test(test_other_long_numbers_not_kept),
         cmocka_unit_test(test_integer_length_limit),
         cmocka_unit_test(test_long_integers_with_labels),
+        cmocka_unit_test(test_escaped_nul_in_values),
+        cmocka_unit_test(test_escaped_nul_in_names),
+        cmocka_unit_test(test_escaped_backslash_is_not_a_nul),
+        cmocka_unit_test(test_escaped_nul_with_long_integer),
+        cmocka_unit_test(test_escaped_nul_in_name_does_not_match_label),
+        cmocka_unit_test(test_escaped_nul_with_invalid_utf8),
+        cmocka_unit_test(test_escaped_nul_without_free_mark),
+        cmocka_unit_test(test_escaped_nul_after_malformed_escape),
+        cmocka_unit_test(test_escaped_nul_in_invalid_json),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
