@@ -25,6 +25,7 @@ class OSHardwareWrapperMacMock: public IOSHardwareWrapper
         OSHardwareWrapperMacMock() = default;
         virtual ~OSHardwareWrapperMacMock() = default;
         MOCK_METHOD(std::string, boardSerial, (), (const, override));
+        MOCK_METHOD(std::string, systemUuid, (), (const, override));
         MOCK_METHOD(std::string, cpuName, (), (const, override));
         MOCK_METHOD(int, cpuCores, (), (const, override));
         MOCK_METHOD(double, cpuMhz, (), (override));
@@ -38,6 +39,7 @@ TEST_F(SysInfoHardwareMacTest, Test_BuildHardwareData_Succeed)
     auto mock { std::make_shared<OSHardwareWrapperMacMock>() };
     nlohmann::json hardware {};
     EXPECT_CALL(*mock, boardSerial()).WillOnce(Return("H2WH91N3Q6NY"));
+    EXPECT_CALL(*mock, systemUuid()).WillOnce(Return("4c4c4544-0042-4310-8031-c4c04f313233"));
     EXPECT_CALL(*mock, cpuName()).WillOnce(Return("Macmini9,1"));
     EXPECT_CALL(*mock, cpuCores()).WillOnce(Return(8));
     EXPECT_CALL(*mock, cpuMhz()).WillOnce(Return(3204.0));
@@ -47,6 +49,8 @@ TEST_F(SysInfoHardwareMacTest, Test_BuildHardwareData_Succeed)
     EXPECT_NO_THROW(FactoryHardwareFamilyCreator<OSPlatformType::BSDBASED>::create(mock)->buildHardwareData(hardware));
 
     EXPECT_EQ("H2WH91N3Q6NY", hardware.at("serial_number").get_ref<nlohmann::json::string_t&>());
+    EXPECT_EQ("H2WH91N3Q6NY", hardware.at("system_serial_number").get_ref<nlohmann::json::string_t&>());
+    EXPECT_EQ("4c4c4544-0042-4310-8031-c4c04f313233", hardware.at("system_uuid").get_ref<nlohmann::json::string_t&>());
     EXPECT_EQ("Macmini9,1", hardware.at("cpu_name").get_ref<nlohmann::json::string_t&>());
     EXPECT_EQ((int)8, hardware.at("cpu_cores").get_ref<nlohmann::json::number_integer_t&>());
     EXPECT_EQ((double)3204.0, hardware.at("cpu_speed").get_ref<nlohmann::json::number_float_t&>());

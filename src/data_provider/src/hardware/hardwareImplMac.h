@@ -28,6 +28,8 @@ class OSHardwareMac final : public IOSHardware
         void buildHardwareData(nlohmann::json& hardware) override
         {
             hardware["serial_number"] = m_wrapper->boardSerial();
+            hardware["system_serial_number"] = hardware["serial_number"]; // macOS only reports the system one
+            hardware["system_uuid"] = m_wrapper->systemUuid();
             hardware["cpu_name"] = m_wrapper->cpuName();
             hardware["cpu_cores"] = m_wrapper->cpuCores();
             hardware["cpu_speed"] = m_wrapper->cpuMhz();

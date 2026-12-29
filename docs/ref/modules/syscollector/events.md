@@ -41,6 +41,8 @@ All Syscollector events share a common structure:
 | Table column | Event field |
 |--------------|-------------|
 | `serial_number` | `host.serial_number` |
+| `system_serial_number` | `device.serial_number` |
+| `system_uuid` | `device.id` |
 | `cpu_name` | `host.cpu.name` |
 | `cpu_cores` | `host.cpu.cores` |
 | `cpu_speed` | `host.cpu.speed` |
@@ -48,6 +50,8 @@ All Syscollector events share a common structure:
 | `memory_free` | `host.memory.free` |
 | `memory_used` | `host.memory.used` |
 | *(derived, not stored)* | `host.memory.usage` |
+
+`host.serial_number` is the baseboard serial number (on macOS, the system one). `device.serial_number` is the system serial number, the one printed on the device label, and `device.id` is the system UUID, in lowercase. A value the firmware does not provide is `null`.
 
 Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `memory_used / memory_total`, a fraction between `0` and `1` (not a percentage), and is `null` when the total is unknown.
 
@@ -73,7 +77,11 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
                 "usage": 0.5461,
                 "used": 2780499976
             },
-            "serial_number": "Intel Corporation"
+            "serial_number": ".ABC1234.CN0123456789AB."
+        },
+        "device": {
+            "id": "4c4c4544-0042-4310-8031-c4c04f313233",
+            "serial_number": "ABC1234"
         }
     }
 }

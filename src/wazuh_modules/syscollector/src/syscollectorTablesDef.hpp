@@ -44,6 +44,8 @@ static const std::vector<std::string> UPGRADE_SQL_STATEMENTS
 {
     // host.os.distribution.release was replaced by host.os.display_version.
     "ALTER TABLE dbsync_osinfo RENAME COLUMN os_distribution_release TO os_display_version;",
+    "ALTER TABLE dbsync_hwinfo ADD COLUMN system_serial_number TEXT;",
+    "ALTER TABLE dbsync_hwinfo ADD COLUMN system_uuid TEXT;",
 };
 
 constexpr auto HW_SQL_STATEMENT
@@ -56,6 +58,8 @@ constexpr auto HW_SQL_STATEMENT
     memory_total INTEGER,
     memory_free INTEGER,
     memory_used INTEGER,
+    system_serial_number TEXT,
+    system_uuid TEXT,
     sync INTEGER DEFAULT 0,
     checksum TEXT,
     version INTEGER NOT NULL DEFAULT 1,

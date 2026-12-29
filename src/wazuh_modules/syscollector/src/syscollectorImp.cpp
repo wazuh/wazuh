@@ -1117,6 +1117,8 @@ nlohmann::json Syscollector::ecsHardwareData(const nlohmann::json& originalData,
     }
 
     setJsonField(ret, originalData, "/host/serial_number", "serial_number", createFields);
+    setJsonField(ret, originalData, "/device/serial_number", "system_serial_number", createFields);
+    setJsonField(ret, originalData, "/device/id", "system_uuid", createFields);
 
     return ret;
 }

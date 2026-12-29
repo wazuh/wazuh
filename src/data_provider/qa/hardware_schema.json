@@ -9,6 +9,12 @@
                     "type": "string",
                     "minLength": 1
                 },
+                "system_serial_number": {
+                    "type": "string"
+                },
+                "system_uuid": {
+                    "type": "string"
+                },
                 "cpu_cores": {
                     "type": "integer"
                 },
@@ -30,6 +36,8 @@
             },
             "required": [
                 "serial_number",
+                "system_serial_number",
+                "system_uuid",
                 "cpu_cores",
                 "cpu_speed",
                 "cpu_name",

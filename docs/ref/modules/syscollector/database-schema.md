@@ -92,6 +92,8 @@ CREATE TABLE dbsync_hwinfo (
     memory_total INTEGER,
     memory_free INTEGER,
     memory_used INTEGER,
+    system_serial_number TEXT,
+    system_uuid TEXT,
     sync INTEGER DEFAULT 0,
     checksum TEXT,
     version INTEGER NOT NULL DEFAULT 1,
@@ -99,7 +101,8 @@ CREATE TABLE dbsync_hwinfo (
 ```
 
 **Key Fields:**
-- `serial_number`: Primary key identifying hardware system
+- `serial_number`: Primary key, the baseboard serial number (on macOS, the system one)
+- `system_serial_number`, `system_uuid`: System serial number and UUID
 - `cpu_*`: CPU-related specifications
 - `memory_*`: Memory usage information in bytes
 

@@ -514,9 +514,11 @@ static void getStorePackages(const HKEY key, const std::string& classesRoot, std
     }
 }
 
-static std::string getSerialNumber()
+static void getSmbiosInfo(nlohmann::json& info)
 {
-    std::string ret;
+    std::string boardSerial;
+    std::string systemSerial;
+    std::string systemUuid;
 
     static auto pfnGetSystemFirmwareTable{Utils::getSystemFirmwareTableFunctionAddress()};
 
@@ -524,24 +526,27 @@ static std::string getSerialNumber()
     {
         const auto size {pfnGetSystemFirmwareTable(gs_firmwareTableProviderSignature.at("RSMB"), 0, nullptr, 0)};
 
-        if (size)
+        if (size > sizeof(RawSMBIOSData))
         {
             const auto spBuff{std::make_unique<unsigned char[]>(size)};
 
-            if (spBuff)
+            // Get raw SMBIOS firmware table
+            if (pfnGetSystemFirmwareTable(gs_firmwareTableProviderSignature.at("RSMB"), 0, spBuff.get(), size) == size)
             {
-                // Get raw SMBIOS firmware table
-                if (pfnGetSystemFirmwareTable(gs_firmwareTableProviderSignature.at("RSMB"), 0, spBuff.get(), size) == size)
-                {
-                    PRawSMBIOSData smbios{reinterpret_cast<PRawSMBIOSData>(spBuff.get())};
-                    // Parse SMBIOS structures
-                    ret = Utils::getSerialNumberFromSmbios(smbios->SMBIOSTableData, smbios->Length);
-                }
+                const PRawSMBIOSData smbios{reinterpret_cast<PRawSMBIOSData>(spBuff.get())};
+                const auto length{std::min<DWORD>(smbios->Length, size - sizeof(RawSMBIOSData))};
+
+                // Parse SMBIOS structures
+                boardSerial = Utils::getSerialNumberFromSmbios(smbios->SMBIOSTableData, length);
+                systemSerial = Utils::getSerialNumberFromSmbios(smbios->SMBIOSTableData, length, SYSTEM_INFORMATION_TYPE);
+                systemUuid = Utils::getSystemUuidFromSmbios(smbios->SMBIOSTableData, length);
             }
         }
     }
 
-    return ret;
+    info["serial_number"] = boardSerial;
+    info["system_serial_number"] = Utils::trim(Utils::sanitizeUtf8(systemSerial));
+    info["system_uuid"] = systemUuid;
 }
 
 static std::string getCpuName()
@@ -588,7 +593,7 @@ static void getMemory(nlohmann::json& info)
 nlohmann::json SysInfo::getHardware() const
 {
     nlohmann::json hardware;
-    hardware["serial_number"] = getSerialNumber();
+    getSmbiosInfo(hardware);
     hardware["cpu_name"] = getCpuName();
     hardware["cpu_cores"] = getCpuCores();
     hardware["cpu_speed"] = double(getCpuMHz());

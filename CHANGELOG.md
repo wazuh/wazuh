@@ -45,6 +45,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42782](https://github.com/wazuh/wazuh/issues/42782) | Added the system serial number and UUID to the hardware inventory, and fixed Windows reporting the manufacturer as the missing baseboard serial number. |
 
 #### Changed
 

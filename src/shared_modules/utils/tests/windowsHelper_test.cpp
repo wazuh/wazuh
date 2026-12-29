@@ -236,6 +236,86 @@ TEST_F(WindowsHelperTest, getSerialNumberFromSMBIOSTables2NoEndDoubleNull_TEST)
     EXPECT_EQ(SERIAL_NUMBER_DATA, serialNumber);
 }
 
+// System (type 1) followed by baseboard (type 2). The references are the serial number ones.
+static std::vector<unsigned char>
+smbiosTable(const unsigned char systemReference, const unsigned char boardReference, const bool uuidSet = true)
+{
+    std::vector<unsigned char> table {0x01, 0x1b, 0x01, 0x00, 0x01, 0x02, 0x00, systemReference};
+    const std::vector<unsigned char> uuid {
+        0x44, 0x45, 0x4c, 0x4c, 0x42, 0x00, 0x10, 0x43, 0x80, 0x31, 0xc4, 0xc0, 0x4f, 0x31, 0x32, 0x33};
+
+    for (const auto byte : uuid)
+    {
+        table.push_back(uuidSet ? byte : 0x00);
+    }
+
+    const std::string systemStrings {"\x06\0\0Vendor\0Model\0SYS 1234\0\0", 26};
+    table.insert(table.end(), systemStrings.begin(), systemStrings.end());
+
+    const std::vector<unsigned char> board {0x02, 0x08, 0x02, 0x00, 0x01, 0x02, 0x00, boardReference};
+    const std::string boardStrings {"Board vendor\0Board model\0BOARD5678\0\0", 36};
+    table.insert(table.end(), board.begin(), board.end());
+    table.insert(table.end(), boardStrings.begin(), boardStrings.end());
+
+    return table;
+}
+
+TEST_F(WindowsHelperTest, getSerialNumberFromSMBIOSByStructureType_TEST)
+{
+    const auto table {smbiosTable(3, 3)};
+
+    EXPECT_EQ("BOARD5678", Utils::getSerialNumberFromSmbios(table.data(), table.size()));
+    EXPECT_EQ("SYS 1234", Utils::getSerialNumberFromSmbios(table.data(), table.size(), SYSTEM_INFORMATION_TYPE));
+}
+
+TEST_F(WindowsHelperTest, getSerialNumberFromSMBIOSWithoutString_TEST)
+{
+    const auto table {smbiosTable(0, 0)};
+
+    EXPECT_EQ("", Utils::getSerialNumberFromSmbios(table.data(), table.size()));
+    EXPECT_EQ("", Utils::getSerialNumberFromSmbios(table.data(), table.size(), SYSTEM_INFORMATION_TYPE));
+}
+
+TEST_F(WindowsHelperTest, getSerialNumberFromSMBIOSReferenceBeyondStrings_TEST)
+{
+    const auto table {smbiosTable(4, 200)};
+
+    EXPECT_EQ("", Utils::getSerialNumberFromSmbios(table.data(), table.size()));
+    EXPECT_EQ("", Utils::getSerialNumberFromSmbios(table.data(), table.size(), SYSTEM_INFORMATION_TYPE));
+}
+
+TEST_F(WindowsHelperTest, smbiosTruncatedTable_TEST)
+{
+    const auto table {smbiosTable(3, 3)};
+
+    for (size_t size = 0; size < table.size(); ++size)
+    {
+        // Exact size allocation, so a read beyond it is detected by the memory checkers.
+        const std::vector<unsigned char> truncated(table.begin(), table.begin() + size);
+        EXPECT_NO_THROW(Utils::getSerialNumberFromSmbios(truncated.data(), truncated.size()));
+        EXPECT_NO_THROW(Utils::getSerialNumberFromSmbios(truncated.data(), truncated.size(), SYSTEM_INFORMATION_TYPE));
+        EXPECT_NO_THROW(Utils::getSystemUuidFromSmbios(truncated.data(), truncated.size()));
+    }
+}
+
+TEST_F(WindowsHelperTest, getSystemUuidFromSMBIOS_TEST)
+{
+    const auto table {smbiosTable(3, 3)};
+
+    EXPECT_EQ("4c4c4544-0042-4310-8031-c4c04f313233", Utils::getSystemUuidFromSmbios(table.data(), table.size()));
+}
+
+TEST_F(WindowsHelperTest, getSystemUuidFromSMBIOSNotSet_TEST)
+{
+    const auto zeros {smbiosTable(3, 3, false)};
+    auto ones {zeros};
+    std::fill(ones.begin() + 8, ones.begin() + 24, 0xff);
+
+    EXPECT_EQ("", Utils::getSystemUuidFromSmbios(zeros.data(), zeros.size()));
+    EXPECT_EQ("", Utils::getSystemUuidFromSmbios(ones.data(), ones.size()));
+    EXPECT_EQ("", Utils::getSystemUuidFromSmbios(nullptr, 0));
+}
+
 TEST_F(WindowsHelperTest, normalizeTimestampShortRegistryInstallDateValue)
 {
     std::string RegistryInstallDateValue = "202202";

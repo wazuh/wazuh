@@ -1607,6 +1607,8 @@ TEST_F(SyscollectorIdentityTest, OsInfoDistributionReleaseColumnIsRenamedOnUpgra
     ASSERT_EQ(sqlite3_open_v2(IDENTITY_DB_PATH, &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
     ASSERT_EQ(sqlite3_exec(db,
                            "ALTER TABLE dbsync_osinfo RENAME COLUMN os_display_version TO os_distribution_release;"
+                           "ALTER TABLE dbsync_hwinfo DROP COLUMN system_serial_number;"
+                           "ALTER TABLE dbsync_hwinfo DROP COLUMN system_uuid;"
                            "INSERT INTO dbsync_osinfo (os_name, os_version, os_distribution_release, checksum) "
                            "VALUES ('Microsoft Windows 10 Pro', '10.0.19045', '2009', 'oldchecksum');"
                            "PRAGMA user_version = 1;",
@@ -1640,6 +1642,47 @@ TEST_F(SyscollectorIdentityTest, OsInfoDistributionReleaseColumnIsRenamedOnUpgra
     EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0)), "2009");
     sqlite3_finalize(stmt);
 
+    sqlite3_close(db);
+}
+
+// The system serial number and UUID columns are added to the database of an agent upgraded from a
+// version without them, and the stored row is kept.
+TEST_F(SyscollectorIdentityTest, HardwareSystemColumnsAreAddedOnUpgrade)
+{
+    initModule(false, false);
+    Syscollector::instance().destroy();
+
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(IDENTITY_DB_PATH, &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+                           "ALTER TABLE dbsync_hwinfo DROP COLUMN system_serial_number;"
+                           "ALTER TABLE dbsync_hwinfo DROP COLUMN system_uuid;"
+                           "INSERT INTO dbsync_hwinfo (serial_number, checksum) VALUES ('BOARD5678', 'oldchecksum');"
+                           "PRAGMA user_version = 2;",
+                           nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+
+    std::vector<std::string> warnings;
+    initModule(false, false, false, [&warnings](const modules_log_level_t level, const std::string & msg)
+    {
+        if (level == LOG_WARNING)
+        {
+            warnings.push_back(msg);
+        }
+    });
+    Syscollector::instance().destroy();
+    EXPECT_TRUE(warnings.empty());
+
+    db = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(IDENTITY_DB_PATH, &db, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
+
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT serial_number, system_serial_number, system_uuid FROM dbsync_hwinfo;", -1, &stmt, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0)), "BOARD5678");
+    EXPECT_EQ(sqlite3_column_type(stmt, 1), SQLITE_NULL);
+    EXPECT_EQ(sqlite3_column_type(stmt, 2), SQLITE_NULL);
+    sqlite3_finalize(stmt);
     sqlite3_close(db);
 }
 
