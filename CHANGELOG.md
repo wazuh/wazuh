@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 
 ### Manager
 
+#### Changed
+
+- Updated the embedded Python dependency `pip` to 26.2.2. ([#42987](https://github.com/wazuh/wazuh/pull/42987))
+
 #### Fixed
 
 - Fixed the vulnerability scanner replacing the variables found in the OS values of an agent when it builds the OS CPE. ([#42972](https://github.com/wazuh/wazuh/pull/42972))
@@ -22,6 +26,10 @@ All notable changes to this project will be documented in this file.
 - Aligned the reserved API user rules of `PUT /security/users/{user_id}` and `PUT /security/users/{user_id}/run_as` with 5.0. ([#42941](https://github.com/wazuh/wazuh/pull/42941))
 - Fixed the RBAC filtering of agent queries when the list of allowed or denied agents is very long. ([#42902](https://github.com/wazuh/wazuh/pull/42902))
 - Fixed RBAC policies on numeric resource ids not applying to other spellings of the same id, such as `01` for role 1 or `0005` for agent 005. ([#42950](https://github.com/wazuh/wazuh/pull/42950))
+
+#### Removed
+
+- Removed the unused `docutils` package from the embedded Python. ([#42987](https://github.com/wazuh/wazuh/pull/42987))
 
 ### Agent
 
