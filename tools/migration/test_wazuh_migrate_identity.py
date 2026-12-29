@@ -371,6 +371,11 @@ class MigrationToolTest(unittest.TestCase):
             code = step(*extra)
         return code, out.getvalue(), err.getvalue()
 
+    def review_of(self, out):
+        """The items of the review in an output, as printed."""
+        block = out.split("Review before going on")[1].split("\n\n")[0]
+        return [line for line in block.split("\n") if line.startswith("  - ")]
+
     def write_group_file(self, group, name, content):
         with open(os.path.join(self.source, "etc", "shared", group, name), "w") as handle:
             handle.write(content)
@@ -1160,6 +1165,110 @@ class MigrationToolTest(unittest.TestCase):
         code, out, _ = self.output_of(self.export)
         self.assertEqual(0, code)
         self.assertIn("group 'db-servers': agent.conf is not well-formed XML", out)
+
+    # -- custom rules, decoders and CDB lists: a reminder, never an inventory
+
+    REMINDER = "  - " + tool.CUSTOM_RULESET_REVIEW
+
+    def test_the_custom_ruleset_reminder_closes_the_review_at_every_step(self):
+        dry = self.output_of(self.export, "--dry-run")
+        real = self.output_of(self.export)
+        import_dry = self.output_of(self.do_import, "--dry-run")
+        imported = self.output_of(self.do_import)
+        reviews = []
+        for code, out, _ in (dry, real, import_dry, imported):
+            self.assertEqual(0, code)
+            self.assertEqual(1, out.count(tool.CUSTOM_RULESET_REVIEW), "once, on standard output")
+            self.assertIn("Review before going on (2 item(s)):", out, "it counts as an item")
+            reviews.append(self.review_of(out))
+            self.assertEqual(self.REMINDER, reviews[-1][-1],
+                             "after what was found on this installation")
+        self.assertEqual([reviews[0]] * 4, reviews, "every step reviews the same")
+
+    def test_a_manager_with_nothing_else_to_review_still_gets_the_reminder(self):
+        os.remove(os.path.join(self.source, "etc", "shared", "pci-scope", "custom-list.txt"))
+        code, out, _ = self.output_of(self.export, "--dry-run")
+        self.assertEqual(0, code)
+        self.assertIn("Review before going on (1 item(s)):", out)
+        self.assertEqual([self.REMINDER], self.review_of(out))
+
+    def test_the_reminder_does_not_depend_on_the_ruleset_directories(self):
+        _, without, _ = self.output_of(self.export, "--dry-run")
+        etc = os.path.join(self.source, "etc")
+        for relative, content in (
+                ("rules/local_rules.xml", "<group name=\"local\"><rule id=\"100001\" level=\"5\">"
+                                          "<description>custom</description></rule></group>\n"),
+                ("decoders/local_decoder.xml", "<decoder name=\"custom\"><prematch>x</prematch>"
+                                               "</decoder>\n"),
+                ("lists/acme/blocklist", "10.0.0.1:bad\n")):
+            os.makedirs(os.path.dirname(os.path.join(etc, relative)), exist_ok=True)
+            with open(os.path.join(etc, relative), "w") as handle:
+                handle.write(content)
+        code, with_files, _ = self.output_of(self.export, "--dry-run")
+        self.assertEqual(0, code)
+        self.assertEqual(self.review_of(without), self.review_of(with_files),
+                         "the tool does not read them: the review is the same either way")
+        self.assertEqual(0, self.export())
+        carried = [name for _, _, names in os.walk(self.bundle) for name in names]
+        for name in ("local_rules.xml", "local_decoder.xml", "blocklist"):
+            self.assertNotIn(name, carried, "and it does not carry them")
+
+    def test_the_bundle_carries_the_reminder_without_a_format_change(self):
+        self.assertEqual(0, self.export())
+        manifest = self.manifest()
+        self.assertEqual(3, manifest["bundle_version"], "a stored review line needs no new format")
+        self.assertEqual(tool.CUSTOM_RULESET_REVIEW, manifest["manager_review"][-1])
+
+    def test_a_bundle_without_the_reminder_is_imported_without_it(self):
+        self.assertEqual(0, self.export())
+        path = os.path.join(self.bundle, "manifest.json")
+        manifest = self.manifest()
+        # As exported before the reminder existed.
+        manifest["manager_review"].remove(tool.CUSTOM_RULESET_REVIEW)
+        with open(path, "w") as handle:
+            json.dump(manifest, handle)
+        code, out, _ = self.output_of(self.do_import, "--dry-run")
+        self.assertEqual(0, code)
+        self.assertNotIn(tool.CUSTOM_RULESET_REVIEW, out,
+                         "the import replays the bundle and adds nothing")
+        self.assertIn("Review before going on (1 item(s)):", out)
+        self.assertEqual(1, out.count("custom-list.txt not migrated"))
+
+        del manifest["manager_review"]  # a bundle that never had the list
+        with open(path, "w") as handle:
+            json.dump(manifest, handle)
+        code, out, _ = self.output_of(self.do_import)
+        self.assertEqual(0, code)
+        self.assertNotIn(tool.CUSTOM_RULESET_REVIEW, out)
+        self.assertIn("Review before going on (1 item(s)):", out)
+        self.assertEqual(0, self.check())
+
+    def test_the_reminder_follows_the_ossec_conf_items(self):
+        for content, item in (
+                ("<ossec_config><integration><name>slack</name></integration></ossec_config>\n",
+                 "4.x ossec.conf: integrations (Slack"),
+                ("<ossec_config><integration></ossec_config>\n",
+                 "4.x ossec.conf: not well-formed XML")):
+            with open(os.path.join(self.source, "etc", "ossec.conf"), "w") as handle:
+                handle.write(content)
+            code, out, _ = self.output_of(self.export, "--dry-run")
+            self.assertEqual(0, code)
+            review = self.review_of(out)
+            self.assertIn(item, review[-2], "what ossec.conf configures comes first")
+            self.assertEqual(self.REMINDER, review[-1])
+
+    def test_the_reminder_names_the_guides_as_the_guide_index_does(self):
+        index_path = os.path.join(HERE, "..", "..", "docs", "guide", "migration", "README.md")
+        with open(index_path, encoding="utf-8") as handle:
+            index = handle.read()
+        for name, page in (("Rules 4.x to 5.x", "rules-4x-to-5x.md"),
+                           ("XML decoders to YAML decoders", "xml-decoders-migration.md"),
+                           ("CDB to KVDB migration", "cdb-to-kvdb-migration.md")):
+            self.assertIn('"%s"' % name, tool.CUSTOM_RULESET_REVIEW)
+            self.assertIn("[%s](%s)" % (name, page), index,
+                          "the name a reader finds the guide under")
+        for directory in ("etc/rules/", "etc/decoders/", "etc/lists/"):
+            self.assertIn(directory, tool.CUSTOM_RULESET_REVIEW)
 
     def test_a_version_2_bundle_is_imported_with_a_notice(self):
         self.assertEqual(0, self.export())
