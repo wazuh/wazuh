@@ -1134,7 +1134,8 @@ provide a second, independent way of detecting changes. If `inotify_init1` fails
 watcher does not start — the process keeps running without change detection
 (`mergedMgWatcher.cpp:39-54,105-119`). When a watched `.mg` file changes, it calls back to invalidate
 that path's entry in `HashCache` (`invalidateConfigHash()`), which marks agents in that group for
-config invalidation on their next lookup.
+config invalidation on their next lookup. The same call makes `HashCache` discard a hash of that path
+that is still being computed, so a hash read before the change is never cached.
 
 #### HashCache (`hashCache.hpp/.cpp`)
 
@@ -1142,11 +1143,16 @@ Two independent, unbounded caches, each guarded by its own `std::shared_mutex`
 (`hashCache.cpp`, the member block at the end) — there is no shared lock and no size-based eviction between them:
 - `m_settingsHash` — the SHA-256 of the manager's static settings (limits + cluster), a single value
   computed once on first request and cached for the life of the process, under `m_settingsMutex`.
-- `m_configCache` — `std::unordered_map<std::string, std::string>` from a resolved `merged.mg`
+- `m_configCache` — `std::unordered_map<std::string, ConfigEntry>` from a resolved `merged.mg`
   path (absolute under `/etc/wazuh-manager/shared/` for one group, relative to the installation
-  directory under `var/multigroups/` for several) to its SHA-256, one entry per group set, under `m_configMutex`. Entries grow with the
-  number of distinct group sets seen and are removed only by `MergedMgWatcher` calling
-  `invalidateConfigHash()` when the underlying file changes — never by an entry count or age limit.
+  directory under `var/multigroups/` for several) to its SHA-256 (empty when nothing is cached) and a
+  generation, the number of times that path was invalidated, under `m_configMutex`. The file is hashed
+  with no lock held, so a hash can finish after the file changed: `getConfigHash()` notes the
+  generation before reading and stores the result only if it is unchanged; otherwise it answers with
+  the hash another call cached since, or with its own without storing it. `invalidateConfigHash()`,
+  called by `MergedMgWatcher` when the underlying file changes, empties the hash and raises the
+  generation. It never removes the entry, so there is one per path looked up or invalidated — no entry
+  count or age limit drops them.
 
 #### VdClient (`common/vdClient.hpp/.cpp`)
 
@@ -1255,7 +1261,9 @@ All errors use `LogThrottle` (90-second windows) to avoid log flooding:
   `tmConcurrency`), requests queued via `std::queue` + mutex + CV; `WazuhDBClient` adds a reaper that
   fails expired queued requests
 - **ControlHandler**: stateless (all state in registry + clients), thread-safe via client APIs
-- **HashCache**: two independent `std::shared_mutex` (one for `m_settingsHash`, one for `m_configCache`)
+- **HashCache**: two independent `std::shared_mutex` (one for `m_settingsHash`, one for `m_configCache`);
+  a `merged.mg` is hashed outside the lock, and its path's generation keeps a hash read before an
+  invalidation out of the cache
 
 The HTTP handler threads call `ControlHandler` concurrently; the handler coordinates via the registry
 and clients, which are all thread-safe internally.
@@ -3219,8 +3227,9 @@ caches the answer),
 derived from real os-release strings like `15-SP7`, `12 (bookworm)`, `2023` and `9.4 (Plow)`; latency observed only on successful round trips),
 `taskClient_test.cpp` (the request body is the zero-padded agent id with no `action` member; a
 stall maps to `Timeout`, not `Io`; the destructor drains), `hashCache_test.cpp` (the multigroup
-`sha256[:32]` directory rule, and **an empty hash is never cached** — the fresh-install poisoning
-bug), `mergedMgWatcher_test.cpp` (fires for `merged.mg` only — never `agent.conf`/`shared.conf` —
+`sha256[:32]` directory rule, **an empty hash is never cached** — the fresh-install poisoning
+bug — and a hash still being computed when its path is invalidated is not cached, with the call held
+on a FIFO placed at the hashed path), `mergedMgWatcher_test.cpp` (fires for `merged.mg` only — never `agent.conf`/`shared.conf` —
 including arrival by rename, and auto-watches group directories created after startup),
 `groupSelector_test.cpp` (the CSV is joined verbatim in wdb order, duplicates and empties included,
 because that exact string *is* the hashed directory name) and
