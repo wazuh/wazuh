@@ -12,6 +12,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#42569](https://github.com/wazuh/wazuh/issues/42569) | Changed the engine's `$reference` syntax in assets: a field name may now contain `/`, `:` and `?`, and `\(`, `\)`, `\[`, `\]`, `\,` and `\\` write a parenthesis, a bracket, a comma or a backslash that is part of a field name (`$obj.Group\(s\)`). Any other escape still fails the build. In every field path, references and targets alike, `\\` is now read as one backslash, so a dot after it separates levels. The editor schema `wazuh-decoders.json` accepts the same references as the engine in the values of typed fields. |
+| [#43032](https://github.com/wazuh/wazuh/issues/43032) | Changed the **Review before going on** list of `tools/migration/wazuh-migrate-identity.py`: `export`, its dry run included, now always ends it with a reminder to review the custom rules, decoders and CDB lists under the 4.x manager's `etc/rules/`, `etc/decoders/` and `etc/lists/`, back them up before removing the 4.x installation and migrate them by hand, naming the three migration guides. The tool does not read those directories, so the item is printed on every manager and names no file. New bundles carry it and `import` repeats it; a bundle exported earlier is imported as before, without it. |
 
 #### Removed
 
