@@ -359,10 +359,13 @@ def test_profile_proxy_authentication(proxy_session, host, expected):
 
 
 @pytest.mark.parametrize('profile_host', [True, False])
-def test_profile_proxy_tls(proxy_session, monkeypatch, profile_host):
+@pytest.mark.parametrize('ca_bundle, client_cert', [
+    ('ca.pem', 'client.pem'), ('', 'client.pem'), ('ca.pem', ''), ('', '')
+])
+def test_profile_proxy_tls(proxy_session, monkeypatch, profile_host, ca_bundle, client_cert):
     """Load TLS settings for either an explicit proxy or the environment proxy."""
     monkeypatch.setenv('HTTPS_PROXY', 'https://env.invalid')
-    options = {'dev.proxy.ca_bundle': 'ca.pem', 'dev.proxy.client_cert': 'client.pem',
+    options = {'dev.proxy.ca_bundle': ca_bundle, 'dev.proxy.client_cert': client_cert,
                'dev.proxy.use_forwarding_for_https': 'true'}
     if profile_host:
         options['dev.proxy.host'] = 'https://profile.invalid'
@@ -376,8 +379,14 @@ def test_profile_proxy_tls(proxy_session, monkeypatch, profile_host):
         assert url == ('https://profile.invalid' if profile_host else 'https://env.invalid')
         with patch.object(transport, '_get_ssl_context') as context:
             transport._setup_proxy_ssl_context(url)
-            context.return_value.load_verify_locations.assert_called_once_with(cafile='ca.pem')
-            context.return_value.load_cert_chain.assert_called_once_with('client.pem')
+            if ca_bundle:
+                context.return_value.load_verify_locations.assert_called_once_with(cafile=ca_bundle)
+            else:
+                context.return_value.load_verify_locations.assert_not_called()
+            if client_cert:
+                context.return_value.load_cert_chain.assert_called_once_with(client_cert)
+            else:
+                context.return_value.load_cert_chain.assert_not_called()
         assert transport._get_request_target(endpoint, url) == endpoint
         assert transport._get_request_target(endpoint, 'http://proxy.invalid') == '/'
     finally:

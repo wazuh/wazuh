@@ -90,8 +90,8 @@ def set_profile_dict_config(boto_config: dict, profile: str, profile_config: dic
         if url:
             boto_config['config'].proxies = {'http': url, 'https': url}
         boto_config['config'].proxies_config = {
-            'proxy_ca_bundle': proxy.get('ca_bundle'),
-            'proxy_client_cert': proxy.get('client_cert'),
+            'proxy_ca_bundle': proxy.get('ca_bundle') or None,
+            'proxy_client_cert': proxy.get('client_cert') or None,
             'proxy_use_forwarding_for_https': proxy.get('use_forwarding_for_https', '').lower() == 'true',
         }
 
@@ -110,6 +110,8 @@ def _proxy_url(proxy: dict) -> Optional[str]:
             raise ProxyConfigError('Proxy authentication requires both username and password')
         if not host:
             raise ProxyConfigError('Proxy authentication requires a proxy host')
+        if ':' in user:
+            raise ProxyConfigError('Proxy username must not contain a colon')
         if not user.isascii() or not password.isascii():
             raise ProxyConfigError('Proxy username and password must contain only ASCII characters')
         auth = f"{quote(user, safe='')}:{quote(password, safe='')}@"

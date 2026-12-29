@@ -40,6 +40,7 @@ DB_TABLENAME = "test_table"
     ('username=example\npassword=', 'username and password'),
     ('username=démo\npassword=example', 'ASCII'),
     ('username=example\npassword=päss', 'ASCII'),
+    ('username=dept:example\npassword=sample', 'username must not contain a colon'),
     ('port=example', 'Invalid proxy port'),
     ('host=[example]', 'Invalid proxy host'),
 ])
