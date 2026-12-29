@@ -4,7 +4,7 @@ Docker-based runner for Wazuh's C unit test suites and the agent RTR checks, wit
 
 ## Overview
 
-`unit-tests.sh` runs, inside the `ghcr.io/wazuh/unit-tests:latest` image (Ubuntu 22.04 with GCC, MinGW, CMocka, Wine, lcov, cppcheck, astyle and valgrind) and on the checkout this script belongs to:
+`unit-tests.sh` runs, inside the `ghcr.io/wazuh/unit-tests:latest` image (Ubuntu 24.04 with GCC, MinGW, CMocka, Wine, lcov, cppcheck, astyle, valgrind, jsonschema and pytest) and on the checkout this script belongs to:
 
 1. A clean build (`make clean-deps`, `make clean`), then `make deps` and `make TARGET=manager TEST=1`.
 2. The manager CMocka suites under `src/unit_tests/` (configured with `-DTARGET=manager`), with coverage.
@@ -15,8 +15,8 @@ Docker-based runner for Wazuh's C unit test suites and the agent RTR checks, wit
 
 Each step writes `result-*.txt` and a `*.log` into `src/`, and the report is generated from the result files.
 
-The run works on the checkout itself, mounted into the container: it deletes `src/external/*` and
-cleans the main build tree (src/build) before the manager build and again before the Windows one, and each
+The run works on the checkout itself, mounted into the container: it deletes the dependencies downloaded into `src/external/` and
+cleans the main build tree (src/build) before the manager build, before the RTR checks and before the Windows one, and each
 `build.py -r` runs `make clean` first, so any build tree you had is gone afterwards; what is left is a `TARGET=winagent TEST=1` tree, whose flags stay cached for the next build (`make clean-internals` clears them).
 
 This is a local convenience, not a reproduction of CI: the CMocka suites run in CI in
@@ -26,11 +26,14 @@ This is a local convenience, not a reproduction of CI: the CMocka suites run in 
 ## Prerequisites
 
 - Docker with permission to run containers
-- Access to the `ghcr.io/wazuh/unit-tests:latest` image, or build it locally with `--build-image`
+- The `ghcr.io/wazuh/unit-tests:latest` image built locally with `--build-image`: the published one is built from the 4.x branches
 
 ## Usage
 
 ```bash
+# Build the Docker image (once, and after changing the Dockerfile)
+./unit-tests.sh --build-image
+
 # Run everything in the Docker image and print the report (default)
 ./unit-tests.sh
 

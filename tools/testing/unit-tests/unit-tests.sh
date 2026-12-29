@@ -74,7 +74,7 @@ build() {
     local target="$1"
     >&2 echo "[*] Building $target => build-$target.log"
     {
-        find external/* > /dev/null 2>&1 || make deps TARGET=$target
+        make deps TARGET=$target
         make clean-internals
         make clean-windows
         make clean-test
@@ -118,7 +118,6 @@ run-ctest() {
 
 clean-build() {
     make clean-deps
-    rm -rf external/*
     make clean
 }
 
@@ -145,7 +144,7 @@ print-cmocka-tests() {
     if grep "Summary coverage rate:" $2 > /dev/null
     then
         echo -e "\n### Coverage\n\n|Coverage type|Percentage|Result|\n|---|---|---|"
-        sed -En 's/ +([[:alpha:]])([[:alpha:]]+)\.+: ([[:digit:]]+\.[[:digit:]]+%) \(([[:print:]]+)\)/|\U\1\L\2|\3|\4|/p' $2
+        sed -En 's/ +([[:alpha:]])([[:alpha:]]+)\.+: ([[:digit:]]+\.[[:digit:]]+%) \(([[:print:]]+)\)/|\U\1\L\2|\3|\4|/p' $2 | awk '!seen[$0]++' # lcov 2.x prints the summary twice
     fi
 }
 
@@ -243,6 +242,9 @@ if $DO_BUILD; then
     cmocka-tests manager > result-cmocka-manager.txt
     run-ctest > result-ctest.txt
 
+    # The agent must not build with the manager dependencies
+    clean-build > /dev/null 2>&1
+
     # RTR tests for components
     declare -A components=( \
         [data_provider]=data_provider \
@@ -273,7 +275,7 @@ fi
 # Default mode: run through Docker and generate results
 if [[ "$DO_DOCKER" == "true" ]]; then
     >&2 echo "[*] Running unit tests through Docker (jobs=$JOBS)..."
-    docker run --rm \
+    docker run --rm --ulimit nofile=65536 \
         -v "$ROOT_DIR:/src" \
         -w /src \
         -u "$(id -u):$(id -g)" \
