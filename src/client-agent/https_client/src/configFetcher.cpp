@@ -15,13 +15,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <system_error>
 
 namespace
 {
-    /// Safety bound for a config download: merged.mg is normally KB-scale, so
-    /// this only exists to stop a hostile or faulty manager exhausting the disk.
-    constexpr uint64_t CONFIG_MAX_DOWNLOAD_BYTES = 64ULL * 1024 * 1024;
-
     std::string lowered(std::string value)
     {
         std::transform(value.begin(), value.end(), value.begin(),
@@ -30,6 +27,27 @@ namespace
             return std::tolower(character);
         });
         return value;
+    }
+
+    ConfigDownloadFailure failureOf(const RetrySender::Result& result)
+    {
+        if (result.outcome != OutcomeClass::Unreachable || !stoppedByAgent(result.response))
+        {
+            return ConfigDownloadFailure::Other;
+        }
+
+        if (result.response.fileWriteError != 0)
+        {
+            return ConfigDownloadFailure::NotWritten;
+        }
+
+        return result.response.sizeLimitExceeded ? ConfigDownloadFailure::TooLarge : ConfigDownloadFailure::TimedOut;
+    }
+
+    std::string writeErrorDetail(const std::string& path, int error)
+    {
+        return error == 0 ? std::string {} :
+               path + ": " + std::generic_category().message(error);
     }
 } // namespace
 
@@ -47,15 +65,14 @@ ConfigFetcher::ConfigFetcher(const ModuleConfig& config, IHttpPerformer& perform
 {
 }
 
-std::shared_ptr<SpoolFile> ConfigFetcher::fetch(const std::string& expectedHash, const std::string& configToken,
-                                                Waiter& waiter)
+ConfigDownload ConfigFetcher::fetch(const std::string& expectedHash, const std::string& configToken, Waiter& waiter)
 {
     std::shared_ptr<SpoolFile> spool = m_spoolFactory.spool(nullptr, 0); // Empty target file.
 
     if (!spool)
     {
         LOGFN_WARN(m_logFn, "Config download skipped: no spool file available.");
-        return nullptr;
+        return {nullptr, ConfigDownloadFailure::Other, {}};
     }
 
     nlohmann::ordered_json request {{"resource_type", "config"}};
@@ -71,7 +88,8 @@ std::shared_ptr<SpoolFile> ConfigFetcher::fetch(const std::string& expectedHash,
     spec.body = reinterpret_cast<const uint8_t*>(body.data());
     spec.bodyLength = body.size();
     spec.responseFilePath = spool->path();
-    spec.maxResponseBytes = CONFIG_MAX_DOWNLOAD_BYTES;
+    spec.maxResponseBytes = m_config.configMaxDownloadBytes;
+    spec.retryStoppedReply = false; // ControlStream waits before it tries the same configuration again.
     spec.timeoutMs = m_config.statefulTimeoutMs; // The large-transfer class.
     // Offer zstd (#38514): libcurl decodes the reply, so the cap above and the hash check below
     // both see the plain bytes. A manager that doesn't compress just answers plain.
@@ -90,7 +108,7 @@ std::shared_ptr<SpoolFile> ConfigFetcher::fetch(const std::string& expectedHash,
     if (result.outcome != OutcomeClass::Ok)
     {
         logFailedDownload(expectedHash, result);
-        return nullptr;
+        return {nullptr, failureOf(result), writeErrorDetail(spool->path(), result.response.fileWriteError)};
     }
 
     m_undecodableLimiter.reset(); // A later decoding failure is a new incident, reported at once.
@@ -103,10 +121,10 @@ std::shared_ptr<SpoolFile> ConfigFetcher::fetch(const std::string& expectedHash,
         LOGFN_WARN(m_logFn, "Downloaded config hash %s does not match the advertised %s; "
                    "discarding it.", actualHash ? actualHash->c_str() : "(unreadable)",
                    expectedHash.c_str());
-        return nullptr; // RAII deletes the file.
+        return {nullptr, ConfigDownloadFailure::Other, {}}; // RAII deletes the file.
     }
 
-    return spool;
+    return {spool, ConfigDownloadFailure::None, {}};
 }
 
 void ConfigFetcher::logFailedDownload(const std::string& expectedHash, const RetrySender::Result& result)
@@ -119,13 +137,21 @@ void ConfigFetcher::logFailedDownload(const std::string& expectedHash, const Ret
         return;
     }
 
+    if (failureOf(result) == ConfigDownloadFailure::TooLarge)
+    {
+        LOGFN_DEBUG1(m_logFn, "Config download stopped at %llu bytes "
+                     "(agent.https_config_max_download_bytes).",
+                     static_cast<unsigned long long>(m_config.configMaxDownloadBytes));
+        return;
+    }
+
     // A permanent rejection (a 400 the manager repeats for the same request) never clears
     // by itself and leaves the startup gate closed on a fresh install, so it is logged at
     // WARN, once per advertised hash. Any other failure is expected, self-correcting noise:
     // it can legitimately happen whenever the manager's config_hash doesn't (yet) resolve
     // to real content -- e.g. its "0" sentinel for "nothing resolved yet for this group
     // set" right after a group membership change (confirmed with the manager team) -- and
-    // the next notify simply re-triggers it either way.
+    // a later notify simply re-triggers it either way.
     if (result.outcome == OutcomeClass::Permanent && expectedHash != m_lastRejectedHash)
     {
         m_lastRejectedHash = expectedHash;
@@ -137,7 +163,7 @@ void ConfigFetcher::logFailedDownload(const std::string& expectedHash, const Ret
     }
 
     LOGFN_DEBUG1(m_logFn,
-                 "Config download failed (%s)%s; the next notify re-triggers it.",
+                 "Config download failed (%s)%s; a later notify re-triggers it.",
                  outcomeName(result.outcome),
                  transportReason(result.response.curlError).c_str());
 }

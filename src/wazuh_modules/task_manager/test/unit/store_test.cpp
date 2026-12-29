@@ -140,6 +140,23 @@ TEST_F(StoreTest, TheAdmissionBoundIsExact)
     EXPECT_EQ(m_store->createManagerTask(third).result, CreateResult::QueueFull);
 }
 
+TEST_F(StoreTest, ARepeatedIdCollidesEvenWhenTheTypeIsAtItsBound)
+{
+    auto first {request("a")};
+    first.maxPending = 1;
+    ASSERT_EQ(m_store->createManagerTask(first).result, CreateResult::Created);
+
+    // The bound is reached, and the id is one already stored: the answer is the stored task, not
+    // a refusal the caller would retry.
+    const auto repeated {m_store->createManagerTask(first)};
+    EXPECT_EQ(repeated.result, CreateResult::Collided);
+    EXPECT_EQ(repeated.taskId, "a");
+
+    auto other {request("b")};
+    other.maxPending = 1;
+    EXPECT_EQ(m_store->createManagerTask(other).result, CreateResult::QueueFull);
+}
+
 TEST_F(StoreTest, ClaimTakesTheEarliestEligibleRowAndSkipsFutureOnes)
 {
     auto early {request("early")};

@@ -33,6 +33,14 @@ using handshake_query_callback_t =
     std::function<bool(char* cluster_name, size_t cluster_name_size,
                        char* agent_groups, size_t agent_groups_size)>;
 
+/// @brief Outcome of AgentInfoImpl::checkAndRecordTask().
+enum class TaskRecordResult
+{
+    Recorded,   ///< The task_id was new and is now recorded: dispatch the task.
+    Duplicate,  ///< The task_id was already recorded: drop the task.
+    Unavailable ///< The check or the insert could not run: the task is neither recorded nor a duplicate.
+};
+
 class AgentInfoImpl
 {
     public:
@@ -145,10 +153,11 @@ class AgentInfoImpl
         /// this same agent_info.db (rather than a private flat file), keyed by task_id.
         /// Atomically checks whether taskId was already recorded and, if not, records it.
         /// @param taskId The task_id to check and record
-        /// @return true when taskId was new and is now recorded (dispatch it); false when it is
-        ///         a duplicate, or when the check/insert itself failed (fail closed -- callers
-        ///         must not dispatch a task whose durability could not be confirmed).
-        bool checkAndRecordTask(const std::string& taskId);
+        /// @return Recorded when taskId was new and is now recorded (dispatch it); Duplicate when
+        ///         it was already recorded; Unavailable when DBSync is gone or the check/insert
+        ///         failed. Callers must not dispatch on Unavailable, but must not treat it as a
+        ///         duplicate either: the task can still be dispatched once the registry answers.
+        TaskRecordResult checkAndRecordTask(const std::string& taskId);
 
         /// @brief Prune the `tasks` table: entries older than ttlSeconds, then (if still over
         /// maxEntries) the oldest surplus entries. Safe to call periodically.
@@ -393,8 +402,6 @@ class AgentInfoImpl
 
         /// @brief Function to query agentd for fresh handshake data (cluster_name,
         /// agent_groups) on every populateAgentMetadata() cycle, instead of a one-time cached copy.
-        /// Only cluster_name is tracked from it - see populateAgentMetadata() for why
-        /// agent_groups deliberately keeps its own, separate one-shot-at-startup handling.
         handshake_query_callback_t m_handshakeQueryFunction;
 
         /// @brief True once a live handshake query has succeeded at least once. Until then,
@@ -405,6 +412,9 @@ class AgentInfoImpl
 
         /// @brief Last successfully live-queried cluster_name
         std::string m_lastLiveClusterName;
+
+        /// @brief Last successfully live-queried agent groups (CSV, empty when agentd has none)
+        std::string m_lastLiveAgentGroups;
 
     protected:
         /// @brief Sync protocol for agent synchronization

@@ -430,7 +430,8 @@ namespace remoted::auth
             while (offset < bytesRead)
             {
                 const auto* event = reinterpret_cast<const struct inotify_event*>(buffer + offset);
-                if (event->mask & (IN_IGNORED | IN_MOVE_SELF | IN_DELETE_SELF))
+                // Not IN_IGNORED: the inotify_rm_watch() below queues one, so re-arming on it never ends.
+                if (event->mask & (IN_MOVE_SELF | IN_DELETE_SELF))
                 {
                     watchInvalidated = true;
                 }

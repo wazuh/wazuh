@@ -64,6 +64,13 @@ digits and `_` `.`, plus `*` `/` `-` in the value.
 non-empty object of operators: `AND`, `OR` and `NOT` hold one rule or a non-empty list of rules, `MATCH`,
 `MATCH$`, `FIND` and `FIND$` hold a non-empty object. Any other key, `{}` and `{"OR": []}` are refused.
 
+When the operand of `AND`, `OR` or `NOT` is an object of several functions, each function is a clause of
+its own: `{"NOT": {"MATCH": a, "FIND": b}}` is evaluated as `{"NOT": [{"MATCH": a}, {"FIND": b}]}` and
+excludes only a context that matches both `a` and `b`, and `{"AND": {"MATCH": a, "FIND": b}}` needs both.
+An object of several functions that is the rule itself or an element of a list is one clause, which
+matches if any of its functions matches. An empty operator, which a rule carried over from an earlier
+database can still hold, never matches.
+
 Linking a role a user already has, or a policy a role already has, fails with `4017` or `4011` whether
 or not `position` is given: a link is never moved by linking it again. To reorder, unlink it and link it
 at the new `position`.
@@ -270,7 +277,7 @@ not an escalation, but grant `users_admin` only to whom you would trust with rem
 | `wazuh_indexer_readonly` | `user_name` is `wazuh-readonly` |
 | `wazuh_indexer_demo` | `user_name` is `wazuh-demo` |
 
-These reserved rules are evaluated only for the `wazuh-internal-client` user (ID 2); rules created through the API
+All five use `FIND`, which matches the key and value at any depth of the context. These reserved rules are evaluated only for the `wazuh-internal-client` user (ID 2); rules created through the API
 apply to any user with `allow_run_as`.
 
 ---

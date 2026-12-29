@@ -4,7 +4,9 @@ from enum import Enum, auto
 
 
 # Pattern to allow mapping strings of helpers and refs
-REF_STR_PATTERN = '^\\$[\\w\\.]+$'
+# A complete engine reference: field name characters, '.' between levels and the escapes the engine accepts.
+# Trailing whitespace is the ASCII set the engine skips, which '\s' would widen to Unicode spaces
+REF_STR_PATTERN = '^\\$(?:[A-Za-z0-9_@#\\-/:?.]|\\\\[.\\\\()\\[\\],])+[ \\t\\n\\v\\f\\r]*$'
 HELPER_STR_PATTERN = '^[\\w]+\\(.*\\)$'
 HELPER_REF_STR_PATTERN = f'{REF_STR_PATTERN}|{HELPER_STR_PATTERN}'
 

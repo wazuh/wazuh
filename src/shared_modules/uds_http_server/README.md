@@ -86,6 +86,11 @@ outstanding at that deadline closes the session like any stalled write. A final 
 the body completed (the body-timeout `400`, a shutdown `503`) is final for the request too: a body that
 arrives afterwards never reaches the handler.
 
+The listen queue is as long as `maxConnections` (never shorter than the build host's `SOMAXCONN`;
+the kernel caps it at `net.core.somaxconn`). `SOMAXCONN` alone is 128 on the host the packages are
+built on, so a burst of more than that many connects was refused at `connect()` with `EAGAIN`, well
+under the advertised connection limit and without the `503` the limit itself answers with.
+
 ## Architecture
 
 Request pipeline — one connection, from accept to reply (deferred path included):
@@ -162,7 +167,7 @@ chain must re-arm itself), both in `src/asioUdsHttpServer.cpp`.
 | `include/uds_http_server/udsHttpServerFactory.hpp` | `makeUdsHttpServer()` — the transport swap point |
 | `include/uds_http_server/logThrottle.hpp` | Lock-free per-window log throttle (returns a decision; never logs itself) |
 | `include/uds_http_server/socketPathCheck.hpp` | Bind-feasibility pre-flight for fail-fast startups |
-| `include/uds_http_server/jsonNestingDepth.hpp` | `exceedsNestingDepth()` / `MAX_JSON_NESTING_DEPTH` (256): the raw-bytes nesting check a JSON-parsing route runs before building a DOM (inventory sync, task_manager); not used by the server itself |
+| `include/uds_http_server/jsonNestingDepth.hpp` | `exceedsNestingDepth()` / `MAX_JSON_NESTING_DEPTH` (256): the raw-bytes nesting check a JSON-parsing route runs before building a DOM (inventory sync, task_manager, wazuh_db's `POST /v1/agents/sync`); not used by the server itself |
 | `src/asioUdsHttpServer.{hpp,cpp}` | The entire implementation: asio + llhttp behind the PImpl |
 | `src/requestParser.{hpp,cpp}` | llhttp wrapper + limits; asio-free and logger-free so tests drive it with byte strings |
 | `src/inFlightBudget.hpp` | Lock-free byte budget with RAII reservations (private: observed through `diagnostics()`) |

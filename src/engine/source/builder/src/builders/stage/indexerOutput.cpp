@@ -28,10 +28,14 @@ constexpr size_t MAX_INDEX_NAME_SIZE = 255;
  * Linear scan instead of std::regex: libstdc++'s regex recurses per character, so an unbounded name overflows the
  * stack.
  *
+ * @param indexName Index name as written in the asset.
+ * @param fixedSize Set to the number of characters of the name outside its placeholders: the shortest name any event
+ * can produce, since a placeholder may be replaced with an empty value.
  * @return Map of each placeholder (`${field}`) to its field path, or nullopt if the name is invalid.
  */
-std::optional<std::map<std::string, std::string>> parseIndexName(std::string_view indexName)
+std::optional<std::map<std::string, std::string>> parseIndexName(std::string_view indexName, size_t& fixedSize)
 {
+    fixedSize = 0;
     if (indexName.substr(0, INDEX_PREFIX.size()) != INDEX_PREFIX)
     {
         return std::nullopt;
@@ -39,12 +43,14 @@ std::optional<std::map<std::string, std::string>> parseIndexName(std::string_vie
 
     std::map<std::string, std::string> placeholders;
     size_t pos = INDEX_PREFIX.size();
+    fixedSize = INDEX_PREFIX.size();
     while (pos < indexName.size())
     {
         const char c = indexName[pos];
         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-')
         {
             ++pos;
+            ++fixedSize;
             continue;
         }
 
@@ -156,7 +162,8 @@ base::Expression indexerOutputBuilder(const json::Json& definition,
 
     // Index name can’t contain any of the following characters:
     // ' ', ',', ':', '"', '*', '+', '/', '\', '|', '?', '#', '>', or '<'
-    auto parsedPlaceholders = parseIndexName(indexName);
+    size_t fixedSize = 0;
+    auto parsedPlaceholders = parseIndexName(indexName, fixedSize);
     if (!parsedPlaceholders)
     {
         throw std::runtime_error(
@@ -164,6 +171,26 @@ base::Expression indexerOutputBuilder(const json::Json& definition,
                         "lowercase letters, numbers, dots, hyphens, or placeholders but got '{}'",
                         syntax::asset::INDEXER_OUTPUT_KEY,
                         indexName));
+    }
+
+    // The prefix alone names no data stream
+    if (indexName.size() == INDEX_PREFIX.size())
+    {
+        throw std::runtime_error(fmt::format("Stage '{}' expects a name after the '{}' prefix of the index name",
+                                             syntax::asset::INDEXER_OUTPUT_KEY,
+                                             INDEX_PREFIX));
+    }
+
+    // Same limit the operation applies to the name of each event: what is written outside the placeholders is in
+    // every name, so past the limit no event could be indexed. The message does not carry the name, of any size.
+    if (fixedSize > MAX_INDEX_NAME_SIZE)
+    {
+        throw std::runtime_error(
+            fmt::format("Stage '{}' expects an index name of at most {} characters but got {} characters outside "
+                        "placeholders",
+                        syntax::asset::INDEXER_OUTPUT_KEY,
+                        MAX_INDEX_NAME_SIZE,
+                        fixedSize));
     }
 
     // Extract placeholders and drop in map

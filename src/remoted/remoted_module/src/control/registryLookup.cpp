@@ -205,7 +205,7 @@ namespace remoted::control
         if (outcome.kind == LookupOutcome::Kind::Superseded)
         {
             LOGFN_DEBUG1(logFn(),
-                         "Agent %u: its membership changed while it was being read from wazuh-manager-db; the "
+                         "Agent %03u: its membership changed while it was being read from wazuh-manager-db; the "
                          "read is discarded and the waiting requests are told to retry.",
                          id);
         }

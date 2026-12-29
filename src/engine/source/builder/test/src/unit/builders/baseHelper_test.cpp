@@ -159,6 +159,31 @@ protected:
         EXPECT_CALL(*validator, validate(Matcher<const DotPath&>(_), Matcher<const schemf::ValidationToken&>(_)))
             .WillRepeatedly(Return(schemf::ValidationResult()));
     }
+
+    // Let any number of default map/filter operations build, so a definition that should fail cannot crash
+    void allowDefaultOperationBuilds()
+    {
+        auto& innerRegistry = registry->getRegistry<OpBuilderEntry>();
+        EXPECT_CALL(innerRegistry, get("map"))
+            .WillRepeatedly(Return(OpBuilderEntry {schemf::ValidationToken {}, OpBuilder {makeSimpleMapBuilder()}}));
+        EXPECT_CALL(innerRegistry, get("filter"))
+            .WillRepeatedly(Return(OpBuilderEntry {schemf::ValidationToken {}, OpBuilder {makeSimpleFilterBuilder()}}));
+        setupValidationOk();
+        EXPECT_CALL(*ctx, clone())
+            .WillRepeatedly(Invoke(
+                [this]() -> std::shared_ptr<IBuildCtx>
+                {
+                    auto cloneCtx = std::make_shared<MockBuildCtx>();
+                    ON_CALL(*cloneCtx, context()).WillByDefault(ReturnRef(context));
+                    ON_CALL(Const(*cloneCtx), context()).WillByDefault(ReturnRef(context));
+                    ON_CALL(*cloneCtx, isTestMode()).WillByDefault(Return(false));
+                    ON_CALL(*cloneCtx, validator()).WillByDefault(ReturnRef(*validator));
+                    ON_CALL(*cloneCtx, allowedFields()).WillByDefault(ReturnRef(*allowedFields));
+                    return cloneCtx;
+                }));
+        EXPECT_CALL(*ctx, definitions()).WillRepeatedly(ReturnRef(*definitions));
+        EXPECT_CALL(*definitions, contains(_)).WillRepeatedly(Return(false));
+    }
 };
 
 /***************************
@@ -720,6 +745,123 @@ TEST_F(BaseHelperTest, JsonDefinitionStringPlainValue)
 {
     // Plain string (not helper, not reference) -> default helper
     json::Json def(R"({"target.field": "just a plain string"})");
+
+    setupRegistry("map", OpBuilder {makeSimpleMapBuilder()});
+    setupValidationOk();
+    auto cloneCtx = setupClone();
+    EXPECT_CALL(*ctx, definitions()).WillRepeatedly(ReturnRef(*definitions));
+
+    auto expr = baseHelperBuilder(def, ctx, HelperType::MAP);
+    ASSERT_NE(expr, nullptr);
+}
+
+namespace
+{
+// Builds the definition and returns the build error, or an empty string when it builds
+std::string buildError(const json::Json& def, const std::shared_ptr<MockBuildCtx>& ctx, HelperType helperType)
+{
+    try
+    {
+        baseHelperBuilder(def, ctx, helperType);
+    }
+    catch (const std::runtime_error& e)
+    {
+        return e.what();
+    }
+    return "";
+}
+} // namespace
+
+TEST_F(BaseHelperTest, JsonDefinitionStringReferenceTrailingWhitespace)
+{
+    // Whitespace after the reference is not part of the field name
+    json::Json def(R"({"target.field": "$some.ref.field \t\r\n"})");
+
+    setupRegistry("map", OpBuilder {makeSimpleMapBuilder()});
+    setupValidationOk();
+    auto cloneCtx = setupClone();
+    EXPECT_CALL(*ctx, definitions()).WillRepeatedly(ReturnRef(*definitions));
+    EXPECT_CALL(*definitions, contains(_)).WillRepeatedly(Return(false));
+
+    auto expr = baseHelperBuilder(def, ctx, HelperType::MAP);
+    ASSERT_NE(expr, nullptr);
+}
+
+TEST_F(BaseHelperTest, JsonDefinitionStringReferenceWithArithmetic)
+{
+    // A reference followed by an expression is not a reference value: nothing is computed
+    json::Json def(R"({"target.field": "$source.bytes + $destination.bytes"})");
+    allowDefaultOperationBuilds();
+
+    auto error = buildError(def, ctx, HelperType::MAP);
+    EXPECT_THAT(error,
+                testing::HasSubstr("Failed to parse helper reference 'target.field: $source.bytes + "
+                                   "$destination.bytes'"));
+    EXPECT_THAT(error, testing::HasSubstr("End of string expected at 14"));
+}
+
+TEST_F(BaseHelperTest, JsonDefinitionStringReferenceWithTrailingText)
+{
+    json::Json def(R"({"target.field": "$event.original this text is ignored"})");
+    allowDefaultOperationBuilds();
+
+    auto error = buildError(def, ctx, HelperType::MAP);
+    EXPECT_THAT(error, testing::HasSubstr("'target.field: $event.original this text is ignored'"));
+    EXPECT_THAT(error, testing::HasSubstr("End of string expected at 16"));
+}
+
+TEST_F(BaseHelperTest, JsonDefinitionStringReferenceUnescapedParenthesis)
+{
+    // An unescaped parenthesis ends the field name
+    json::Json def(R"json({"target.field": "$x.Group(s)"})json");
+    allowDefaultOperationBuilds();
+
+    auto error = buildError(def, ctx, HelperType::MAP);
+    EXPECT_THAT(error, testing::HasSubstr("'target.field: $x.Group(s)'"));
+    EXPECT_THAT(error, testing::HasSubstr("End of string expected at 8"));
+}
+
+TEST_F(BaseHelperTest, JsonDefinitionStringReferenceUnescapedBracket)
+{
+    // An unescaped bracket ends the field name; array elements are reached with ".0"
+    json::Json def(R"json({"target.field": "$x.nodes[0].name"})json");
+    allowDefaultOperationBuilds();
+
+    auto error = buildError(def, ctx, HelperType::MAP);
+    EXPECT_THAT(error, testing::HasSubstr("'target.field: $x.nodes[0].name'"));
+    EXPECT_THAT(error, testing::HasSubstr("End of string expected at 8"));
+}
+
+TEST_F(BaseHelperTest, JsonDefinitionFilterReferenceWithExpression)
+{
+    // A check list compares against a single reference; a condition belongs in a check expression
+    allowDefaultOperationBuilds();
+    json::Json orDef(R"({"target.field": "$event.code OR something"})");
+    auto error = buildError(orDef, ctx, HelperType::FILTER);
+    EXPECT_THAT(error, testing::HasSubstr("'target.field: $event.code OR something'"));
+    EXPECT_THAT(error, testing::HasSubstr("End of string expected at 12"));
+
+    json::Json conditionDef(
+        R"json({"_fortinet.resolved": "$_fortinet.resolved==\"FAIL\" OR ($_fortinet.sub_type==\"admin\" AND $_fortinet.status==\"failure\")"})json");
+    error = buildError(conditionDef, ctx, HelperType::FILTER);
+    EXPECT_THAT(error, testing::HasSubstr("'_fortinet.resolved: $_fortinet.resolved==\"FAIL\" OR"));
+    EXPECT_THAT(error, testing::HasSubstr("End of string expected at 19"));
+}
+
+TEST_F(BaseHelperTest, JsonDefinitionArrayReferenceWithTrailingText)
+{
+    json::Json def(R"({"target.field": ["$a", "$b + 1"]})");
+    allowDefaultOperationBuilds();
+
+    auto error = buildError(def, ctx, HelperType::MAP);
+    EXPECT_THAT(error, testing::HasSubstr("'target.field.1: $b + 1'"));
+    EXPECT_THAT(error, testing::HasSubstr("End of string expected at 3"));
+}
+
+TEST_F(BaseHelperTest, JsonDefinitionStringLeadingWhitespaceIsLiteral)
+{
+    // Only a value that starts with '$' is a reference; leading whitespace is never trimmed
+    json::Json def(R"({"target.field": "  $some.ref"})");
 
     setupRegistry("map", OpBuilder {makeSimpleMapBuilder()});
     setupValidationOk();

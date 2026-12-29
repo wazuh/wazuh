@@ -36,9 +36,17 @@
 #endif
 
 /* Internal structures */
+/* What tells one version of a shared file from another. The modification time alone is not enough:
+ * a rewrite can land in the timestamp an earlier scan already recorded. */
+typedef struct _file_stamp {
+    struct timespec m_time;
+    off_t size;
+    ino_t inode;
+} file_stamp;
+
 typedef struct _file_time {
     char *name;
-    time_t m_time;
+    file_stamp stamp;
 } file_time;
 
 typedef struct group_t {
@@ -144,12 +152,27 @@ STATIC void process_deleted_multi_groups(bool initial_scan);
  * @brief Add file time structure to group hash table
  * @param _f_time File time table to update
  * @param name File name
- * @param m_time File last modified time
+ * @param attrib File attributes, as returned by stat
  */
-STATIC void ftime_add(OSHash **_f_time, const char *name, const time_t m_time);
+STATIC void ftime_add(OSHash **_f_time, const char *name, const struct stat *attrib);
 
 /**
- * @brief Compare and check if the file time has changed
+ * @brief Take from a file's attributes what tells this version of the file from another
+ * @param attrib File attributes, as returned by stat
+ * @return Modification time (with nanoseconds), size and inode of the file
+ */
+STATIC file_stamp file_stamp_from_stat(const struct stat *attrib);
+
+/**
+ * @brief Check whether two stamps belong to the same version of a file
+ * @return true Same modification time (to the nanosecond), size and inode
+ * @return false Any of them differs
+ */
+STATIC bool file_stamp_equal(const file_stamp *a, const file_stamp *b);
+
+/**
+ * @brief Compare and check if the files of a group have changed: a file added, removed, or with
+ *        another modification time (to the nanosecond), size or inode
  * @param old_time File time table of previous scan
  * @param new_time File time table of new scan
  * @return true Changed
@@ -657,6 +680,20 @@ STATIC cJSON *assign_group_to_agent_worker(const char *agent_id, const char *md5
     return data_json;
 }
 
+/* Keep serving the current merged file after a failed build */
+static void c_group_build_failed(OSHash **_f_time, os_md5 *_merged_sum, const char *merged) {
+    os_md5 md5sum;
+
+    // The first build of a group has no sum yet
+    if (!(*_merged_sum)[0] && OS_MD5_File(merged, md5sum, OS_TEXT) == 0) {
+        snprintf((*_merged_sum), sizeof((*_merged_sum)), "%s", md5sum);
+    }
+
+    // Never matches the next scan, so the build is retried at every scan until it succeeds
+    const struct stat never = { .st_ino = 0 };
+    ftime_add(_f_time, SHAREDCFG_FILENAME, &never);
+}
+
 /* Generate merged file for groups */
 STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, char *sharedcfg_dir, bool create_merged, bool is_multigroup) {
     os_md5 md5sum;
@@ -706,17 +743,31 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
         if (create_merged) {
             if (merged_ok == 0) {
                 fclose(finalfp);
+                if (disk_storage) {
+                    unlink(merged_tmp);
+                }
                 os_free(finalbuf);
+                c_group_build_failed(_f_time, _merged_sum, merged);
                 return;
             }
         }
 
         if (create_merged) {
-            fclose(finalfp);
+            if (fclose(finalfp) != 0) {
+                merror("Unable to write the merged file of group '%s' due to [(%d)-(%s)].", group, errno, strerror(errno));
+                if (disk_storage) {
+                    unlink(merged_tmp);
+                }
+                os_free(finalbuf);
+                c_group_build_failed(_f_time, _merged_sum, merged);
+                return;
+            }
 
             if (disk_storage) {
                 if (OS_MD5_File(merged_tmp, md5sum_tmp, OS_TEXT) != 0) {
                     merror("Accessing file '%s'", merged_tmp);
+                    unlink(merged_tmp);
+                    c_group_build_failed(_f_time, _merged_sum, merged);
                     return;
                 }
             } else {
@@ -727,20 +778,35 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
 
             if ((OS_MD5_File(merged, md5sum, OS_TEXT) != 0) || (strcmp(md5sum_tmp, md5sum) != 0)) {
                 if (disk_storage) {
-                    OS_MoveFile(merged_tmp, merged);
+                    merged_ok = OS_MoveFile(merged_tmp, merged) == 0;
                 } else {
+                    // A failed write must not truncate the current merged file
                     int oldmask = umask(0007);
-                    finalfp = wfopen(merged, "w");
+                    finalfp = wfopen(merged_tmp, "w");
                     umask(oldmask);
 
                     if (finalfp == NULL) {
-                        merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged, errno, strerror(errno));
+                        merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
                         os_free(finalbuf);
+                        c_group_build_failed(_f_time, _merged_sum, merged);
                         return;
                     }
-                    fwrite(finalbuf, finalsize, 1, finalfp);
-                    fclose(finalfp);
+                    merged_ok = fwrite(finalbuf, finalsize, 1, finalfp) == 1;
+                    if (fclose(finalfp) != 0 || !merged_ok) {
+                        merror("Unable to write file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
+                        unlink(merged_tmp);
+                        os_free(finalbuf);
+                        c_group_build_failed(_f_time, _merged_sum, merged);
+                        return;
+                    }
                     os_free(finalbuf);
+                    merged_ok = OS_MoveFile(merged_tmp, merged) == 0;
+                }
+                if (!merged_ok) {
+                    merror("Unable to replace file: '%s'.", merged);
+                    unlink(merged_tmp);
+                    c_group_build_failed(_f_time, _merged_sum, merged);
+                    return;
                 }
             } else {
                 if (disk_storage) {
@@ -758,7 +824,7 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
         if (w_stat(merged, &attrib) != 0) {
             merror("Unable to get entry attributes '%s'", merged);
         } else {
-            ftime_add(_f_time, SHAREDCFG_FILENAME, attrib.st_mtime);
+            ftime_add(_f_time, SHAREDCFG_FILENAME, &attrib);
         }
     } else if (create_merged) {
         merror("Accessing file '%s'", merged);
@@ -1290,7 +1356,7 @@ STATIC int validate_shared_files(const char *src_path, FILE *finalfp, OSHash **_
             continue;
         }
         int ignored = 0;
-        time_t *modify_time = NULL;
+        file_stamp *invalid_stamp = NULL;
         struct stat attrib;
 
         if (snprintf(file, MAX_SHARED_PATH + 1, "%s/%s", src_path, files[i]) > MAX_SHARED_PATH) {
@@ -1328,19 +1394,18 @@ STATIC int validate_shared_files(const char *src_path, FILE *finalfp, OSHash **_
             }
         } else {
             // Is a file
-            if (modify_time = (time_t*) OSHash_Get(invalid_files, file), modify_time != NULL) {
-                time_t last_modify;
+            if (invalid_stamp = (file_stamp *) OSHash_Get(invalid_files, file), invalid_stamp != NULL) {
+                file_stamp last_stamp = file_stamp_from_stat(&attrib);
 
-                last_modify = attrib.st_mtime;
                 ignored = 1;
 
-                if (*modify_time != last_modify) {
-                    *modify_time = last_modify;
+                if (!file_stamp_equal(invalid_stamp, &last_stamp)) {
+                    *invalid_stamp = last_stamp;
                     if (checkBinaryFile(file)) {
-                        OSHash_Set(invalid_files, file, modify_time);
+                        OSHash_Set(invalid_files, file, invalid_stamp);
                         mdebug1("File '%s' modified but still invalid.", file);
                     } else {
-                        os_free(modify_time);
+                        os_free(invalid_stamp);
                         OSHash_Delete(invalid_files, file);
                         mdebug1("File '%s' is valid after last modification.", file);
                         ignored = 0;
@@ -1350,13 +1415,13 @@ STATIC int validate_shared_files(const char *src_path, FILE *finalfp, OSHash **_
                 if (checkBinaryFile(file)) {
                     int ret_val;
 
-                    os_calloc(1, sizeof(time_t), modify_time);
+                    os_calloc(1, sizeof(file_stamp), invalid_stamp);
 
-                    *modify_time = attrib.st_mtime;
+                    *invalid_stamp = file_stamp_from_stat(&attrib);
                     ignored = 1;
 
-                    if (ret_val = OSHash_Add(invalid_files, file, modify_time), ret_val != 2) {
-                        os_free(modify_time);
+                    if (ret_val = OSHash_Add(invalid_files, file, invalid_stamp), ret_val != 2) {
+                        os_free(invalid_stamp);
                         if (ret_val == 0) {
                             merror("Unable to add file '%s' to hash table of invalid files.", file);
                         }
@@ -1374,7 +1439,7 @@ STATIC int validate_shared_files(const char *src_path, FILE *finalfp, OSHash **_
                     }
                 }
                 if (!is_multigroup) {
-                    ftime_add(_f_time, file, attrib.st_mtime);
+                    ftime_add(_f_time, file, &attrib);
                 }
             }
         }
@@ -1385,7 +1450,6 @@ STATIC int validate_shared_files(const char *src_path, FILE *finalfp, OSHash **_
 
 STATIC void copy_directory(const char *src_path, const char *dst_path, char *group) {
     unsigned int i;
-    time_t *modify_time = NULL;
     int ignored;
     DIR *dir;
     char ** files;
@@ -1432,7 +1496,7 @@ STATIC void copy_directory(const char *src_path, const char *dst_path, char *gro
 
             char agent_conf_chunck_message[PATH_MAX + 1]= {0};
 
-            if (modify_time = (time_t*) OSHash_Get(invalid_files, source_path), modify_time != NULL) {
+            if (OSHash_Get(invalid_files, source_path) != NULL) {
                 ignored = 1;
             }
             if (!ignored) {
@@ -1468,10 +1532,20 @@ STATIC void copy_directory(const char *src_path, const char *dst_path, char *gro
     return;
 }
 
-STATIC void ftime_add(OSHash **_f_time, const char *name, const time_t m_time) {
+STATIC file_stamp file_stamp_from_stat(const struct stat *attrib) {
+    file_stamp stamp = { .m_time = attrib->st_mtim, .size = attrib->st_size, .inode = attrib->st_ino };
+    return stamp;
+}
+
+STATIC bool file_stamp_equal(const file_stamp *a, const file_stamp *b) {
+    return a->m_time.tv_sec == b->m_time.tv_sec && a->m_time.tv_nsec == b->m_time.tv_nsec &&
+           a->size == b->size && a->inode == b->inode;
+}
+
+STATIC void ftime_add(OSHash **_f_time, const char *name, const struct stat *attrib) {
     file_time *file = NULL;
     os_calloc(1, sizeof(file_time), file);
-    file->m_time = m_time;
+    file->stamp = file_stamp_from_stat(attrib);
     os_strdup(name, file->name);
     if (OSHash_Add_ex((*_f_time), name, file) != 2) {
         os_free(file->name);
@@ -1508,7 +1582,7 @@ STATIC bool ftime_changed(OSHash *old_time, OSHash *new_time) {
             file_old = my_node->data;
 
             if (file_new = OSHash_Get_ex(new_time, file_old->name), file_new) {
-                if (file_old->m_time != file_new->m_time) {
+                if (!file_stamp_equal(&file_old->stamp, &file_new->stamp)) {
                     return true;
                 }
             } else {

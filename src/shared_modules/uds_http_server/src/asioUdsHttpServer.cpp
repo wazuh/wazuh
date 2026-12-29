@@ -725,13 +725,14 @@ namespace wazuh::uds_http
                         // that a 413/414/431 happened at all.
                         if (const auto decision = m_state->limitRejectThrottle.record())
                         {
+                            // A 414 has no target to name: the parser stops keeping it at the limit.
                             LOGFN_WARN(m_state->log,
                                        "Rejected %llu request(s) %s for exceeding a configured limit "
                                        "(last: %d on '%.128s').",
                                        static_cast<unsigned long long>(decision.total),
                                        decision.period().c_str(),
                                        m_parser.rejectStatus(),
-                                       requestPath().c_str());
+                                       m_parser.rejectStatus() == 414 ? "<too long>" : requestPath().c_str());
                         }
                         if (m_parser.rejectStatus() == 413)
                         {
@@ -1036,12 +1037,19 @@ namespace wazuh::uds_http
                 // leave no trace in either daemon.
                 if (const auto decision = m_state->noRouteThrottle.record())
                 {
+                    // A 405 is a route that exists under another method: "no route" would send the
+                    // reader looking for a missing path. A verb with no Method value reads as Get in
+                    // the request, so it is not named there.
                     LOGFN_WARN(m_state->log,
-                               "Answered %llu request(s) %s with %d: no route for %s '%.128s'.",
+                               m_pathMatchedOtherMethod
+                                   ? "Answered %llu request(s) %s with %d: method %s is not allowed on '%.128s'."
+                                   : "Answered %llu request(s) %s with %d: no route for %s '%.128s'.",
                                static_cast<unsigned long long>(decision.total),
                                decision.period().c_str(),
                                m_pathMatchedOtherMethod ? 405 : 404,
-                               methodToString(m_parser.request().method),
+                               m_pathMatchedOtherMethod && !m_parser.methodSupported()
+                                   ? "<unsupported>"
+                                   : methodToString(m_parser.request().method),
                                requestPath().c_str());
                 }
 
@@ -1559,7 +1567,13 @@ namespace wazuh::uds_http
             const stream_protocol::endpoint endpoint {socketPath};
             acceptor->open(endpoint.protocol());
             acceptor->bind(endpoint);
-            acceptor->listen(asio::socket_base::max_listen_connections);
+            // SOMAXCONN is a constant of the build host (128 on the one the packages are built on), not
+            // the running kernel's limit: a burst of connects larger than it is refused at connect()
+            // (EAGAIN) long before the advertised connection limit, however fast the accepts run. Ask
+            // for a queue as long as that limit; the kernel caps it at net.core.somaxconn.
+            const auto backlog = std::max<std::size_t>(asio::socket_base::max_listen_connections,
+                                                       std::min<std::size_t>(state->config.maxConnections, 65535));
+            acceptor->listen(static_cast<int>(backlog));
 
             // Mandatory, not belt-and-braces: bind() applies the umask, so the mode it leaves behind
             // is whatever the daemon's umask allows. Without this, remoted (a different user, same

@@ -352,7 +352,7 @@ def sort_array(array: list, sort_by: list = None, sort_ascending: bool = True,
                 items_with_missing_keys = list()
                 copy_array = deepcopy(array)
                 for item in array:
-                    set(sort_by) & set(item.keys()) and items_with_missing_keys.append(
+                    any(item.get(a) is None for a in sort_by) and items_with_missing_keys.append(
                         copy_array.pop(copy_array.index(item)))
 
                 sorted_array = sorted(copy_array, key=lambda o: tuple(
@@ -1794,7 +1794,16 @@ class WazuhDBQuery(object):
             self.query += " WHERE " if 'WHERE' not in self.query else ' AND '
 
     def _process_filter(self, field_name, field_filter, q_filter):
-        if field_name in self.date_fields and not isinstance(q_filter['value'], (int, float)):
+        if q_filter['value'] is None and 'rbac' not in field_name:
+            # `null` addresses a field with no value, whatever the field holds (a date too): only equality has
+            # a meaning for it.
+            if q_filter['operator'] not in ('=', '!='):
+                raise WazuhError(1409, "Valid operators for a null value: =, !=. Used operator: {}".format(
+                    next((k for k, v in self.query_operators.items() if v == q_filter['operator']),
+                         q_filter['operator'])))
+            self.query += '{} IS {}null'.format(self.fields[field_name].split(' as ')[0],
+                                                'NOT ' if q_filter['operator'] == '!=' else '')
+        elif field_name in self.date_fields and not isinstance(q_filter['value'], (int, float)):
             # Filter a date, only if it is a string and it can be derived into a date.
             # If it matches the same format as DB (timestamp integer), filter directly by value (next if cond).
             self._filter_date(q_filter, field_name)
@@ -1802,20 +1811,17 @@ class WazuhDBQuery(object):
             self.query += f"{field_name.lstrip('rbac_')} {q_filter['operator']} (:{field_filter})"
             self.request[field_filter] = q_filter['value']
         else:
-            if q_filter['value'] is not None:
-                self.request[field_filter] = q_filter['value'] if field_name != "version" else re.sub(
-                    r'([a-zA-Z])([v])', r'\1 \2', q_filter['value'])
-                self.query += '{} {} :{}'.format(self.fields[field_name].split(' as ')[0], q_filter['operator'],
-                                                 field_filter)
-                if q_filter['operator'] == 'LIKE':
-                    # '~' is a substring match, as on the collections filtered in memory: '%' and '_' are literal
-                    self.request[field_filter] = "%{}%".format(escape_like(self.request[field_filter]))
-                    self.query += " ESCAPE '\\'"
-                if not field_filter.isdigit():
-                    # filtering without being uppercase/lowercase sensitive
-                    self.query += ' COLLATE NOCASE'
-            else:
-                self.query += '{} IS null'.format(self.fields[field_name])
+            self.request[field_filter] = q_filter['value'] if field_name != "version" else re.sub(
+                r'([a-zA-Z])([v])', r'\1 \2', q_filter['value'])
+            self.query += '{} {} :{}'.format(self.fields[field_name].split(' as ')[0], q_filter['operator'],
+                                             field_filter)
+            if q_filter['operator'] == 'LIKE':
+                # '~' is a substring match, as on the collections filtered in memory: '%' and '_' are literal
+                self.request[field_filter] = "%{}%".format(escape_like(self.request[field_filter]))
+                self.query += " ESCAPE '\\'"
+            if not field_filter.isdigit():
+                # filtering without being uppercase/lowercase sensitive
+                self.query += ' COLLATE NOCASE'
 
     def _add_filters_to_query(self):
         self._parse_filters()
@@ -1944,8 +1950,8 @@ class WazuhDBQuery(object):
         self._execute_data_query()
         resources = [normalize(d[resource]) for d in self._data]
 
-        # Resolve the RBAC filter here, keeping only the allowed resources in the query's order. The second pass pages
-        # over this list with its own LIMIT/OFFSET, so it must hold every allowed resource up to the end of the page.
+        # Resolve the RBAC filter here, keeping only the allowed resources in the query's order. The second pass receives
+        # only the requested page, so its IN list stays bounded by the limit and fits in one wazuh-db message.
         maximum_value = len(resources) if self.limit is None else min(self.offset + self.limit, len(resources))
         final_ids = list()
         for item in resources:
@@ -1953,6 +1959,8 @@ class WazuhDBQuery(object):
                 break
             if (item not in rbac_ids) if self.rbac_negate else (item in rbac_ids):
                 final_ids.append(item)
+        if self.limit is not None:
+            final_ids = final_ids[self.offset:]
 
         count = len(resources) - len(rbac_ids.intersection(resources)) if self.rbac_negate else \
             len(rbac_ids.intersection(resources))
@@ -1960,21 +1968,24 @@ class WazuhDBQuery(object):
         self.select = original_select
         self.reset()
 
-        # Nothing is allowed. An empty filter would be dropped rather than match nothing, so do not run the query.
+        # Nothing to return. An empty filter would be dropped rather than match nothing, so do not run the query.
         if not final_ids:
-            return {'items': [], 'totalItems': 0} if self.data else {'totalItems': 0}
+            return {'items': [], 'totalItems': count} if self.data else {'totalItems': count}
 
         # final_ids holds the allowed resources whatever the original filter was, so the second pass must use IN.
         original_negate = self.rbac_negate
         original_count = self.count
+        original_offset = self.offset
         self.legacy_filters['rbac_ids'] = final_ids
         self.rbac_negate = False
         self.count = False
+        self.offset = 0
         try:
             result = self.general_run()
         finally:
             self.rbac_negate = original_negate
             self.count = original_count
+            self.offset = original_offset
         if original_count:
             result['totalItems'] = count
 

@@ -317,6 +317,38 @@ TEST_F(WdbHttpEndpointsTest, PostAgentsSyncMalformedJsonBodyThrows)
     EXPECT_THROW(TestEndpointPostV1AgentsSync::call(db, req), nlohmann::json::parse_error);
 }
 
+// The agent table takes four connection statuses and nothing else, so a `syncreq` or `syncreq_status`
+// entry without one, or with another text, is refused as a malformed request (std::invalid_argument,
+// which the route answers with 400) before the write the table would reject.
+TEST_F(WdbHttpEndpointsTest, PostAgentsSyncRefusesAMissingOrUnknownConnectionStatus)
+{
+    for (const char* body : {R"({"syncreq_status":[{"id":1,"version":"v5.0.1"}]})",
+                             R"({"syncreq_status":[{"id":1,"connection_status":""}]})",
+                             R"({"syncreq_status":[{"id":1,"connection_status":"ACTIVE"}]})",
+                             R"({"syncreq":[{"id":1,"name":"a"}]})",
+                             R"({"syncreq":[{"id":1,"connection_status":"unknown"}]})"})
+    {
+        MockConnection db;
+        wazuh::uds_http::HttpRequest req;
+        req.body = body;
+
+        EXPECT_THROW(TestEndpointPostV1AgentsSync::call(db, req), std::invalid_argument) << body;
+    }
+}
+
+TEST_F(WdbHttpEndpointsTest, PostAgentsSyncAcceptsEveryConnectionStatus)
+{
+    for (const char* status : {"pending", "never_connected", "active", "disconnected"})
+    {
+        MockConnection db;
+        wazuh::uds_http::HttpRequest req;
+        req.body = std::string {R"({"syncreq":[{"id":1,"connection_status":")"} + status +
+                   R"("}],"syncreq_status":[{"id":2,"connection_status":")" + status + R"("}]})";
+
+        EXPECT_EQ(TestEndpointPostV1AgentsSync::call(db, req).status, 200) << status;
+    }
+}
+
 // GET /v1/agents/all against an empty table: no rows means the query loop never
 // runs, so the response is an empty JSON array. Also pins the exact SQL text --
 // this endpoint has no other behavior to distinguish a passing test from a

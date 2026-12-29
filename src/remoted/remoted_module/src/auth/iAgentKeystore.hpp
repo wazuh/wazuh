@@ -61,6 +61,27 @@ namespace remoted::auth
          *         and whether @p peerIp satisfies its address restriction.
          */
         virtual std::optional<AgentLookup> lookup(AgentId agentId, std::string_view peerIp) const = 0;
+
+        /**
+         * @brief Record the agent instance of a request whose token verified.
+         *
+         * The state lives next to the agent's key, so it costs one table per process and goes away
+         * with the entry.
+         *
+         * @param agentId  The verified agent.
+         * @param instance parseAgentInstance() of the request's `agent-instance` header.
+         * @param nowSec   Wall-clock seconds, the same reading the token was verified against.
+         * @return true when the caller must report that more than one running agent signs with this
+         *         agent's key (see recordInstance() in agentInstances.hpp). An implementation that
+         *         keeps no such state answers false.
+         */
+        virtual bool recordInstance(AgentId agentId, std::uint64_t instance, std::int64_t nowSec)
+        {
+            static_cast<void>(agentId);
+            static_cast<void>(instance);
+            static_cast<void>(nowSec);
+            return false;
+        }
     };
 
 } // namespace remoted::auth

@@ -96,7 +96,7 @@ def default_body(target: str) -> bytes:
 
 # Must match AuthConfig's defaults (auth/authTypes.hpp) unless the manager overrides them --
 # only used to pick offsets that reliably land on the wrong side of each window.
-MAX_BODY_SIZE = 10 * 1024 * 1024
+MAX_BODY_SIZE = 5 * 1024 * 1024
 
 
 
@@ -280,7 +280,7 @@ def scenario_ascii_key(agent_id, agent_key, target):
 
 
 def scenario_body_too_large(agent_id, agent_key, target):
-    # Over AuthConfig's cap (10 MiB) but under the transport's (16 MiB), so AuthMiddleware
+    # Over AuthConfig's cap (5 MiB) but under the transport's (10 MiB), so AuthMiddleware
     # rejects it with a clean 413 instead of RESTinio dropping the connection.
     body = b'{"pad":"' + b"A" * (MAX_BODY_SIZE + 1024 * 1024) + b'"}'
     return _json_auth_headers(agent_id, agent_key), body

@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <variant>
 
 #include <base/json.hpp>
@@ -69,8 +70,38 @@ public:
 
     /** @copydoc Argument::isReference */
     bool isReference() const override { return true; }
-    /** @copydoc Argument::str */
-    std::string str() const override { return std::string {syntax::field::REF_ANCHOR} + m_dotPath; }
+    /**
+     * @brief Get the reference as it can be written again: '$' + the path, with the characters that the stored
+     * path keeps unescaped (see syntax::field::ESCAPED_CHARS) escaped again.
+     */
+    std::string str() const override
+    {
+        const std::string_view escapedChars {syntax::field::ESCAPED_CHARS};
+        std::string out {syntax::field::REF_ANCHOR};
+        out.reserve(m_dotPath.size() + 1);
+        for (std::size_t i = 0; i < m_dotPath.size(); ++i)
+        {
+            const char c = m_dotPath[i];
+            if (c == syntax::field::DEFAULT_ESCAPE)
+            {
+                // An escape the stored path already keeps ("\." or "\\") is copied as it is
+                out += c;
+                if (i + 1 < m_dotPath.size())
+                {
+                    out += m_dotPath[++i];
+                }
+            }
+            else
+            {
+                if (c != syntax::field::SEPARATOR && escapedChars.find(c) != std::string_view::npos)
+                {
+                    out += syntax::field::DEFAULT_ESCAPE;
+                }
+                out += c;
+            }
+        }
+        return out;
+    }
 };
 
 /**

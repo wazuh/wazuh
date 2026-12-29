@@ -177,6 +177,10 @@ the legacy channel, with the `INFO` line `legacy_task_delivery: task type 'activ
 supported for legacy agents, not delivered (task '<id>', agent '<agent>')` in
 `logs/wazuh-manager.log`.
 
+`local` and `defined-agent` do not check that the target is still registered either. A response
+that names an agent already deleted still creates a task: no agent collects it, and it stays
+pending until the Task Manager expires it.
+
 `AR_SCHEMA` is the first thing a document meets, and it states the contract above: `event.index`
 matching `EVENT_INDEX_PATTERN` and `event.doc_id` a non-empty string; `wazuh.active_response` with `executable`,
 `extra_arguments`, `location`, `name` and `type`, typed and enumerated as above (`extra_arguments` is a
@@ -367,6 +371,7 @@ read.
 | WARNING | `Task Manager did not take the task of at least one active response. Holding the cursor so this page is read again on the next cycle.` | hold, Task Manager case: no connection, no answer in time, or a `5xx`; the ERROR above it has the reason | resolves on its own once the Task Manager takes the task |
 | ERROR | ``Could not list the agents for active response `<id>`: <error>`` | `wazuh-manager-db` did not answer the agent list a `location: all` response needs; transient. The pass stops at this response | check `wazuh-manager-db`; the page is held, see the next row |
 | WARNING | `The agent list could not be read. Holding the cursor so this page is read again on the next cycle.` | hold, agent list case | resolves on its own once `wazuh-manager-db` answers |
+| WARNING | ``The event of active response `<id>` is not visible yet. Holding the cursor short of it so it and the rest of the page are read again on the next cycle.`` | hold, event case: once per cycle, naming the first response held; each held response has its own DEBUG line | resolves on its own once the event is visible, or ends in the discard above after `active_response_event_grace` seconds |
 | WARNING | ``Active response bookmark `<path>` points at <ts>, ahead of the present instant. Capping it at <now>; …`` | the cursor was ahead of this node's clock; capped and saved | check the clocks; responses stamped between the two instants were skipped |
 | WARNING | `Missing in cluster configuration (intervals.common): <keys>. Using defaults: <key=value, …>.` | `cluster.json` lacks one of the four settings; defaults apply | restore the shipped `cluster.json`, or add the keys |
 | WARNING | `<key> must be <constraint>, got <value>. Using default: <n>.` | a setting is out of range; its default applies | fix the value |

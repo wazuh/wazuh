@@ -2321,8 +2321,8 @@ namespace remoted::test::wire
                 rows.push_back(shorterRow(
                     "T6.name.257.shorter", [headPrefix, name] { return headPrefix + name(256); }, readTimeout10));
             }
-            // Header value (exclusive limit).
-            for (const std::size_t size : {8190U, 8191U})
+            // Header value (inclusive limit, like the URL and the field name).
+            for (const std::size_t size : {8191U, 8192U})
             {
                 auto r = row("T6.value." + std::to_string(size),
                              "GET / with a field value of " + std::to_string(size) + " bytes",
@@ -2334,17 +2334,17 @@ namespace remoted::test::wire
             }
             {
                 auto r = cutRow(
-                    "T6.value.8192",
-                    "the head up to the 8192nd byte of a field value",
-                    [headPrefix] { return headPrefix + "x-probe: " + std::string(8192, 'v'); },
-                    "last octet: value byte 8192 ('v'); on_header_value 8192 >= 8192",
+                    "T6.value.8193",
+                    "the head up to the 8193rd byte of a field value",
+                    [headPrefix] { return headPrefix + "x-probe: " + std::string(8193, 'v'); },
+                    "last octet: value byte 8193 ('v'); on_header_value 8193 > 8192",
                     readTimeout10);
                 r.checkPrecondition =
                     http(&remoted::http::HttpServerConfig::maxHeaderValueSize, 8192, "maxHeaderValueSize is not 8192");
                 rows.push_back(std::move(r));
                 rows.push_back(shorterRow(
-                    "T6.value.8192.shorter",
-                    [headPrefix] { return headPrefix + "x-probe: " + std::string(8191, 'v'); },
+                    "T6.value.8193.shorter",
+                    [headPrefix] { return headPrefix + "x-probe: " + std::string(8192, 'v'); },
                     readTimeout10));
             }
             // Number of fields, Host included (the field the client always sends).

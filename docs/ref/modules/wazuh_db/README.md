@@ -158,7 +158,12 @@ global backup restore {"snapshot":"global.db-backup-2026-09-30-03:00:00.gz","sav
 
 > **Note on `insert-agent`:** `id` (number), `name` (string) and `date_add` (number) are required; `ip`,
 > `register_ip`, `internal_key`, `reenroll_secret` and `group` are optional strings. A missing required
-> field is rejected with `err Invalid JSON data, near '…'`.
+> field is rejected with `err Invalid JSON data, near '…'`. An `id` that is not a whole number is rejected with
+> `err Invalid JSON data, 'id' must be an integer`, and one below `1` (`0` is the manager, which has no row)
+> with `err Invalid JSON data, 'id' must be greater than 0`. An empty `name` is rejected with
+> `err Invalid JSON data, 'name' must not be empty`, and one longer than 128 bytes — the bound of every path
+> that names an agent — with `err Invalid JSON data, 'name' must not exceed 128 bytes`. Nothing is inserted
+> in any of these cases.
 
 > **Note on `set-agent-credentials`:** the query `wazuh-manager-authd` issues when an agent re-enrolls with its
 > re-enrollment secret (a `wazuh-enroll+jwt` bearer whose `kid` is its own id): the row keeps its `id` and gains

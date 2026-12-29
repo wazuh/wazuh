@@ -16,21 +16,9 @@ void getSnapInfo(std::function<void(nlohmann::json&)> callback)
 {
     const auto onSuccess = [&](const std::string & result)
     {
-        auto feed = nlohmann::json::parse(result, nullptr, false).at("result");
-
-        if (feed.is_discarded())
+        if (!PackageLinuxHelper::parseSnapFeed(result, callback))
         {
             std::cerr << "Error parsing JSON feed\n";
-        }
-
-        for (const auto& entry : feed)
-        {
-            nlohmann::json mapping = PackageLinuxHelper::parseSnap(entry);
-
-            if (!mapping.empty())
-            {
-                callback(mapping);
-            }
         }
     };
 

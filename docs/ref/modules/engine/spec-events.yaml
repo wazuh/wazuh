@@ -229,7 +229,7 @@ paths:
                 invalidHeader:
                   value: {"error":"NDJson parser error, Invalid header format, expected 'H {json}'","code":400}
                 dottedWazuhMember:
-                  summary: A dotted member name of the header (such as `"wazuh.agent.id"`) would expand into `wazuh.*`
+                  summary: A dotted member name of the header (such as `"wazuh.agent.name"`) would expand into `wazuh.*`
                   value: {"error":"NDJson parser error, AgentMetadataCache: dotted header member names must not reach wazuh.*","code":400}
                 missingEventMarker:
                   value: {"error":"NDJson parser error, Expected 'E ' at event start","code":400}

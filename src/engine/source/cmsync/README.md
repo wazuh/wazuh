@@ -60,7 +60,9 @@ After each cycle the space's `available` and `hash` are read back from the sink'
 `enabled` from the policy's metadata when the cycle probed it. A change to `enabled` is persisted.
 `enabled` is the sink's verdict, not the raw flag: a policy that is disabled, has no integrations or
 has no root decoder (`root_decoder` missing, `null`, `""` or not a string) counts as disabled, and the
-sink removes the space's route and namespace.
+sink removes the space's route and then its namespace. If the route removal fails, the route still
+serves the namespace, so the sink keeps both and aborts the session: the cycle is `FailedSink`, the
+space is `FAILED` and the next cycle retries the removal.
 
 `FailedTransport` and `FailedSink` are retried within the run by `cmcontent::runWithRetries`, up to
 `analysisd.cmsync_indexer_connector_max_retries` attempts,
@@ -127,8 +129,15 @@ such a failure is logged at `INFO` as `Synchronization aborted for space '<space
 <error>` instead of the `WARNING` `Failed to synchronize space …`, and the space is still `FAILED`.
 `requestShutdown()` also tells each space's sink (`RulesetSpaceSink::requestShutdown()`), whose failed
 route swap is then logged the same way instead of the `ERROR` `Failed to sync the namespace in route
-for space …`. Any failure after the request is reported as an abort, including a genuine one that
+for space …`, and so is its failed route removal of a disabled policy (`… by the shutdown: Failed to
+delete route '<route>': <error>` instead of the `WARNING` `Failed to delete route …`). Any failure after the request is reported as an abort, including a genuine one that
 coincides with the stop: the engine is stopping and the space is `FAILED` either way.
+
+A cycle that is past its last flag check still reaches the router after it has shut down. The router
+refuses every route mutation from then on (`Orchestrator has been shutdown`), so the cycle commits
+nothing: a refused hot swap or route creation discards the staging namespace and keeps the previous
+one; a refused route removal keeps the namespace of the route. The stored route table therefore still
+names a namespace that exists at the next start.
 
 The `RouteStatusReporter` of the `cm-sync-task` is stopped before `CMSync` (and so before the
 orchestrator, whose `getEntries()` returns no routes once shut down): from the return of its

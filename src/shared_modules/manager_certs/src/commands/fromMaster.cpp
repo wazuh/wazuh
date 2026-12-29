@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -41,6 +42,14 @@ namespace manager_certs
             "; check that the master's HTTPS listener is up and reachable (override the address with "
             "--master and the port with --port), or copy its bundle across with scp over this node's bundle "
             "(keeping its owner and mode) and run 'wazuh-manager-certs check'";
+
+        /// What to do when the local bundle does not verify the master: no address or port helps.
+        constexpr const char* kUnverifiedHint =
+            "; either --master does not name the master by a name or address its certificate carries, or that "
+            "certificate was issued by a CA this node's bundle does not hold (in a rotation every worker pulls the "
+            "bundle carrying the new CA before the master's certificate is reissued): then copy the master's bundle "
+            "across with scp over this node's bundle (keeping its owner and mode) and run 'wazuh-manager-certs "
+            "check'";
 
         /// @p raw with its trailing slashes dropped and a leading one guaranteed, or empty for the
         /// root. Same criterion as remoted's own normalizeGlobalPrefix()
@@ -265,6 +274,13 @@ namespace manager_certs
         {
             return refuse(2, "cannot prepare the request to " + *url + ": " + response.message);
         }
+        if (response.failure == MasterFetchFailure::verification)
+        {
+            return refuse(2,
+                          "cannot fetch " + *url + ": this node's bundle (" + bundlePath +
+                              ") does not verify the certificate the master presents: " + response.message +
+                              kUnverifiedHint);
+        }
         if (response.failure == MasterFetchFailure::transfer)
         {
             return refuse(2, "cannot fetch " + *url + ": " + response.message + kUnreachableHint);
@@ -336,6 +352,20 @@ namespace manager_certs
             const std::string served = ca_bundle::contentSha256(downloaded.certificates);
             if (!local.empty() && local == served)
             {
+                // Up to date with the master is not the same as usable here: the bundle still has
+                // to vouch for THIS node's certificate, which is what 'check' judges. Answering 0
+                // over a bundle 'check' refuses would tell the operator the rotation is complete.
+                const std::size_t serializedBytes =
+                    ca_bundle::serializeCertificates(context.bundle.certificates).size();
+                std::ostringstream verdict;
+                if (runCheck(context.bundle, context.leaf, serializedBytes, verdict) != 0)
+                {
+                    err << verdict.str();
+                    return refuse(1,
+                                  "already at generation " + std::to_string(previous) +
+                                      ", the same as the master, but this node's bundle does not pass 'check' "
+                                      "(above); nothing was written");
+                }
                 out << "already at generation " << previous << "; nothing to do\n";
                 return 0;
             }

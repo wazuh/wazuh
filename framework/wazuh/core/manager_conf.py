@@ -17,6 +17,7 @@ repository checkout).
 
 import json
 import os
+import pwd
 import subprocess  # nosec B404 - runs the fixed wazuh-manager-conf CLI with a list argv, never a shell
 import tempfile
 from functools import lru_cache
@@ -31,6 +32,10 @@ from wazuh.core.utils import safe_move
 # file is 1239 with no subject.
 _NOT_FOUND_MARKER = 'Configuration file not found'
 _SYNTAX_MARKER = 'invalid XML'
+# A file that exists but could not be opened (the permissions of the user running the CLI, or not a regular
+# file) is reported under 1244 with the root as the subject, like a syntax problem: it says nothing about the
+# content of the file.
+_UNREADABLE_MARKER = 'configuration file cannot be read'
 
 
 # Where the CLI lives in a repository checkout (WAZUH_PATH is then the repository root, see find_wazuh_path()).
@@ -86,12 +91,25 @@ def _error_detail(completed: subprocess.CompletedProcess) -> str:
     return detail.rstrip('.')
 
 
+def _current_user() -> str:
+    """Name of the user this process runs as, or its numeric id when it has no entry."""
+    uid = os.geteuid()
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
 def _raise_dump_error(completed: subprocess.CompletedProcess, conf_file: str):
     detail = _error_detail(completed)
     if completed.returncode != 1:
         raise WazuhError(1908, extra_message=detail)
     if _NOT_FOUND_MARKER in detail:
         raise WazuhError(1101, extra_message=conf_file)
+    if detail.startswith(_UNREADABLE_MARKER):
+        # The CLI runs as this process: a daemon started by root has dropped its privileges by now, so the
+        # user is named for the error to make sense to whoever ran it.
+        raise WazuhError(1005, extra_message=f"{detail} (read as user '{_current_user()}')")
     if _SYNTAX_MARKER in detail:
         raise WazuhError(1131, extra_message=detail)
     raise WazuhError(1130, extra_message=detail)
@@ -108,7 +126,9 @@ def load_manager_conf(conf_file: str = None) -> dict:
     Raises
     ------
     WazuhError(1101)
-        The file does not exist or cannot be read.
+        The file does not exist.
+    WazuhError(1005)
+        The file cannot be read by the user running this process (the message carries the reason and the user).
     WazuhError(1131)
         XML syntax error (the message embeds the line).
     WazuhError(1130)
@@ -206,7 +226,11 @@ def schema() -> dict:
 
 
 def write_manager_conf(new_conf: str, conf_file: str = None):
-    """Replace the manager configuration file atomically, keeping its owner and mode.
+    """Replace the manager configuration file atomically, keeping its mode.
+
+    The file is replaced, not rewritten, so that no reader ever sees part of it. Its owner is kept only when
+    this runs as root: the API daemon cannot give a file to another user, so after an upload the file belongs
+    to the service account, group and mode unchanged. Nothing reads the owner.
 
     Parameters
     ----------

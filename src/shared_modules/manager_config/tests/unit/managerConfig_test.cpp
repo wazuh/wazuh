@@ -23,8 +23,10 @@
 
 #include <unistd.h>
 
+#include "manager_config/legacy_local_ip.h"
 #include "manager_config/manager_config.hpp"
 #include "manager_config/manager_config_c.h"
+#include "os_cert_bundle.h"
 #include "semantics.hpp"
 #include "systemCaBundle.hpp"
 #include "xmlToJson.hpp"
@@ -351,8 +353,10 @@ TEST(Schema, IpOptionsAcceptOnlyWhatRemotedAccepts)
                                 "::ffff:10.0.0.1",
                                 "::FFFF:10.0.0.1"})
     {
-        parseOk(wrap(std::string("<remote><https><bind_addr>") + address + "</bind_addr></https><legacy><local_ip>" +
-                     address + "</local_ip></legacy></remote>"));
+        // The legacy listener takes an IPv6 address only as an IPv6 listener.
+        const std::string ipv6 = std::string(address).find(':') != std::string::npos ? "<ipv6>yes</ipv6>" : "";
+        parseOk(wrap(std::string("<remote><https><bind_addr>") + address + "</bind_addr></https><legacy>" + ipv6 +
+                     "<local_ip>" + address + "</local_ip></legacy></remote>"));
     }
     for (const char* address : {"not-an-ip",
                                 "999.1.1.1",
@@ -649,6 +653,84 @@ TEST(Xml, RejectsRawAmpersandSecondRootLegacyCommentAndWrongRoot)
     EXPECT_NE(parseKo("").message.find("invalid XML"), std::string::npos) << "an empty file has no root";
 }
 
+TEST(Xml, RejectsTextOutsideTheRootAndCharactersOutsideTheXmlSet)
+{
+    const std::string conf = "<wazuh_config><cluster><name>n</name></cluster></wazuh_config>";
+    for (const auto& document : {"stray\n" + conf, conf + "\nstray", conf + "<![CDATA[stray]]>"})
+    {
+        const auto error = parseKo(document);
+        EXPECT_NE(error.message.find("invalid XML: text outside the <wazuh_config> root element"), std::string::npos)
+            << document << ": " << error.what();
+    }
+    EXPECT_NE(parseKo("\n\n" + conf + "\nstray").message.find("line 4"), std::string::npos);
+
+    const auto named = [](const std::string& value)
+    {
+        return "<wazuh_config><cluster><name>" + value + "</name></cluster></wazuh_config>";
+    };
+    for (const char* reference : {"&#0;", "&#x0;", "&#1;", "&#x1F;", "&#11;", "&#xD800;", "&#xFFFE;", "&#x110000;"})
+    {
+        const auto error = parseKo(named(std::string {"a"} + reference + "b"));
+        EXPECT_NE(error.message.find("invalid XML: the character reference '" + std::string {reference} + "'"),
+                  std::string::npos)
+            << reference << ": " << error.what();
+    }
+    EXPECT_NE(parseKo("<wazuh_config><cluster name=\"a&#0;b\"/></wazuh_config>").message.find("character reference"),
+              std::string::npos)
+        << "a reference in an attribute value is judged too";
+    EXPECT_NE(parseKo(named(std::string {"a\x01"} + "b")).message.find("invalid XML: the control character 1"),
+              std::string::npos);
+    // A raw NUL ends the text for the XML parser itself, which then misses the closing tags; where the parser
+    // does not trip on it (after the root, or every other byte of a UTF-16 file) the message names the encoding.
+    EXPECT_EQ(parseKo(named(std::string("a\0b", 3))).message.rfind("invalid XML: ", 0), 0u);
+    EXPECT_NE(parseKo(named("a") + std::string("\n\0", 2))
+                  .message.find("a NUL byte is not allowed; the file must be "
+                                "UTF-8 text (line 2)"),
+              std::string::npos);
+}
+
+TEST(Xml, AcceptsWhatSurroundsTheRootLegally)
+{
+    // A byte order mark, the declaration, comments and white space around the root; a '>' inside an
+    // attribute value of a tag; tab, line feed and carriage return as references.
+    const std::string body =
+        "<cluster><name>a&#9;b&#10;c&#13;d&#x20;e</name><key>0123456789abcdef0123456789abcdef</key>"
+        "</cluster><indexer><hosts><host>https://127.0.0.1:9200</host></hosts></indexer>";
+    const auto doc = parseOk("\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- before -->\n<wazuh_config>" + body +
+                             "</wazuh_config>\n<!-- after > -->\n\t \r\n");
+    EXPECT_STREQ(json(doc.sectionJson("cluster"))["name"].GetString(), "a\tb\nc\rd e");
+    // A DOCTYPE whose internal subset holds a ']' or a '>' in a literal or in a comment ends where it really ends.
+    for (const char* doctype : {"<!DOCTYPE wazuh_config [ <!ENTITY a \"]>\"> ]>",
+                                "<!DOCTYPE wazuh_config [ <!ENTITY a ']>'> ]>",
+                                "<!DOCTYPE wazuh_config [ <!-- ] > --> ]>",
+                                "<!DOCTYPE wazuh_config [ <!-- it's --> <?pi ]> \" ?> ]>",
+                                "<!DOCTYPE wazuh_config [ <!ENTITY a \"b\"> <!-- c --> ]>",
+                                "<!DOCTYPE wazuh_config>"})
+    {
+        parseOk(std::string {doctype} + "\n<wazuh_config>" + body + "</wazuh_config>");
+    }
+}
+
+TEST(Xml, ADoctypeDoesNotHideWhatFollowsIt)
+{
+    // A quote in a processing instruction or in a comment of the internal subset opens no literal: the
+    // rest of the file is still judged.
+    for (const char* doctype : {"<!DOCTYPE wazuh_config [ <?pi it's ?> ]>",
+                                "<!DOCTYPE wazuh_config [ <!-- it's --> ]>",
+                                "<!DOCTYPE wazuh_config [ <!ENTITY a \"]>\"> ]>"})
+    {
+        const std::string head = std::string {doctype} + "\n<wazuh_config><cluster><name>";
+        EXPECT_NE(parseKo(head + "la&#0;b</name></cluster></wazuh_config>").message.find("character reference"),
+                  std::string::npos)
+            << doctype;
+        EXPECT_NE(parseKo(head + "a</name></cluster></wazuh_config>\nstray").message.find("text outside"),
+                  std::string::npos)
+            << doctype;
+        EXPECT_NE(parseKo(head + "a & b</name></cluster></wazuh_config>").message.find("raw '&'"), std::string::npos)
+            << doctype;
+    }
+}
+
 TEST(Xml, EveryDocumentLevelRejectionIsMarkedAsInvalidXml)
 {
     // A document-level rejection has no JSON pointer, so the "invalid XML" prefix is the only thing that
@@ -708,6 +790,16 @@ TEST(Semantics, CertificateWithoutKeyAndPortCollisionsAndDotSegments)
 {
     EXPECT_EQ(parseKo(wrap("<remote><https><certificate>a.pem</certificate><key></key></https></remote>")).pointer,
               "/remote/https/key");
+    // An empty half is refused by the schema, alone or beside an empty partner: it would replace the
+    // default path with "" and leave the listener without a pair.
+    for (const char* section : {"<remote><https><key></key></https></remote>",
+                                "<remote><https><certificate></certificate></https></remote>",
+                                "<remote><https><certificate></certificate><key></key></https></remote>",
+                                "<auth><ssl_manager_key></ssl_manager_key></auth>",
+                                "<auth><ssl_manager_cert></ssl_manager_cert></auth>"})
+    {
+        EXPECT_NE(parseKo(wrap(section)).message.find("'minLength'"), std::string::npos) << section;
+    }
     EXPECT_EQ(
         parseKo(wrap("<remote><legacy><port>1515</port></legacy></remote><auth><port>1515</port></auth>")).pointer,
         "/auth/port");
@@ -741,6 +833,48 @@ TEST(Semantics, AuthPortIsReservedOnlyWhileAuthdBindsIt)
     parseOk(wrap("<remote><legacy><port>1514</port></legacy></remote>"
                  "<auth><remote_enrollment>no</remote_enrollment><port>1517</port></auth>"));
     parseOk(wrap("<auth><disabled>yes</disabled><legacy_enrollment>yes</legacy_enrollment><port>1517</port></auth>"));
+}
+
+TEST(Semantics, LegacyLocalIpMustMatchTheListenerFamily)
+{
+    // remoted cannot bind an address of the other family, and used to listen on every interface instead.
+    const auto legacy = [](const std::string& options)
+    {
+        return wrap("<remote><legacy>" + options + "</legacy></remote>");
+    };
+    // Any colon makes the address IPv6, not only a leading "::".
+    for (const std::string options : {"<local_ip>::1</local_ip>",
+                                      "<local_ip>::ffff:10.0.0.1</local_ip>",
+                                      "<ipv6>no</ipv6><local_ip>::</local_ip>",
+                                      "<local_ip>2001:db8::1</local_ip>",
+                                      "<local_ip>fe80::1</local_ip>"})
+    {
+        const auto error = parseKo(legacy(options));
+        EXPECT_EQ(error.pointer, "/remote/legacy/local_ip") << options;
+        EXPECT_NE(error.message.find("an IPv6 address needs <ipv6>yes</ipv6>"), std::string::npos) << error.what();
+    }
+    const auto error = parseKo(legacy("<ipv6>yes</ipv6><local_ip>127.0.0.1</local_ip>"));
+    EXPECT_EQ(error.pointer, "/remote/legacy/local_ip");
+    EXPECT_NE(error.message.find("an IPv4 local_ip requires <ipv6>no</ipv6>"), std::string::npos) << error.what();
+
+    // 0.0.0.0 on an IPv6 listener is every interface, which is what the listener does without an address.
+    parseOk(legacy("<ipv6>yes</ipv6><local_ip>0.0.0.0</local_ip>"));
+    parseOk(legacy("<ipv6>yes</ipv6><local_ip>::1</local_ip>"));
+    parseOk(legacy("<ipv6>yes</ipv6><local_ip>::ffff:10.0.0.1</local_ip>"));
+    parseOk(legacy("<ipv6>yes</ipv6>"));
+    parseOk(legacy("<local_ip>127.0.0.1</local_ip>"));
+    // a disabled listener binds nothing
+    parseOk(legacy("<enabled>no</enabled><ipv6>yes</ipv6><local_ip>127.0.0.1</local_ip>"));
+    parseOk(legacy("<enabled>no</enabled><local_ip>::1</local_ip>"));
+
+    // The verdict itself, which remoted's reader (Read_Remote_JSON) takes from the same function.
+    EXPECT_EQ(mconf_legacy_local_ip_family("127.0.0.1", false), MCONF_LEGACY_LOCAL_IP_MATCHES);
+    EXPECT_EQ(mconf_legacy_local_ip_family("0.0.0.0", false), MCONF_LEGACY_LOCAL_IP_MATCHES);
+    EXPECT_EQ(mconf_legacy_local_ip_family("::1", true), MCONF_LEGACY_LOCAL_IP_MATCHES);
+    EXPECT_EQ(mconf_legacy_local_ip_family("0.0.0.0", true), MCONF_LEGACY_LOCAL_IP_EVERY_INTERFACE);
+    EXPECT_EQ(mconf_legacy_local_ip_family("127.0.0.1", true), MCONF_LEGACY_LOCAL_IP_IPV4_ON_IPV6_LISTENER);
+    EXPECT_EQ(mconf_legacy_local_ip_family("2001:db8::1", false), MCONF_LEGACY_LOCAL_IP_IPV6_ON_IPV4_LISTENER);
+    EXPECT_EQ(mconf_legacy_local_ip_family("::ffff:10.0.0.1", false), MCONF_LEGACY_LOCAL_IP_IPV6_ON_IPV4_LISTENER);
 }
 
 TEST(Semantics, CheckFilesResolvesRelativeToHome)
@@ -947,6 +1081,27 @@ TEST(Semantics, HttpsIndexerWithoutCaNeedsTheSystemBundle)
     std::filesystem::remove_all(dir);
 }
 
+TEST(Semantics, SystemCaBundleListMatchesTheOneTheCDownloadsProbe)
+{
+    // Utils::systemCaBundle() (this validator, the indexer client, the engine) and os_find_ca_bundle()
+    // (the C downloads) each carry the list: a path only one of them knows makes a host pass the validator
+    // and fail the download, or the reverse. Same paths, same order.
+    std::vector<std::string> cList;
+    for (const char* const* candidate = os_ca_bundle_candidates; *candidate != nullptr; ++candidate)
+    {
+        cList.emplace_back(*candidate);
+    }
+    std::vector<std::string> cppList;
+    for (const auto path : Utils::SYSTEM_CA_BUNDLE_PATHS)
+    {
+        cppList.emplace_back(path);
+    }
+
+    EXPECT_EQ(cppList, cList)
+        << "src/shared_modules/utils/systemCaBundle.hpp and src/shared/src/os_cert_bundle.c must list the same "
+           "bundles in the same order";
+}
+
 TEST(Semantics, CaCertificateFileValidation)
 {
     const auto dir = std::filesystem::temp_directory_path() / "manager_config_utest_ca_cert";
@@ -1039,6 +1194,29 @@ TEST(ValidateAll, SemanticsRunAlongsideSchemaErrors)
                                                     noFiles());
     const std::vector<std::string> expected {"/remote/https/foo", "/auth/ssl_manager_key", "/cluster/port"};
     EXPECT_EQ(pointers(errors), expected) << render(errors);
+}
+
+TEST(ValidateAll, AMalformedLegacyLocalIpIsReportedOnce)
+{
+    // The schema already refuses the address: its family is not reported on top of that.
+    const auto errors = manager_config::validateAll(
+        wrap("<remote><legacy><ipv6>yes</ipv6><local_ip>10.0.0.0/8</local_ip></legacy></remote>"), noFiles());
+    ASSERT_EQ(errors.size(), 1u) << render(errors);
+    EXPECT_EQ(errors[0].pointer, "/remote/legacy/local_ip");
+    EXPECT_NE(errors[0].message.find("pattern"), std::string::npos) << errors[0].what();
+}
+
+TEST(ValidateAll, AMalformedLegacyIpv6DoesNotReportTheLocalIpFamily)
+{
+    // The schema already refuses ipv6: an address is not judged against a family nobody could state.
+    for (const std::string address : {"::1", "127.0.0.1"})
+    {
+        const auto errors = manager_config::validateAll(
+            wrap("<remote><legacy><ipv6>maybe</ipv6><local_ip>" + address + "</local_ip></legacy></remote>"),
+            noFiles());
+        ASSERT_EQ(errors.size(), 1u) << render(errors);
+        EXPECT_EQ(errors[0].pointer, "/remote/legacy/ipv6") << address;
+    }
 }
 
 TEST(ValidateAll, StructuralProblemsDoNotHideTheRest)

@@ -31,6 +31,23 @@ libgcc_s_path := $(shell sh -c 'g++ --print-file-name=libgcc_s.so.1 2>/dev/null 
 LIBSTDCPP_NAME := libstdc++.so.6
 LIBGCC_S_NAME := libgcc_s.so.1
 STRIP_TOOL := strip
+# The precompiled C++ dependencies of the manager need the libstdc++ of the compiler that built them, which
+# `make deps` leaves in external/gcc-runtime. Where this system's is older (its newest GLIBCXX version is lower),
+# the delivered one takes its place: on the link line, in build/lib and so in the installation.
+GCC_RUNTIME_SUBDIR := external/gcc-runtime
+ifeq (${TARGET},manager)
+ifneq (,$(wildcard ${GCC_RUNTIME_SUBDIR}/${LIBSTDCPP_NAME}))
+glibcxx_of = grep -aoE "GLIBCXX_3\.4\.[0-9]+" "$(1)" 2>/dev/null | sort -uV | tail -n 1
+USE_GCC_RUNTIME := $(shell host=$$($(call glibcxx_of,${libstdc++_path})); ours=$$($(call glibcxx_of,${GCC_RUNTIME_SUBDIR}/${LIBSTDCPP_NAME})); \
+	[ -n "$$ours" ] && [ "$$host" != "$$ours" ] && [ "$$(printf '%s\n' "$$host" "$$ours" | sort -V | tail -n 1)" = "$$ours" ] && echo yes)
+ifeq (${USE_GCC_RUNTIME},yes)
+libstdc++_path := $(CURDIR)/${GCC_RUNTIME_SUBDIR}/${LIBSTDCPP_NAME}
+libgcc_s_path := $(CURDIR)/${GCC_RUNTIME_SUBDIR}/${LIBGCC_S_NAME}
+override LDFLAGS := -L$(CURDIR)/${GCC_RUNTIME_SUBDIR} $(filter-out -L$(CURDIR)/${GCC_RUNTIME_SUBDIR},${LDFLAGS})
+export LDFLAGS
+endif
+endif
+endif
 endif
 
 ifeq (, $(filter ${libstdc++_path}, not ${LIBSTDCPP_NAME}))
@@ -285,6 +302,7 @@ help: failtarget
 	@echo "   make USE_BIG_ENDIAN=yes      						Build with big endian support. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make USE_SELINUX=yes         						Build with SELinux policies (agent only: forced to no for the manager). Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make USE_AUDIT=yes           						Build with audit service support. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
+	@echo "   make ENGINE_TSAN=yes         						Build the engine (and its tests, with ENGINE_TEST) with ThreadSanitizer. It stays in the CMake cache, and the configure fails in a build tree where the engine's AddressSanitizer is cached on (a TEST configure turns it on and nothing turns it off). Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make DISABLE_JEMALLOC=yes    						Not to link jemalloc into the daemons (it is still fetched, built and installed). Allowed values are 1, yes, YES, y, and Y, otherwise, the flag is ignored"
 	@echo "   make OPTIMIZE_CPYTHON=yes    						Enable this flag to optimize the python interpreter build, which is performed when used PYTHON_SOURCE. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make PYTHON_SOURCE=yes       						Used along the deps target. Downloads the sources needed to build the python interpreter. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
@@ -310,6 +328,7 @@ settings:
 	@echo "    DEPS_POOL_URL:      ${DEPS_POOL_URL}"
 	@echo "    EXTERNAL_SRC_ONLY:  ${EXTERNAL_SRC_ONLY}"
 	@echo "    HTTP_REQUEST_BRANCH:${HTTP_REQUEST_BRANCH}"
+	@echo "    ENGINE_TSAN:        ${ENGINE_TSAN}"
 	@echo "User settings:"
 	@echo "    WAZUH_GROUP:        ${WAZUH_GROUP}"
 	@echo "    WAZUH_USER:         ${WAZUH_USER}"
@@ -526,6 +545,8 @@ endif
 ifneq (${TARGET},agent)
 ifneq (${TARGET},winagent)
 	EXTERNAL_RES += $(CPYTHON) libffi jemalloc rocksdb simdjson abseil-cpp spdlog yaml-cpp pugixml libmaxminddb protobuf date fmt re2 taskflow RxCpp concurrentqueue fast_float tzdata cpp-httplib asio expected-lite llhttp restinio
+# The C++ runtime of the compiler that built the precompiled dependencies above (see GCC_RUNTIME_SUBDIR).
+	EXTERNAL_RES += gcc-runtime
 endif
 endif
 
@@ -661,6 +682,23 @@ external/tzdata.tar.gz:
 ifeq (,$(PRECOMPILED_RES))
 external/libbpf-bootstrap.tar.gz:
 	@printf "\033[33m[!] Dependency libbpf-bootstrap skipped: it has no sources (built by build_ebpf.sh); the agent runs without eBPF\033[0m\n"
+endif
+
+# gcc-runtime has no sources/ either: build_gcc_runtime.sh copies it out of the manager builder image. It only
+# serves the precompiled dependencies, so a sources-only fetch skips it. Like every precompiled tarball it never
+# fails `make deps`: without it the build uses the C++ runtime of this system.
+external/gcc-runtime.tar.gz:
+ifneq (,$(PRECOMPILED_RES))
+	@test -e $(GCC_RUNTIME_SUBDIR)/$(LIBSTDCPP_NAME) || { echo "[-] Downloading dependency gcc-runtime ..."; \
+	if $(POOL_CURL) $@ $(call dep_url,gcc-runtime,$(PRECOMPILED_RES)/gcc-runtime.tar.gz) 2>/dev/null && \
+	   (cd external && $(GUNZIP) gcc-runtime.tar.gz && $(TAR) gcc-runtime.tar) 2>/dev/null && test -e $(GCC_RUNTIME_SUBDIR)/$(LIBSTDCPP_NAME); then \
+	  printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "gcc-runtime"; \
+	else \
+	  printf "\033[33m[!] Dependency gcc-runtime is not available for %s: the build uses the C++ runtime of this system\033[0m\n" "$(PRECOMPILED_RES)"; \
+	fi; \
+	rm -f $@ external/gcc-runtime.tar; }
+else
+	@:
 endif
 
 # Remaining dependencies

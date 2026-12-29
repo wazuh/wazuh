@@ -70,7 +70,6 @@ on:
         - "!src/**/COPYING"
         - "!src/engine/COPYING-engine"
         - "!src/engine/LICENSE-engine"
-        - "!src/shared_modules/dbsync/images/**"
         - "!src/Doxyfile"
   workflow_dispatch:
     inputs:
@@ -168,7 +167,7 @@ jobs:
           # Last in every leg, so they win over the re-included include/ directories.
           PROSE = [
               "!src/**/*.py", "!src/**/*.md", "!src/**/COPYING", "!src/engine/COPYING-engine",
-              "!src/engine/LICENSE-engine", "!src/shared_modules/dbsync/images/**", "!src/Doxyfile",
+              "!src/engine/LICENSE-engine", "!src/Doxyfile",
           ]
 
           # Manager-only trees: `if(NOT IS_AGENT)` in src/CMakeLists.txt and the server branch of
