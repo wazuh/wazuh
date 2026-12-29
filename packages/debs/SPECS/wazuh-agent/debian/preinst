@@ -172,6 +172,8 @@ EOF
 
         # etc/shared/ sits in etc/, so it may be a link to another directory: its files are copied
         # from inside it, once no link led there. cp -a keeps a link found among them a link.
+        # A group/ kept from an earlier run is stale: the copy starts from an empty one.
+        rm -rf ${WAZUH_TMP_DIR}/group
         if [ -d ${DIR}/etc/shared ]; then
             in_dir ${DIR}/etc/shared backup_shared_files \
                 || echo "WARNING: ${DIR}/etc/shared was not backed up: it is a link, or it could not be copied." >&2
