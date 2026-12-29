@@ -9,10 +9,18 @@
 
 #include "logging_helper.hpp"
 
+#include <dbsync.hpp>
 #include <mock_dbsync.hpp>
 #include <mock_filesystem_wrapper.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <map>
 #include <memory>
+#include <set>
+#include <string>
+#include <vector>
 
 class ScaPolicyLoaderTest : public ::testing::Test
 {
@@ -665,3 +673,346 @@ TEST_F(ScaPolicyLoaderTest, UpdateCheckResult_ValidCheck)
         nullLoader.UpdateCheckResult(check);
     });
 }
+
+// These tests use a real database: the rows are deleted by DBSync when the transaction closes, which a mock hides.
+class ScaPolicyLoaderDatabaseTest : public ::testing::Test
+{
+    protected:
+        void SetUp() override
+        {
+            LoggingHelper::setLogCallback([this](const modules_log_level_t level, const char* log)
+            {
+                if (level == LOG_WARNING)
+                {
+                    m_warnings.emplace_back(log);
+                }
+            });
+
+            m_fileSystem = std::make_shared<testing::NiceMock<MockFileSystemWrapper>>();
+            ON_CALL(*m_fileSystem, exists(testing::_)).WillByDefault([this](const std::filesystem::path & path)
+            {
+                return m_files.count(path.string()) != 0;
+            });
+
+            const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+            const auto path = std::filesystem::temp_directory_path() / ("sca_policy_loader_test_" + std::to_string(now));
+            m_dBSync = std::make_shared<DBSync>(HostType::AGENT,
+                                                DbEngineType::SQLITE3,
+                                                path.string(),
+                                                "CREATE TABLE IF NOT EXISTS sca_policy (id TEXT PRIMARY KEY, name TEXT,"
+                                                "file TEXT, description TEXT, refs TEXT);"
+                                                "CREATE TABLE IF NOT EXISTS sca_check (checksum TEXT NOT NULL,"
+                                                "id TEXT PRIMARY KEY, policy_id TEXT REFERENCES sca_policy(id), name TEXT,"
+                                                "description TEXT, rationale TEXT, remediation TEXT, refs TEXT,"
+                                                "result TEXT DEFAULT 'Not run', reason TEXT, condition TEXT,"
+                                                "compliance TEXT, mitre TEXT, rules TEXT, regex_type TEXT DEFAULT 'pcre2',"
+                                                "version INTEGER NOT NULL DEFAULT 1, sync INTEGER NOT NULL DEFAULT 0);",
+                                                DbManagement::PERSISTENT);
+        }
+
+        void TearDown() override
+        {
+            LoggingHelper::setLogCallback([](const modules_log_level_t, const char*) {});
+            m_dBSync->closeAndDeleteDatabase();
+        }
+
+        static nlohmann::json MakePolicy(const std::string& id, const std::vector<std::string>& checkIds)
+        {
+            nlohmann::json document;
+            document["policy"]["id"] = id;
+            document["policy"]["name"] = "Policy " + id;
+            document["checks"] = nlohmann::json::array();
+
+            for (const auto& checkId : checkIds)
+            {
+                nlohmann::json check;
+                check["id"] = checkId;
+                check["title"] = "Check " + checkId;
+                check["condition"] = "all";
+                check["rules"] = nlohmann::json::array({"f:/etc/passwd"});
+                document["checks"].push_back(check);
+            }
+
+            return document;
+        }
+
+        // Each call uses a new loader, as each scan does, so nothing is remembered between scans or restarts.
+        void Load(const std::vector<sca::PolicyData>& policies)
+        {
+            m_warnings.clear();
+            m_policyEvents.clear();
+            m_checkEvents.clear();
+
+            const SCAPolicyLoader loader(policies, m_fileSystem, m_dBSync);
+            loader.LoadPolicies(
+                30,
+                true,
+                [this](auto policyEvents, auto checkEvents)
+            {
+                for (const auto& [id, event] : policyEvents)
+                {
+                    m_policyEvents[id] = event.at("result").template get<int>();
+                }
+
+                for (const auto& [id, event] : checkEvents)
+                {
+                    m_checkEvents[id] = event.at("result").template get<int>();
+                }
+            },
+            [this](const std::string & path)
+            {
+                return m_files.at(path);
+            });
+        }
+
+        void SetScanData(const std::string& checkId)
+        {
+            nlohmann::json row = Rows("sca_check").at(checkId);
+            row.erase("rowid");
+            row["result"] = "Passed";
+            row["reason"] = "Evaluated";
+            row["sync"] = 1;
+            auto query = SyncRowQuery::builder().table("sca_check").data(row).build();
+            m_dBSync->syncRow(query.query(), [](ReturnTypeCallback, const nlohmann::json&) {});
+        }
+
+        std::map<std::string, nlohmann::json> Rows(const std::string& table)
+        {
+            std::map<std::string, nlohmann::json> rows;
+            auto query = SelectQuery::builder().table(table).columnList({"rowid", "*"}).build();
+            m_dBSync->selectRows(query.query(),
+                                 [&rows](ReturnTypeCallback result, const nlohmann::json & row)
+            {
+                if (result == SELECTED)
+                {
+                    rows[row.at("id").get<std::string>()] = row;
+                }
+            });
+            return rows;
+        }
+
+        std::set<std::string> Ids(const std::string& table)
+        {
+            std::set<std::string> ids;
+
+            for (const auto& [id, row] : Rows(table))
+            {
+                ids.insert(id);
+            }
+
+            return ids;
+        }
+
+        bool WarnedAboutKeptPolicies(const std::string& ids) const
+        {
+            return std::any_of(m_warnings.begin(), m_warnings.end(), [&ids](const std::string & warning)
+            {
+                return warning.find("missing from this scan are kept: " + ids + ".") != std::string::npos;
+            });
+        }
+
+        using StringSet = std::set<std::string>;
+        using Events = std::map<std::string, int>;
+
+        const sca::PolicyData m_policyA {"a.yml", true, false};
+        const sca::PolicyData m_policyB {"b.yml", true, false};
+        const nlohmann::json m_brokenFile = nlohmann::json::object();
+
+        std::map<std::string, nlohmann::json> m_files {{"a.yml", MakePolicy("A", {"a1", "a2"})},
+            {"b.yml", MakePolicy("B", {"b1", "b2"})}};
+        std::shared_ptr<testing::NiceMock<MockFileSystemWrapper>> m_fileSystem;
+        std::shared_ptr<IDBSync> m_dBSync;
+        std::vector<std::string> m_warnings;
+        Events m_policyEvents;
+        Events m_checkEvents;
+};
+
+TEST_F(ScaPolicyLoaderDatabaseTest, PolicyThatFailsToParseKeepsItsResults)
+{
+    Load({m_policyA, m_policyB});
+    SetScanData("b1");
+    const auto policies = Rows("sca_policy");
+    const auto checks = Rows("sca_check");
+    ASSERT_EQ(checks.at("b1").at("result"), "Passed");
+
+    const auto validFile = m_files["b.yml"];
+    m_files["b.yml"] = m_brokenFile;
+    Load({m_policyA, m_policyB});
+
+    EXPECT_EQ(Rows("sca_policy"), policies);
+    EXPECT_EQ(Rows("sca_check"), checks);
+    EXPECT_TRUE(m_policyEvents.empty());
+    EXPECT_TRUE(m_checkEvents.empty());
+    EXPECT_TRUE(WarnedAboutKeptPolicies("'B'"));
+
+    // Once the file loads again nothing is created again
+    m_files["b.yml"] = validFile;
+    Load({m_policyA, m_policyB});
+
+    EXPECT_EQ(Rows("sca_policy"), policies);
+    EXPECT_EQ(Rows("sca_check"), checks);
+    EXPECT_TRUE(m_policyEvents.empty());
+    EXPECT_TRUE(m_checkEvents.empty());
+    EXPECT_TRUE(m_warnings.empty());
+}
+
+TEST_F(ScaPolicyLoaderDatabaseTest, PolicyWhoseFileIsMissingKeepsItsResults)
+{
+    Load({m_policyA, m_policyB});
+    SetScanData("b1");
+    const auto policies = Rows("sca_policy");
+    const auto checks = Rows("sca_check");
+
+    m_files.erase("b.yml");
+    Load({m_policyA, m_policyB});
+
+    EXPECT_EQ(Rows("sca_policy"), policies);
+    EXPECT_EQ(Rows("sca_check"), checks);
+    EXPECT_TRUE(m_policyEvents.empty());
+    EXPECT_TRUE(m_checkEvents.empty());
+}
+
+TEST_F(ScaPolicyLoaderDatabaseTest, PolicyWithoutIdDoesNotDeleteTheOtherPolicies)
+{
+    Load({m_policyA, m_policyB});
+    const auto checks = Rows("sca_check");
+
+    m_files["a.yml"]["policy"].erase("id");
+    Load({m_policyA, m_policyB});
+
+    EXPECT_EQ(Ids("sca_policy"), (StringSet {"A", "B"}));
+    EXPECT_EQ(Rows("sca_check"), checks);
+    EXPECT_TRUE(m_checkEvents.empty());
+}
+
+TEST_F(ScaPolicyLoaderDatabaseTest, PoliciesWithAnInvalidIdKeepTheirResults)
+{
+    const sca::PolicyData policyC {"c.yml", true, false};
+    m_files["c.yml"] = MakePolicy("C", {"c1"});
+    Load({m_policyA, m_policyB, policyC});
+    const auto policies = Rows("sca_policy");
+    const auto checks = Rows("sca_check");
+
+    const std::vector<std::pair<nlohmann::json, nlohmann::json>> invalidIds {{nullptr, nullptr}, {"", ""}, {1001, 1002}};
+
+    for (const auto& [idOfB, idOfC] : invalidIds)
+    {
+        SCOPED_TRACE(idOfB.dump());
+        m_files["b.yml"]["policy"]["id"] = idOfB;
+        m_files["c.yml"]["policy"]["id"] = idOfC;
+        Load({m_policyA, m_policyB, policyC});
+
+        EXPECT_EQ(Rows("sca_policy"), policies);
+        EXPECT_EQ(Rows("sca_check"), checks);
+        EXPECT_TRUE(m_policyEvents.empty());
+        EXPECT_TRUE(m_checkEvents.empty());
+        EXPECT_TRUE(WarnedAboutKeptPolicies("'B', 'C'"));
+    }
+}
+
+TEST_F(ScaPolicyLoaderDatabaseTest, PolicyRemovedFromTheConfigurationIsDeleted)
+{
+    Load({m_policyA, m_policyB});
+    Load({m_policyA});
+
+    EXPECT_EQ(Ids("sca_policy"), (StringSet {"A"}));
+    EXPECT_EQ(Ids("sca_check"), (StringSet {"a1", "a2"}));
+    EXPECT_EQ(m_policyEvents, (Events {{"B", DELETED}}));
+    EXPECT_EQ(m_checkEvents, (Events {{"b1", DELETED}, {"b2", DELETED}}));
+    EXPECT_TRUE(m_warnings.empty());
+}
+
+TEST_F(ScaPolicyLoaderDatabaseTest, DisabledPolicyIsDeletedEvenIfItsFileIsMissing)
+{
+    Load({m_policyA, m_policyB});
+    m_files.erase("b.yml");
+    Load({m_policyA, {"b.yml", false, false}});
+
+    EXPECT_EQ(Ids("sca_policy"), (StringSet {"A"}));
+    EXPECT_EQ(m_checkEvents, (Events {{"b1", DELETED}, {"b2", DELETED}}));
+}
+
+TEST_F(ScaPolicyLoaderDatabaseTest, RemovedPolicyIsDeletedOnceEveryPolicyLoads)
+{
+    const sca::PolicyData policyC {"c.yml", true, false};
+    m_files["c.yml"] = MakePolicy("C", {"c1"});
+    Load({m_policyA, m_policyB, policyC});
+
+    const auto validFile = m_files["b.yml"];
+    m_files["b.yml"] = m_brokenFile;
+    Load({m_policyA, m_policyB});
+
+    EXPECT_EQ(Ids("sca_policy"), (StringSet {"A", "B", "C"}));
+    EXPECT_TRUE(m_checkEvents.empty());
+
+    m_files["b.yml"] = validFile;
+    Load({m_policyA, m_policyB});
+
+    EXPECT_EQ(Ids("sca_policy"), (StringSet {"A", "B"}));
+    EXPECT_EQ(m_policyEvents, (Events {{"C", DELETED}}));
+    EXPECT_EQ(m_checkEvents, (Events {{"c1", DELETED}}));
+}
+
+TEST_F(ScaPolicyLoaderDatabaseTest, ChangesOfTheLoadedPolicyApplyWhileAnotherFails)
+{
+    Load({m_policyA, m_policyB});
+    m_files["a.yml"] = MakePolicy("A", {"a2", "a3"});
+    m_files["b.yml"] = m_brokenFile;
+    Load({m_policyA, m_policyB});
+
+    EXPECT_EQ(Ids("sca_check"), (StringSet {"a2", "a3", "b1", "b2"}));
+    EXPECT_EQ(m_checkEvents, (Events {{"a1", DELETED}, {"a3", INSERTED}}));
+}
+
+TEST_F(ScaPolicyLoaderDatabaseTest, CheckTakenByALoadedPolicyIsNotRestoredToTheFailedOne)
+{
+    Load({m_policyA, m_policyB});
+    m_files["a.yml"] = MakePolicy("A", {"a1", "a2", "b1"});
+    m_files["b.yml"] = m_brokenFile;
+    Load({m_policyA, m_policyB});
+
+    const auto checks = Rows("sca_check");
+    ASSERT_EQ(checks.size(), 4u);
+    EXPECT_EQ(checks.at("b1").at("policy_id"), "A");
+    EXPECT_EQ(checks.at("b2").at("policy_id"), "B");
+    EXPECT_EQ(m_checkEvents, (Events {{"b1", MODIFIED}}));
+}
+
+TEST_F(ScaPolicyLoaderDatabaseTest, DuplicatePolicyFileIsNotALoadFailure)
+{
+    const sca::PolicyData copyOfA {"copy.yml", true, false};
+    m_files["copy.yml"] = m_files["a.yml"];
+    Load({m_policyA, m_policyB});
+    Load({m_policyA, copyOfA});
+
+    EXPECT_EQ(Ids("sca_policy"), (StringSet {"A"}));
+    EXPECT_EQ(m_policyEvents, (Events {{"B", DELETED}}));
+}
+
+// Under Wine, an exception thrown through the mock ends the test binary.
+#ifndef WIN32
+TEST_F(ScaPolicyLoaderTest, NothingIsSynchronizedWhenTheStoredPoliciesCannotBeRead)
+{
+    ON_CALL(*mockFileSystem, exists(testing::_)).WillByDefault([](const std::filesystem::path & path)
+    {
+        return path != "missing.yml";
+    });
+    EXPECT_CALL(*mockDBSync, selectRows(testing::_, testing::_))
+    .WillOnce(testing::Throw(std::runtime_error("database is locked")));
+    EXPECT_CALL(*mockDBSync, handle()).Times(0);
+
+    bool eventsCreated = false;
+    const SCAPolicyLoader loader({{"good.yml", true, false}, {"missing.yml", true, false}}, mockFileSystem, mockDBSync);
+    const auto policies = loader.LoadPolicies(30, true, [&eventsCreated](auto, auto)
+    {
+        eventsCreated = true;
+    }, [](const std::string&)
+    {
+        return nlohmann::json::parse(
+                   R"({"policy": {"id": "good"}, "checks": [{"id": "1", "condition": "all", "rules": ["f:/etc/passwd"]}]})");
+    });
+
+    EXPECT_EQ(policies.size(), 1u);
+    EXPECT_FALSE(eventsCreated);
+}
+#endif

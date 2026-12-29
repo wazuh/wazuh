@@ -122,6 +122,57 @@ TEST_F(PolicyParserTest, MissingPolicyReturnsNullopt)
     EXPECT_FALSE(policyOpt);
 }
 
+TEST_F(PolicyParserTest, PolicyWithoutIdIsNotLoaded)
+{
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return nlohmann::json::parse(R"({
+            "policy": {"name": "No id"},
+            "checks": [{"id": "check1", "condition": "all", "rules": ["f:/etc/passwd"]}]
+        })");
+    };
+
+    PolicyParser parser("dummy.yaml", 30, true, mockYamlToJson);
+    nlohmann::json policiesAndChecks;
+    policiesAndChecks["policies"] = nlohmann::json::array();
+    policiesAndChecks["checks"] = nlohmann::json::array();
+
+    EXPECT_EQ(parser.ParsePolicy(policiesAndChecks), nullptr);
+    EXPECT_FALSE(parser.SkippedAsDuplicate());
+    EXPECT_TRUE(policiesAndChecks["policies"].empty());
+    EXPECT_TRUE(policiesAndChecks["checks"].empty());
+}
+
+TEST_F(PolicyParserTest, PolicyWithAnInvalidIdIsNotLoaded)
+{
+    const std::vector<nlohmann::json> invalidIds {nullptr, "", 1001, 1.5, true, nlohmann::json::array({"id"})};
+
+    for (const auto& id : invalidIds)
+    {
+        SCOPED_TRACE(id.dump());
+
+        auto mockYamlToJson = [&id](const std::string&) -> nlohmann::json
+        {
+            auto document = nlohmann::json::parse(R"({
+                "policy": {"name": "Invalid id"},
+                "checks": [{"id": "check1", "condition": "all", "rules": ["f:/etc/passwd"]}]
+            })");
+            document["policy"]["id"] = id;
+            return document;
+        };
+
+        PolicyParser parser("dummy.yaml", 30, true, mockYamlToJson);
+        nlohmann::json policiesAndChecks;
+        policiesAndChecks["policies"] = nlohmann::json::array();
+        policiesAndChecks["checks"] = nlohmann::json::array();
+
+        EXPECT_EQ(parser.ParsePolicy(policiesAndChecks), nullptr);
+        EXPECT_FALSE(parser.SkippedAsDuplicate());
+        EXPECT_TRUE(policiesAndChecks["policies"].empty());
+        EXPECT_TRUE(policiesAndChecks["checks"].empty());
+    }
+}
+
 TEST_F(PolicyParserTest, MissingChecksReturnsNullopt)
 {
     auto mockYamlToJson = [](const std::string&) -> nlohmann::json

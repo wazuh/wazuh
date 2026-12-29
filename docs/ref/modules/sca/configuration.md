@@ -327,7 +327,7 @@ The `<synchronization>` options also accept `w` (weeks); `<interval>` does not.
 The SCA module validates configuration at agent startup:
 
 1. **Policy file existence:** A `<policy>` path that does not resolve to an existing file is logged as a warning and skipped
-2. **YAML syntax:** A policy file that cannot be parsed, or has no `policy` object or no `checks` list, is skipped with a warning when it is loaded
+2. **YAML syntax:** A policy file that cannot be parsed, or has no `policy` object, no valid `policy.id` or no `checks` list, is skipped with a warning when it is loaded. The results of its last scan are kept
 3. **Time intervals:** `interval` must be a positive value; `<synchronization>` values must be in range
 4. **Option values:** `enabled` and `scan_on_start` accept `yes` or `no`
 

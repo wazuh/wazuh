@@ -159,7 +159,7 @@ VALUES (
 - **Type**: One-to-Many
 - **Description**: Each policy contains multiple checks
 - **Foreign Key**: `sca_check.policy_id` references `sca_policy.id`
-- **Cascade**: The foreign key has no `ON DELETE CASCADE`. When a policy is removed from the configuration, the checks of that policy are removed by the next policy synchronization, which generates the delete events
+- **Cascade**: The foreign key has no `ON DELETE CASCADE`. When a policy is removed from the configuration, the checks of that policy are removed, with their delete events, by the next policy synchronization in which every enabled policy loads
 
 ---
 
