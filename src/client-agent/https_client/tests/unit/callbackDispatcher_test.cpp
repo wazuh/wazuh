@@ -69,6 +69,12 @@ namespace
         recordTag(std::string {"failed:"} + taskId, static_cast<Record*>(userData));
     }
 
+    void recordConfigDownloadFailed(const char* configHash, int failure, const char* detail, void* userData)
+    {
+        recordTag(std::string {"config:"} + configHash + ":" + std::to_string(failure) + ":" + detail,
+                  static_cast<Record*>(userData));
+    }
+
     void recordReenroll(void* userData)
     {
         recordTag("reenroll", static_cast<Record*>(userData));
@@ -97,6 +103,7 @@ namespace
         callbacks.on_startup_result = recordStartup;
         callbacks.on_task = recordTask;
         callbacks.on_task_failed = recordTaskFailed;
+        callbacks.on_config_download_failed = recordConfigDownloadFailed;
         callbacks.on_reenroll_required = recordReenroll;
         callbacks.on_sync_response = recordSync;
         callbacks.on_state_change = recordState;
@@ -178,6 +185,7 @@ TEST(CallbackDispatcherTest, NullCallbacksAreSafe)
     dispatcher.start();
     dispatcher.onTask("x", "ar", "{}");
     dispatcher.onTaskFailed("x", "remote_upgrade", "reason");
+    dispatcher.onConfigDownloadFailed("hash", HC_CONFIG_DOWNLOAD_TOO_LARGE, "");
     dispatcher.onStateChange(HC_STATE_STARTING);
     dispatcher.onSyncResponse("s", 0, "{}");
     dispatcher.onStartupResult(true, "{}");
@@ -193,12 +201,13 @@ TEST(CallbackDispatcherTest, EveryCallbackKindIsForwarded)
     dispatcher.onStartupResult(true, R"({"limits":{}})");
     dispatcher.onTask("t1", "active_response", "{}");
     dispatcher.onTaskFailed("t2", "remote_upgrade", "wpk sha1 mismatch");
+    dispatcher.onConfigDownloadFailed("hash", HC_CONFIG_DOWNLOAD_NOT_WRITTEN, "reason");
     dispatcher.onReenrollRequired();
     dispatcher.onSyncResponse("sess-1", 0, R"({"ok":true})");
     dispatcher.onStateChange(HC_STATE_REGISTERED);
     dispatcher.onBufferLevel(HC_BUFFER_WARNING);
     dispatcher.onProducerPause(true, HC_PAUSE_UNREACHABLE, "(7) Couldn't connect to server");
-    waitForCount(record, 8);
+    waitForCount(record, 9);
     dispatcher.stop();
 
     EXPECT_NE(record.order.end(),
@@ -206,6 +215,9 @@ TEST(CallbackDispatcherTest, EveryCallbackKindIsForwarded)
     EXPECT_NE(record.order.end(), std::find(record.order.begin(), record.order.end(), "t1"));
     EXPECT_NE(record.order.end(),
               std::find(record.order.begin(), record.order.end(), "failed:t2"));
+    EXPECT_NE(record.order.end(),
+              std::find(record.order.begin(), record.order.end(),
+                        "config:hash:" + std::to_string(HC_CONFIG_DOWNLOAD_NOT_WRITTEN) + ":reason"));
     EXPECT_NE(record.order.end(),
               std::find(record.order.begin(), record.order.end(), "reenroll"));
     EXPECT_NE(record.order.end(),

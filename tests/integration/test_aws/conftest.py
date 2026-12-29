@@ -60,10 +60,12 @@ _PERMANENT_SEED_FLOW_LOG_IDS = frozenset({'fl-0754d951c16f517fa'})
 _ORPHAN_STALENESS_THRESHOLD = timedelta(hours=3)
 
 # Per-run S3 namespace to isolate concurrent AWS IT runs on the shared bucket (issue #38194).
-# Every key a run uploads - and the module's configured path - is placed under "<GITHUB_RUN_ID>/",
-# so two runs executing at the same time never share keys/prefixes. Empty locally (no GITHUB_RUN_ID),
-# which keeps the current bucket layout for local runs.
-_RUN_ID = os.environ.get('GITHUB_RUN_ID', '')
+# Every key a run uploads - and the module's configured path - is placed under "<namespace>/",
+# so two runs executing at the same time never share keys/prefixes. The workflow names it after the
+# run, its attempt and the job (AWS_IT_RUN_NAMESPACE), because several AWS jobs of one run execute at
+# the same time; without it, the run id is used. Empty locally (neither is set), which keeps the
+# current bucket layout for local runs.
+_RUN_ID = os.environ.get('AWS_IT_RUN_NAMESPACE') or os.environ.get('GITHUB_RUN_ID', '')
 
 _GUARDDUTY_SHARED_BUCKET_INCOMPATIBLE = {
     'guardduty_discard_regex',
@@ -847,6 +849,26 @@ def manage_log_group_events(metadata: dict, logs_clients):
         raise error
 
     yield
+
+
+@pytest.fixture
+def upload_deeply_nested_log_event(metadata: dict, logs_clients):
+    """Upload a deeply nested event between two plain JSON events to the log stream of the test.
+
+    Args:
+        metadata (dict): Log group, log stream, nesting depth and whether the nested arrays are closed.
+        logs_clients (list(Service client instance)): CloudWatch Logs client list to manage the CloudWatch resources.
+    """
+    depth = metadata['nesting_depth']
+    nested_message = '[' * depth + (']' * depth if metadata.get('closed_arrays') else '')
+    messages = ['{"message":"Event before the nested one"}', nested_message, '{"message":"Event after the nested one"}']
+    timestamp = int(time.time() * 1000)
+    events = [{'timestamp': timestamp + i, 'message': message} for i, message in enumerate(messages)]
+
+    for logs_client in logs_clients:
+        logs_client.put_log_events(logGroupName=metadata['log_group_name'], logStreamName=metadata['log_stream_name'],
+                                   logEvents=events)
+        _wait_for_log_events(logs_client, metadata['log_group_name'], metadata['log_stream_name'], len(events))
 
 
 """SQS fixtures"""

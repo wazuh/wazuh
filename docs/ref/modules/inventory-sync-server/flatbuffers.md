@@ -3,7 +3,7 @@
 The wire contract between agents and the manager is a single FlatBuffers schema:
 
 - **Schema file:** `src/shared_modules/utils/flatbuffers/schemas/inventorySync.fbs`
-- **C++ namespace:** `Wazuh.SyncSchema`
+- **Schema namespace:** `Wazuh.SyncSchema` (`Wazuh::SyncSchema` in the generated C++)
 - **Root type:** `Message` (a union envelope whose payload for synchronization is `FullSession`)
 - **Generated header:** `src/shared_modules/utils/flatbuffers/include/inventorySync_generated.h`,
   produced by the `compile_schemas_input` CMake target (the header is generated at build time;

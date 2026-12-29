@@ -23,8 +23,7 @@
  * crossed through hc_callbacks_t (see https_client.h), so the concrete IPC
  * mechanics (Unix socket on Linux/macOS, in-process on Windows) live in
  * client-agent's bridge, not here. This class only maps the callback's
- * tri-state return (1 new / 0 duplicate / -1 error) onto the interface's
- * fail-closed boolean.
+ * tri-state return (1 new / 0 duplicate / -1 error) onto TaskRecordOutcome.
  */
 class TaskIdStoreAdapter final : public ITaskIdStore
 {
@@ -35,16 +34,26 @@ class TaskIdStoreAdapter final : public ITaskIdStore
         {
         }
 
-        bool checkAndRecord(const std::string& taskId) override
+        TaskRecordOutcome checkAndRecord(const std::string& taskId) override
         {
             if (m_callback == nullptr)
             {
                 // No bridge wired (e.g. a test double harness): fail closed
                 // rather than silently treating everything as new.
-                return false;
+                return TaskRecordOutcome::Unavailable;
             }
 
-            return m_callback(taskId.c_str(), m_userData) == 1;
+            switch (m_callback(taskId.c_str(), m_userData))
+            {
+                case 1:
+                    return TaskRecordOutcome::Recorded;
+
+                case 0:
+                    return TaskRecordOutcome::Duplicate;
+
+                default:
+                    return TaskRecordOutcome::Unavailable;
+            }
         }
 
     private:

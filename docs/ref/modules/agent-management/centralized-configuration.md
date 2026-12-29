@@ -143,7 +143,7 @@ Sections that are read only from the agent's local `ossec.conf`:
 - `<agent-upgrade>`: ignored in `agent.conf`.
 - `<logging>`: ignored in `agent.conf`.
 - `<cluster>`: ignored. `<client_buffer>` (4.x event buffering, replaced by `<agent><batch>`) is ignored
-  with the info line `'client_buffer' is no longer used and will be ignored.`
+  with the info line `'client_buffer' is no longer used and will be ignored. Event batching is configured under <agent><batch>.`
 
 A manager-only section (`global`, `remote`, `auth`, `wdb`, `indexer`, `vulnerability-detection`,
 `vulnerability-detector`, `task-manager`) is skipped with the warning `<section> configuration is only set in the manager.` A
@@ -214,6 +214,9 @@ configuration until the manager provides a valid one.` (while the agent is still
 modules wait for the manager's configuration, the warning ends `the modules stay on hold until the
 manager provides a valid one.` instead; either is repeated every 10 minutes while the manager
 keeps offering that configuration; it is not downloaded again until it changes).
+
+A configuration that is too large, or takes too long to download, is not applied either: see
+[Size limits](agent-groups.md#size-limits).
 
 ## Applying changes
 

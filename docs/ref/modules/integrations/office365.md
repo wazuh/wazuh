@@ -4,7 +4,7 @@
 
 The Wazuh Office 365 module retrieves audit logs from the Microsoft Office 365 Management Activity API. This enables monitoring of user and administrator activity across Office 365 services, including Exchange Online, SharePoint Online, Azure Active Directory, and Microsoft Teams.
 
-It is an agent module, built into the agent's `wazuh-modulesd` and available on Linux, macOS and Windows agents (see [Integrations](README.md)). It periodically lists and downloads the new content blobs of each configured subscription, for each tenant, and sends each audit record to the manager with `integration` set to `office365` and the record under `office365` (with a `Subscription` field naming the content type).
+It is an agent module, built into the agent's `wazuh-modulesd` and available on Linux, macOS and Windows agents (see [Integrations](README.md)). It periodically lists and downloads the new content blobs of each configured subscription, for each tenant, and sends each audit record to the manager with `integration` set to `office365` and the record under `office365` (with a `Subscription` field naming the content type). Before collecting, the module starts each configured subscription in the API (`…/activity/feed/subscriptions/start`); a subscription that is already enabled is accepted.
 
 ## Prerequisites
 
@@ -57,13 +57,13 @@ Configure the Office 365 module in the agent's `ossec.conf`, inside `<ossec_conf
 | `enabled` | No | `yes` | Enables or disables the module. |
 | `only_future_events` | No | `yes` | `yes`: when the module starts, events older than the start are not collected. `no`: collection resumes from the last position saved before the agent stopped. |
 | `interval` | No | `1m` | Time between API queries: a number with an optional unit `s`, `m`, `h`, `d` or `w` (seconds when none). At most `1d`. |
-| `curl_max_size` | No | `1M` | Maximum size of an HTTP response: a number with an optional unit `B`, `K`, `M` or `G` (bytes when none). Minimum `1K`. |
+| `curl_max_size` | No | `1M` | Maximum size of an HTTP response: a number with an optional unit `B`, `K`, `M` or `G` (bytes when none). Minimum `1K`. A content blob, or a page of the content blob list, larger than this is skipped, and the rest of the time window is still collected, with the warning `Skipped a content blob of tenant '<tenant_id>' and subscription '<subscription>' …` (or `Skipped a page of content blobs …`) `…: it is larger than curl_max_size (<n> bytes).` |
 | `api_auth` | Yes | — | Authentication configuration section. At least one is required; several can be defined for multi-tenant setups. |
 | `tenant_id` | Yes | — | Azure AD tenant ID. |
 | `client_id` | Yes | — | Azure AD application (client) ID. |
 | `client_secret_path` | Yes (or `client_secret`) | — | Path to a file containing the client secret. The file must exist when the configuration is loaded, otherwise the configuration fails to load. Cannot be set together with `client_secret`. |
 | `client_secret` | Yes (or `client_secret_path`) | — | The client secret value directly (use `client_secret_path` for better security). Cannot be set together with `client_secret_path`. |
-| `api_type` | No | `commercial` | API endpoint type. Options: `commercial`, `gcc`, `gcc-high` (see [GCC and GCC High environments](#gcc-and-gcc-high-environments)); any other value makes the configuration fail to load. |
+| `api_type` | No | `commercial` | API endpoint type, set inside `api_auth`. Options: `commercial`, `gcc`, `gcc-high` (see [GCC and GCC High environments](#gcc-and-gcc-high-environments)); any other value makes the configuration fail to load. |
 | `subscriptions` | Yes | — | Section defining which content subscriptions to monitor. |
 | `subscription` | Yes | — | A content type name, passed to the API as is. Cannot be empty. |
 

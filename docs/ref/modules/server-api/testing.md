@@ -41,7 +41,8 @@ python -m pytest api/api -vv --ignore=test
 `wazuh.core.manager_conf` runs the manager configuration CLI, taken from `src/build/bin/wazuh-manager-conf`
 in a repository checkout. Both lanes build that target (`cmake --build src/build --target wazuh-manager-conf`)
 before running their suite; without it, the CLI-parity test in
-`framework/wazuh/core/tests/test_manager_conf.py` is skipped, so a local run passes without checking it.
+`framework/wazuh/core/tests/test_manager_conf.py` is skipped, so a local run passes without checking it
+(the framework lane fails instead when that test is skipped).
 
 ### Running specific test modules
 

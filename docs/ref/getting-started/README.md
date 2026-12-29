@@ -5,7 +5,8 @@ a running installation:
 
 - [Requirements](requirements.md) — supported operating systems and minimum hardware.
 - [Packages](packages.md) — available packages per platform and where to download them.
-- [Installation](installation.md) — step-by-step installation for DEB and RPM platforms.
+- [Installation](installation.md) — installing the manager (DEB and RPM packages, or `install.sh` from
+  sources), verifying it, and installing and enrolling agents.
 - [Credentials](credentials.md) — how the manager provisions its passwords, the indexer
   credential and its TLS certificates, and what to do when it refuses to start.
 

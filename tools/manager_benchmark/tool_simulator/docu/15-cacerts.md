@@ -44,7 +44,7 @@ manager the bare path answers `404`. `Do()` still adds the bearer and
 `protocol-version` in agent mode — the route ignores them, so they are harmless and keep the client
 uniform. **agent mode only** —
 the module's Unix socket has no such route, so a `uds` scenario carrying a `cacerts` step is refused
-at load time, exactly like an `engine` or `scan_vd` step. The step takes **only** the timing fields
+at load time, like a `scan_vd` or `enroll_https` step. The step takes **only** the timing fields
 (`repeat_count`, `repeat_delay`, `initial_delay`); anything describing a payload is a load-time error.
 
 ## Responses

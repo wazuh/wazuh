@@ -233,6 +233,7 @@
 #define WPOPENV_ERROR   "(1974): An error ocurred while calling wpopenv(): %s (%d)."
 #define LF_LOG_REGEX    "(1975): Syntax error on regex %s: '%s'"
 #define LF_MATCH_REGEX  "(1976): Ignoring the log line '%s' due to %s config: '%s'"
+#define NOT_REGULAR_FILE "(1977): '%s' is not a regular file, it will not be read."
 
 /* Encryption/auth errors */
 #define INVALID_KEY     "(1401): Error reading authentication key: '%s'."
@@ -291,7 +292,7 @@
 #define AG_INV_MNGIP    "(4112): Invalid server address found: '%s'"
 #define AG_ENROLL_FAIL  "(4113): Auto Enrollment configuration failed."
 #define AG_INV_INT      "(4114): All server addresses are IPv6 link-local and no interface to any <manager> block has been configured."
-#define AG_TOKEN_FAIL   "(4115): Error trying to get API token with login: %s"
+#define AG_TOKEN_FAIL   "(4115): Error trying to get API token with the given login."
 #define AG_API_ERROR_CODE  "(4116): Unexpected status code in Wazuh agent package uninstallation request: %ld\n"
 #define AG_REQUEST_FAIL    "(4117): Failed validation request to uninstall Wazuh agent package."
 #define AG_INV_SSL_CA      "(4118): <ssl><verification_mode> is not 'none' but <certificate_authorities> is missing or unreadable: '%s'."

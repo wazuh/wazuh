@@ -345,9 +345,7 @@ static void test_package_uninstall_validation_login_no_token(void **state) {
         expect_string(__wrap__merror, formatted_msg, AG_REQUEST_FAIL);
     }
 
-    char error_log[128];
-    sprintf(error_log, AG_TOKEN_FAIL, uninstall_auth_login);
-    expect_string(__wrap__merror, formatted_msg, error_log);
+    expect_string(__wrap__merror, formatted_msg, AG_TOKEN_FAIL);
 
     bool ret = package_uninstall_validation(NULL, uninstall_auth_login, host, ssl_verify);
     assert_true(ret);

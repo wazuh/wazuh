@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <defs/defs.hpp>
+
 #include "builders/baseBuilders_test.hpp"
 #include "builders/stage/check.hpp"
+#include "expressionCmp.hpp"
 
 using namespace builder::builders;
 
@@ -160,3 +163,102 @@ INSTANTIATE_TEST_SUITE_P(
                    }))),
     testNameFormatter<StageBuilderTest>("Check"));
 } // namespace stagebuildtest
+
+namespace
+{
+const std::string DEPTH_REFUSAL = "Expression nesting depth exceeds the limit (256)";
+
+// NOT (NOT (... dummyOk($arg))), with the given number of operators
+std::string nestedNot(std::size_t operators)
+{
+    std::string expression;
+    for (std::size_t i = 0; i < operators; ++i)
+    {
+        expression += "NOT (";
+    }
+    expression += "dummyOk($arg)";
+    expression.append(operators, ')');
+    return expression;
+}
+
+// dummyOk($arg) AND dummyOk($arg) ..., with the given number of operators
+std::string andChain(std::size_t operators)
+{
+    std::string expression = "dummyOk($arg)";
+    for (std::size_t i = 0; i < operators; ++i)
+    {
+        expression += " AND dummyOk($arg)";
+    }
+    return expression;
+}
+} // namespace
+
+// A check string is parsed after its definitions are replaced: "deep" and "chain" each expand to an expression with
+// exactly as many operators as the nesting limit admits.
+class CheckStageDefinitionsTest : public BaseBuilderTest
+{
+protected:
+    std::unique_ptr<defs::Definitions> m_definitions;
+
+    void SetUp() override
+    {
+        BaseBuilderTest::SetUp();
+
+        json::Json definitions;
+        definitions.setString(nestedNot(json::Json::MAX_DEPTH), "/deep");
+        definitions.setString(andChain(json::Json::MAX_DEPTH), "/chain");
+        m_definitions = std::make_unique<defs::Definitions>(definitions);
+
+        EXPECT_CALL(*mocks->ctx, definitions()).WillOnce(testing::ReturnRef(*m_definitions));
+    }
+
+    base::Expression build(const std::string& expression)
+    {
+        json::Json definition;
+        definition.setString(expression);
+        return checkBuilder(definition, mocks->ctx);
+    }
+
+    // Message of the exception the check stage throws for the expression, empty if it builds
+    std::string buildError(const std::string& expression)
+    {
+        try
+        {
+            build(expression);
+        }
+        catch (const std::runtime_error& e)
+        {
+            return e.what();
+        }
+        return {};
+    }
+};
+
+TEST_F(CheckStageDefinitionsTest, BuildsAtNestingLimitAfterDefinitions)
+{
+    expectFilterHelper<OpBuilderEntry>("dummyOk", getDummyFilter(true))(*mocks);
+
+    base::Expression got;
+    ASSERT_NO_THROW(got = build("$deep"));
+    builder::test::assertEqualExpr(dummyTerm("stage.check"), got);
+}
+
+TEST_F(CheckStageDefinitionsTest, RefusesNestingPastLimitAfterDefinitions)
+{
+    // The expression is refused before any of its helpers is built
+    EXPECT_CALL(*mocks->ctx, clone()).Times(0);
+
+    const auto error = buildError("NOT ($deep)");
+    EXPECT_NE(error.find("Stage 'check' failed to build expression 'NOT ($deep)'"), std::string::npos) << error;
+    EXPECT_NE(error.find(DEPTH_REFUSAL), std::string::npos) << error;
+}
+
+TEST_F(CheckStageDefinitionsTest, RefusesChainPastLimitAfterDefinitions)
+{
+    EXPECT_CALL(*mocks->ctx, clone()).Times(0);
+
+    const auto error = buildError("$chain AND dummyOk($arg)");
+    EXPECT_NE(error.find("Stage 'check' failed to build expression '$chain AND dummyOk($arg)'"), std::string::npos)
+        << error;
+    EXPECT_NE(error.find(DEPTH_REFUSAL), std::string::npos) << error;
+}

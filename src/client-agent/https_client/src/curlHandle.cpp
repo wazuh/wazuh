@@ -418,6 +418,8 @@ namespace
                 m_tlsFailureDetail = TlsFailureDetail {};
                 m_caFileLoadFailed = false;
                 m_contentDecodingFailed = false;
+                m_sizeLimitExceeded = false;
+                m_fileSink.writeError = 0;
 
                 // Installed unconditionally, not just when trustSelfSignedRoot() is called
                 // (verify_mode=system's applyTrustAnchors() never calls it): the diagnostics
@@ -482,6 +484,7 @@ namespace
                     // needs its own signal rather than folding into that classification.
                     m_caFileLoadFailed = (code == CURLE_SSL_CACERT_BADFILE);
                     m_contentDecodingFailed = (code == CURLE_BAD_CONTENT_ENCODING);
+                    m_sizeLimitExceeded = (code == CURLE_FILESIZE_EXCEEDED);
 
                     // Narrowed from the generic TlsFail above: a hostname mismatch or a
                     // certificate-date problem is reported at normal level, unlike every other
@@ -593,6 +596,16 @@ namespace
                 return m_contentDecodingFailed;
             }
 
+            bool sizeLimitExceeded() override
+            {
+                return m_sizeLimitExceeded;
+            }
+
+            int fileWriteError() override
+            {
+                return m_fileSink.writeError;
+            }
+
             bool decodes(const std::string& coding) override
             {
                 return libcurlDecodes(coding);
@@ -651,6 +664,7 @@ namespace
             ///< reset at the top of every perform() like the other per-attempt state below.
             bool m_contentDecodingFailed {false}; ///< Set in perform() on CURLE_BAD_CONTENT_ENCODING;
             ///< reset at the top of every perform() like m_caFileLoadFailed.
+            bool m_sizeLimitExceeded {false}; ///< Set in perform() on CURLE_FILESIZE_EXCEEDED; reset likewise.
             TlsVerifyCapture m_tlsCapture {}; ///< Filled by tlsVerifyCaptureTrampoline() during
             ///< perform(); reset at the top of every perform() (one CurlHandle is never reused
             ///< across requests, but resetting costs nothing and removes the assumption).

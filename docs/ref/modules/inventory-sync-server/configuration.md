@@ -44,7 +44,9 @@ These options and the `<indexer>` block are read once, when `wazuh-manager-modul
 takes effect at the next restart (or `reload`, which restarts modulesd). The module also reads
 [`vulnerability-detection.enabled`](../vulnerability-scanner/configuration.md#enabled) at start, to
 know whether this node's scanner will serve the vulnerability-detection lane before the scanner
-itself has started.
+itself has started. On a worker node that value is the master's, as last received
+(`queue/vd/master_enabled`), whenever the two differ: the module reads the same section the scanner
+does, after the master's value has been applied to it.
 
 The shipped `wazuh-manager-internal-options.conf` carries only a comment header: every default below
 is compiled into the module. Add a line only to override one. The file is never overwritten during
@@ -729,8 +731,8 @@ descriptor-limit note on `max_parallel_connections`, and prefer raising `sync_wo
 Enable `wazuh_modules.debug=1` and restart: the module logs, at debug level, the value read for every
 option above except `session_query_batch_size` (`0` meaning "the module default"). `getconfig wmodules` on the
 modulesd socket (`/var/wazuh-manager/queue/sockets/wmodules.sock`) reports the same values, except `reserved_control_connections`,
-`control_max_body_bytes`, `control_max_sessions`, `max_sessions_per_agent` and
-`session_query_batch_size`. Both report the value as read, not as resolved. An option whose `0`
+`control_max_body_bytes`, `control_max_sessions`, `max_sessions_per_agent`,
+`session_metadata_budget_mb` and `session_query_batch_size`. Both report the value as read, not as resolved. An option whose `0`
 means "the module default" reads `0` when it is absent, while the module runs with the default
 documented above: this is every transport option (`io_threads`, `concurrent_accepts`,
 `buffer_size`, `max_body_size`, `max_url_size`, `max_header_name_size`, `max_header_value_size`,

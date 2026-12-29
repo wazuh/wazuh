@@ -102,9 +102,9 @@
 #define FIM_WARN_WHODATA_PROVIDER_UNSUPPORTED   "(6967): The whodata 'provider' option is only available on Linux. Ignoring it."
 #define FIM_WARN_EBPF_DIRS_MAP_FULL             "(6984): eBPF monitored directories map is full. Some whodata events will be lost."
 #define FIM_WARN_DIFF_PENDING_FULL              "(6985): Too many report_changes scratch folders could not be removed. '%s' will be removed at the next restart."
-#define FIM_WARN_DIR_NOT_CHECKED                "(6986): Directory '%s' was not scanned: it could not be checked for junctions or symbolic links (%d): '%s'."
+#define FIM_WARN_DIR_NOT_CHECKED                "(6986): Directory '%s' was not scanned, or only in part: it could not be checked for junctions or symbolic links (%d): '%s'."
 #define FIM_WARN_DIFF_SOURCE_REFUSED            "(6987): The stored copy of '%s' was removed: the file cannot be opened as a monitored file is, so its content changes are not reported."
-#define FIM_WARN_EVENT_NOT_CHECKED              "(6988): The change to '%s' was not processed: it could not be checked for junctions or symbolic links (%d): '%s'. The next scheduled scan checks it."
+#define FIM_WARN_EVENT_NOT_CHECKED              "(6988): The change to '%s' was not processed: it could not be checked for junctions or symbolic links (%d): '%s'."
 #define FIM_WARN_AUDIT_PLUGIN_OPEN              "(6990): Could not open the Audit plugin configuration file '%s' to check its permissions: %s (%d). Who-data is not affected."
 #define FIM_WARN_AUDIT_PLUGIN_STAT              "(6991): Could not check the permissions of the Audit plugin configuration file '%s': %s (%d). Who-data is not affected."
 #define FIM_WARN_AUDIT_PLUGIN_CHOWN             "(6992): Could not set the owner of the Audit plugin configuration file '%s' to root:root: %s (%d). Who-data is not affected."
@@ -162,6 +162,7 @@
 #define LOGCOLLECTOR_JOURNAL_CONFG_FILTER_EXP_FAIL    "(8021): Error compiling the PCRE2 expression '%s' for field '%s' in journal filter."
 #define LOGCOLLECTOR_JOURNAL_CONFG_DISABLE_FILTER    "(8022): The filters of the journald log will be disabled in the merge, because one of the configuration does not have filters."
 #define LOGCOLLECTOR_STATUS_PARSE_FAIL "(8023): Could not parse the last read positions in '%s'. Files will be read from their end."
+#define LOGCOLLECTOR_MACOS_LOG_NO_RESTART "(8024): macOS 'log' process stopped after reporting an error and will not be restarted. Check the 'log:' error above and the <query> option of the 'macos' localfile."
 
 /* Remoted */
 #define REMOTED_NET_PROTOCOL_ERROR              "(9000): Error getting protocol. Default value (%s) will be used."

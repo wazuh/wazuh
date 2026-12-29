@@ -10,8 +10,6 @@ import os
 import hashlib
 
 from pathlib import Path
-from wazuh_testing.tools.monitors.file_monitor import FileMonitor
-from wazuh_testing.utils.callbacks import generate_callback
 from wazuh_testing.utils.configuration import get_test_cases_data, load_configuration_template
 from wazuh_testing.modules.remoted.configuration import REMOTED_DEBUG
 from wazuh_testing.constants.paths.configurations import SHARED_CONFIGURATIONS_PATH
@@ -52,6 +50,23 @@ shared_file_name = 'testing_file'
 shared_file_path = os.path.join(SHARED_CONFIGURATIONS_PATH, 'testing_group', shared_file_name)
 expected_line = f"!0 {shared_file_name}"
 wait_time = 3
+# remoted scans the shared files every 10 s by default
+merged_timeout = 30
+
+
+def wait_for_line_in_merged_mg(line):
+    """Wait for a line of merged.mg. The file is read again at every try: remoted replaces it, so a
+    reader that keeps it open goes on reading the previous version."""
+    deadline = time.time() + merged_timeout
+    while time.time() < deadline:
+        try:
+            with open(merged_mg_file, errors='ignore') as f:
+                if line in f.read():
+                    return True
+        except FileNotFoundError:
+            pass
+        time.sleep(0.5)
+    return False
 
 
 # Test function.
@@ -88,13 +103,12 @@ def test_merged_mg_file_content(test_configuration, test_metadata, configure_loc
 
     '''
 
-    log_monitor = FileMonitor(merged_mg_file)
     action = test_metadata['action']
     manipulate_file(action, shared_file_path)
     time.sleep(wait_time)
     if action == 'create':
         if os.path.exists(merged_mg_file):
-            log_monitor.start(callback=generate_callback(regex="{expected_line}", replacement={"expected_line":expected_line}))
-            assert log_monitor.callback_result
+            assert wait_for_line_in_merged_mg(expected_line), \
+                f"'{expected_line}' is not in {merged_mg_file} after {merged_timeout} s."
         else:
             raise FileNotFoundError(f"The file: {merged_mg_file} was not created.")
