@@ -6,6 +6,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41974](https://github.com/wazuh/wazuh/issues/41974) | Added YAML support to the manager configuration library and the `wazuh-manager-conf migrate-to-yml` command, which converts `wazuh-manager.conf` to YAML (to standard output, to a new file, as a check, or as the upgrade step that writes `wazuh-manager.yml` and keeps the original as `wazuh-manager.conf.deprecated_backup`). The library also reports where each value sits in a YAML text, for masking secrets. The manager still reads `wazuh-manager.conf` |
 
 #### Changed
 

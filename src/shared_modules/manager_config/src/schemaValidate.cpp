@@ -78,7 +78,7 @@ namespace manager_config::detail
         }
 
         /// Whether a "type" error object (or an array of them, when one value broke it twice) lists "boolean"
-        /// among the expected types: only then is the yes/no spelling of booleans worth pointing out.
+        /// among the expected types: only then is the spelling of booleans worth pointing out.
         template<typename ValueType>
         bool expectsBoolean(const ValueType& detail)
         {
@@ -114,9 +114,15 @@ namespace manager_config::detail
 
         /// Operator-facing text of one schema violation: the innermost keyword broken (walking down through the
         /// `allOf` wrappers), a hint for the common cases and the schema location. `outerKeyword` is the keyword
-        /// of the error tree entry and `entry` its error object (null when rapidjson reported none).
+        /// of the error tree entry and `entry` its error object (null when rapidjson reported none); `value` is the
+        /// offending value of the document (null when it cannot be located) and `format` the language it was read
+        /// from, which decides how the hints spell a boolean or an empty value.
         template<typename ValueType>
-        std::string describe(const std::string& outerKeyword, const ValueType* entry, const std::string& schemaPointer)
+        std::string describe(const std::string& outerKeyword,
+                             const ValueType* entry,
+                             const std::string& schemaPointer,
+                             Format format,
+                             const rapidjson::Value* value)
         {
             std::string keyword = outerKeyword;
             const ValueType* detail = entry;
@@ -144,7 +150,12 @@ namespace manager_config::detail
                 message = "wrong value type (does not satisfy 'type')";
                 if (detail != nullptr && expectsBoolean(*detail))
                 {
-                    message += "; booleans are yes/no";
+                    message += format == Format::Yaml ? "; booleans are true/false" : "; booleans are yes/no";
+                }
+                // A YAML key written without a value (`ca:`) is null, which no option accepts.
+                if (format == Format::Yaml && value != nullptr && value->IsNull())
+                {
+                    message += "; empty value: write \"\", [] or {}";
                 }
             }
             else if (keyword == "required")
@@ -267,7 +278,7 @@ namespace manager_config::detail
         return document;
     }
 
-    std::optional<Error> validateAgainstSchema(const rapidjson::Document& document)
+    std::optional<Error> validateAgainstSchema(const rapidjson::Document& document, Format format)
     {
         rapidjson::SchemaValidator validator(compiledSchema());
         if (document.Accept(validator))
@@ -279,16 +290,17 @@ namespace manager_config::detail
         using ErrorValue = std::remove_cv_t<std::remove_reference_t<decltype(error)>>;
         const auto pointer = pointerToString(validator.GetInvalidDocumentPointer());
         const auto schemaPointer = pointerToString(validator.GetInvalidSchemaPointer());
+        const rapidjson::Value* value = validator.GetInvalidDocumentPointer().Get(document);
         if (!error.IsObject() || error.MemberCount() == 0)
         {
-            return Error {pointer, describe<ErrorValue>(outer, nullptr, schemaPointer)};
+            return Error {pointer, describe<ErrorValue>(outer, nullptr, schemaPointer, format, value)};
         }
         // Fail-fast: the error tree holds exactly one keyword.
         const auto& first = *error.MemberBegin();
-        return Error {pointer, describe(first.name.GetString(), &first.value, schemaPointer)};
+        return Error {pointer, describe(first.name.GetString(), &first.value, schemaPointer, format, value)};
     }
 
-    std::vector<Error> validateAgainstSchemaAll(const rapidjson::Document& document)
+    std::vector<Error> validateAgainstSchemaAll(const rapidjson::Document& document, Format format)
     {
         rapidjson::SchemaValidator validator(compiledSchema());
         validator.SetValidateFlags(rapidjson::kValidateContinueOnErrorFlag);
@@ -348,7 +360,10 @@ namespace manager_config::detail
                 const std::size_t rank = position == order.end()
                                              ? std::numeric_limits<std::size_t>::max()
                                              : (name == "required" ? position->second.second : position->second.first);
-                located.push_back({Error {instance, describe(name, &entry, schema)}, rank, located.size()});
+                const rapidjson::Pointer location(instance.c_str(), instance.size());
+                const rapidjson::Value* value = location.IsValid() ? location.Get(document) : nullptr;
+                located.push_back(
+                    {Error {instance, describe(name, &entry, schema, format, value)}, rank, located.size()});
             };
             if (keyword->value.IsArray())
             {
