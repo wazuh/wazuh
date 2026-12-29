@@ -100,7 +100,9 @@ go run src/engine/tools/write_message.go -r -a 7 -m $'H {"wazuh":{"agent":{"id":
 ```
 
 Without `-r`, `-m` wraps a single log using `-a` (default `1`), and `-f` retains the line-based dataset
-behavior with synthetic agent IDs. `-s` selects another ingest socket; `-l` repeats the file.
+behavior with synthetic agent IDs (`-f` defaults to `test_logs_base.txt`). `-s` selects another ingest socket
+(default `/var/wazuh-manager/queue/sockets/engine-ingest-http.sock`), `-c` another `Content-Type` (default
+`application/x-ndjson`), and `-l` repeats the file.
 The standalone devcontainer sender `tools/devContainer/scripts/event_sock_v2.go` supports the same
 raw behavior; its generated single-message default ID remains `123`.
 
@@ -123,9 +125,8 @@ This module converts event files in EVTX format (used by Windows for event logs)
 - **Report Generation**: Writes the Valgrind output to a report file.
 
 The script reads the engine build tree from `-b` (default `src/build/engine`, where the manager build
-configures the engine), which must hold `source/` and the `wazuh-engine` binary whatever `-t` says, and
-first requires every static library found there to be built with a sanitizer; a missing tree exits with
-`Build directory does not exist`.
+configures the engine), which must hold `source/` whatever `-t` says, and first requires every static
+library found there to be built with ASAN or TSAN; a missing tree exits with `Build directory does not exist`.
 
 ### Usage
 ```bash

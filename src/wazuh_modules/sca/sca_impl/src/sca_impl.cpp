@@ -332,14 +332,15 @@ void SecurityConfigurationAssessment::Run()
             handleLimitEvents(limitResult.demotedIds, limitResult.promotedIds);
         }
 
-        // Check for policies removed at runtime (e.g., config change during scan loop).
-        // This uses m_policies (loaded objects) since LoadPolicies() may filter out invalid policies.
+        // The policy list is only set at start, so an empty result here means every configured policy failed to
+        // load (parse error, missing file), not that it was removed: keep the results and try again next interval.
         if (m_policies.empty())
         {
-            setScanInProgress(false);
-
-            handleNoPoliciesAvailable();
-            return;
+            LoggingHelper::getInstance().log(LOG_WARNING,
+                                             "No SCA policy could be loaded. Skipping this scan; the current results are kept.");
+            // The failed load counts as the scan_on_start attempt, so the next one waits the interval.
+            firstScan = false;
+            continue;
         }
 
         // Check again after policy loading in case stop was called during load

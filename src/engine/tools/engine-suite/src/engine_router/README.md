@@ -55,6 +55,16 @@ subcommands:
     list                Get routes table
 ```
 
+The subcommands (`cmds/*.py`):
+
+- `list`: prints the routes table.
+- `get <route>`: prints a route's details.
+- `add <route> <priority> <policy> [-d DESCRIPTION]`: creates a route; `priority` is an integer (0 is the
+  highest) and `policy` is the namespace the route runs (sent as the route's `namespaceId`).
+- `update <route> --priority PRIORITY`: changes a route's priority, the only field it can update.
+- `reload <route>`: rebuilds a route.
+- `delete <route>`: deletes a route.
+
 `--api-socket` defaults to `/var/wazuh-manager/queue/sockets/engine-api-http.sock`. The commands call the
 engine's `_internal/router/*` endpoints (`route/post`, `route/delete`, `route/get`, `route/reload`,
 `route/patchPriority`, `table/get`).

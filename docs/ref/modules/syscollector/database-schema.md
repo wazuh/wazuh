@@ -70,7 +70,7 @@ CREATE TABLE dbsync_osinfo (
     PRIMARY KEY (os_name, os_version)) WITHOUT ROWID;
 ```
 
-`os_display_version` replaced `os_distribution_release`. The database is persistent, so an agent upgraded from an earlier 5.0.0 package renames the column in place on start (`UPGRADE_SQL_STATEMENTS` in `syscollectorTablesDef.hpp`, applied by DBSync through `PRAGMA user_version`) and keeps its stored rows. A database the upgrade cannot be applied to is created again instead, Syscollector logs the reason as a warning, and the next scan fills it. A transient error (a busy or locked database, a full disk) keeps the database for the next start to upgrade. A database written by a newer version is also created again, but only by agents that include this handling: downgrading to an earlier 5.0.0 package keeps the newer database, and its OS inventory fails until `local.db` is deleted.
+If DBSync cannot use the stored database with this schema, it creates the database again; Syscollector logs the reason as a warning and the next scan fills it.
 
 **Key Fields:**
 - `os_name`, `os_version`: Composite primary key identifying the operating system
@@ -482,5 +482,7 @@ The same table also holds module-wide markers, stored in `last_sync_time` under 
 - `synced_agent_id:<table>`: Agent ID under which that table was last resent during a resend still in progress, so a resend cut short by a restart or by a failed table resumes with the tables still pending
 
 The last two are reset to `0` once `synced_agent_id` records the new ID.
+- `scan_baseline:<table>`: time the table last completed a scan while its collector was enabled. Until it is set, the table's changes produce no stateless events when `notify_first_scan` is `no`; it is cleared together with the table
+- `vd_lane_rearm`: `1` while the vulnerability detection tables must be resent as a first scan (`VDFIRST`) once their synchronization is enabled again (set when OS or packages, or hotfixes on Windows, is disabled), `0` otherwise
 
 ---

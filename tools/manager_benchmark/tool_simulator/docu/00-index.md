@@ -46,7 +46,7 @@ the **client**, and cites those where the contract originates.
 | **Scenario** | A JSON file describing a run: mode, lanes, fleets, pacing |
 | **Session** | ONE `POST /stateful` request carrying one whole `Message{FullSession}`, and its response |
 | **Keepalive** | A `POST /control` of type `notify`, sent periodically per agent (default every 10 s) when the scenario enables control traffic |
-| **Engine stream** | A lane that ships log events to `POST /stateless` (the engine ingress) instead of inventory sessions |
+| **Engine stream** | A lane that ships log events to the engine instead of inventory sessions: through remoted's `POST /stateless` in `agent` mode, to the engine's `POST /events/enriched` in `uds` mode |
 | **Re-scan request** | A `POST /scan/vd` (`kind: "scan_vd"`): asks the manager to re-scan the inventory it ALREADY holds for that agent, against a newer CVE feed — not the scan a VDFirst/VDSync session triggers over the inventory it carries |
 | **EPS** | A rate target enforced by a leaky bucket: `requests_per_second` for the shared request bucket, `events_per_second` for an engine lane |
 | **Drain** | The bounded shutdown window: stop starting work, let in-flight responses land, then report |

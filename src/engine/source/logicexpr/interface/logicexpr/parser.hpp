@@ -2,6 +2,7 @@
 #ifndef _LOGICEXPR_PARSER_H
 #define _LOGICEXPR_PARSER_H
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -10,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include <base/json.hpp>
 #include <base/utils/stringUtils.hpp>
 #include <fmt/format.h>
 
@@ -206,6 +208,9 @@ public:
     std::shared_ptr<Expression> m_left;  ///< Left child expression (or sole child for unary operators).
     std::shared_ptr<Expression> m_right; ///< Right child expression (for binary operators).
 
+    /** @brief Maximum number of operators on a path from the root to a term, same as json::Json::MAX_DEPTH */
+    static constexpr std::size_t MAX_DEPTH = json::Json::MAX_DEPTH;
+
     /**
      * @brief Get the Ptr object
      *
@@ -227,10 +232,11 @@ public:
      * @return std::shared_ptr<Expression> root of the expression tree
      * @throw std::logic_error if the stack is empty or contains an unbalanced
      * expression
+     * @throw std::runtime_error if a path from the root to a term has more than MAX_DEPTH operators
      */
     [[nodiscard]] static std::shared_ptr<Expression> create(std::stack<Token>& postfix)
     {
-        return std::shared_ptr<Expression>(new Expression(postfix));
+        return std::shared_ptr<Expression>(new Expression(postfix, 0));
     }
 
     /**
@@ -317,9 +323,11 @@ private:
      * @brief Construct an Expression tree from a postfix token stack (recursive).
      *
      * @param postfix Stack of tokens in postfix notation.
+     * @param operatorsAbove Number of operators between the root and this node.
      * @throws std::logic_error If the stack is empty or contains invalid tokens.
+     * @throws std::runtime_error If this node is an operator and there are already MAX_DEPTH above it.
      */
-    Expression(std::stack<Token>& postfix)
+    Expression(std::stack<Token>& postfix, std::size_t operatorsAbove)
 
     {
         if (postfix.empty())
@@ -335,14 +343,22 @@ private:
         m_token = std::move(postfix.top());
         postfix.pop();
 
-        if (m_token->isUnaryOperator())
+        if (!m_token->isUnaryOperator() && !m_token->isBinaryOperator())
         {
-            m_left = Expression::create(postfix);
+            return;
         }
-        else if (m_token->isBinaryOperator())
+
+        // Each operator is one level of this recursion and of every later walk of the tree
+        const auto depth = operatorsAbove + 1;
+        if (depth > MAX_DEPTH)
         {
-            m_left = Expression::create(postfix);
-            m_right = Expression::create(postfix);
+            throw std::runtime_error(fmt::format("Expression {} ({})", json::Json::DEPTH_ERROR_MSG, MAX_DEPTH));
+        }
+
+        m_left = std::shared_ptr<Expression>(new Expression(postfix, depth));
+        if (m_token->isBinaryOperator())
+        {
+            m_right = std::shared_ptr<Expression>(new Expression(postfix, depth));
         }
     }
 
@@ -356,7 +372,7 @@ private:
  * @param rawExpression raw string expression in infix notation
  * @return std::shared_ptr<Expression> root of the expression tree
  *
- * @throw std::runtime_error if the expression is not valid.
+ * @throw std::runtime_error if the expression is not valid, or if it is nested deeper than Expression::MAX_DEPTH.
  */
 template<typename TermParser>
 std::shared_ptr<Expression> parse(const std::string& rawExpression, TermParser&& termParser)

@@ -49,7 +49,9 @@ python -m pytest
 ```
 
 Environment overrides: `INVSYNC_TESTTOOL` (harness binary), `FLATC`,
-`INDEXER_URL`, `QA_RACE_ROUNDS` and `QA_RACE_DOCS` (size of the race test).
+`INDEXER_URL`, `GIT_REFS` or `INDEXER_PLUGINS_REFS` (the wazuh-indexer-plugins
+refs the templates are fetched from), `QA_RACE_ROUNDS` and `QA_RACE_DOCS`
+(size of the race test).
 
 ## What is covered
 

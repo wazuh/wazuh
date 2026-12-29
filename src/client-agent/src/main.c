@@ -15,6 +15,7 @@
 #include "token_bootstrap.h"
 #include "enrollment_token.h"
 #include "openssl_init.h"
+#include "uninstall_auth.h"
 #include <getopt.h>
 
 #if defined(__GLIBC__)
@@ -81,6 +82,7 @@ int main(int argc, char **argv)
     bool ssl_verify = true;
     bool shred_enrollment_password = false;
     bool uninstall_check = false;
+    bool uninstall_auth_stdin = false;
 
     uid_t uid;
     gid_t gid;
@@ -144,6 +146,7 @@ int main(int argc, char **argv)
         {"uninstall-ssl-verify", optional_argument, NULL, 4},
         {"shred-enrollment-password", no_argument, NULL, 5},
         {"uninstall-check", no_argument, NULL, 6},
+        {"uninstall-auth-stdin", no_argument, NULL, 7},
         {NULL, no_argument, NULL, 0}
     };
 
@@ -216,6 +219,9 @@ int main(int argc, char **argv)
             case 6:
                 uninstall_check = true;
                 break;
+            case 7:
+                uninstall_auth_stdin = true;
+                break;
             default:
                 help_agentd(home_path);
                 break;
@@ -235,7 +241,16 @@ int main(int argc, char **argv)
     }
 
     /* Anti tampering functionality */
-    if ((uninstall_auth_token || uninstall_auth_login) && uninstall_auth_host) {
+    if (uninstall_auth_stdin || uninstall_auth_token || uninstall_auth_login) {
+        if (!uninstall_auth_host) {
+            merror_exit("The uninstall credentials need --uninstall-auth-host");
+        }
+        if (uninstall_auth_stdin) {
+            exit(w_uninstall_auth_run(stdin, uninstall_auth_host, ssl_verify));
+        }
+        /* The script of an older package also gets here, when an rpm upgrade was interrupted */
+        mwarn("--uninstall-auth-token and --uninstall-auth-login are deprecated, use --uninstall-auth-stdin: "
+              "any local user can read the arguments of a running process.");
         exit(package_uninstall_validation(uninstall_auth_token, uninstall_auth_login, uninstall_auth_host, ssl_verify));
     }
 

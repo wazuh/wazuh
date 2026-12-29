@@ -161,39 +161,39 @@ jobs:
         run: |
           gh workflow run 5_builderpackage_upload-images-amd.yml --repo wazuh/wazuh-agent-packages -r ${{ github.ref_name }} -f docker_image_tag=${{ env.TAG }} -f system=deb -f architecture=amd64 -f source_reference=${{ github.ref_name }}
         env:
-          GH_TOKEN: ${{ secrets.CI_WAZUH_AGENT_PACKAGES }}
+          GH_TOKEN: ${{ secrets.WAZUH_AGENT_BOT_TOKEN }}
 
       - name: Request pkg_rpm_agent_builder_amd64 update
         if: steps.changes.outputs.pkg_rpm_agent_builder_amd64 == 'true' || env.NEW_VERSION == 'true'
         run: |
           gh workflow run 5_builderpackage_upload-images-amd.yml --repo wazuh/wazuh-agent-packages -r ${{ github.ref_name }} -f docker_image_tag=${{ env.TAG }} -f system=rpm -f architecture=amd64 -f source_reference=${{ github.ref_name }}
         env:
-          GH_TOKEN: ${{ secrets.CI_WAZUH_AGENT_PACKAGES }}
+          GH_TOKEN: ${{ secrets.WAZUH_AGENT_BOT_TOKEN }}
 
       - name: Request pkg_deb_agent_builder_arm64 update
         if: steps.changes.outputs.pkg_deb_agent_builder_arm64 == 'true' || env.NEW_VERSION == 'true'
         run: |
           gh workflow run 5_builderpackage_upload-images-arm.yml --repo wazuh/wazuh-agent-packages -r ${{ github.ref_name }} -f docker_image_tag=${{ env.TAG }} -f system=deb -f architecture=arm64 -f source_reference=${{ github.ref_name }}
         env:
-          GH_TOKEN: ${{ secrets.CI_WAZUH_AGENT_PACKAGES }}
+          GH_TOKEN: ${{ secrets.WAZUH_AGENT_BOT_TOKEN }}
 
       - name: Request pkg_rpm_agent_builder_arm64 update
         if: steps.changes.outputs.pkg_rpm_agent_builder_arm64 == 'true' || env.NEW_VERSION == 'true'
         run: |
           gh workflow run 5_builderpackage_upload-images-arm.yml --repo wazuh/wazuh-agent-packages -r ${{ github.ref_name }} -f docker_image_tag=${{ env.TAG }} -f system=rpm -f architecture=arm64 -f source_reference=${{ github.ref_name }}
         env:
-          GH_TOKEN: ${{ secrets.CI_WAZUH_AGENT_PACKAGES }}
+          GH_TOKEN: ${{ secrets.WAZUH_AGENT_BOT_TOKEN }}
 
       - name: Request compile_windows_agent update
         if: steps.changes.outputs.compile_windows_agent == 'true' || env.NEW_VERSION == 'true'
         run: |
           gh workflow run 5_builderpackage_upload-images-amd.yml --repo wazuh/wazuh-agent-packages -r ${{ github.ref_name }} -f docker_image_tag=${{ env.TAG }} -f system=windows -f architecture=amd64 -f source_reference=${{ github.ref_name }}
         env:
-          GH_TOKEN: ${{ secrets.CI_WAZUH_AGENT_PACKAGES }}
+          GH_TOKEN: ${{ secrets.WAZUH_AGENT_BOT_TOKEN }}
 
       - name: Request commom_wpk_builder update
         if: steps.changes.outputs.commom_wpk_builder == 'true' || env.NEW_VERSION == 'true'
         run: |
           gh workflow run 5_builderpackage_upload-images-wpk.yml --repo wazuh/wazuh-agent-packages -r ${{ github.ref_name }} -f docker_image_tag=${{ env.TAG }} -f source_reference=${{ github.ref_name }}
         env:
-          GH_TOKEN: ${{ secrets.CI_WAZUH_AGENT_PACKAGES }}
+          GH_TOKEN: ${{ secrets.WAZUH_AGENT_BOT_TOKEN }}
