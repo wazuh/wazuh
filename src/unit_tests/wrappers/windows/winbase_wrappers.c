@@ -68,6 +68,25 @@ void expect_LookupAccountSid_call(char *name, char *DomainName, int ret_value) {
     will_return(wrap_LookupAccountSid, ret_value);
 }
 
+WINBOOL wrap_LookupAccountSidW(__UNUSED_PARAM(LPCWSTR lpSystemName),
+                               __UNUSED_PARAM(PSID Sid),
+                               LPWSTR Name,
+                               LPDWORD cchName,
+                               LPWSTR ReferencedDomainName,
+                               LPDWORD cchReferencedDomainName,
+                               __UNUSED_PARAM(PSID_NAME_USE peUse)) {
+    wcsncpy(Name, mock_type(wchar_t*), *cchName);
+    wcsncpy(ReferencedDomainName, mock_type(wchar_t*), *cchReferencedDomainName);
+
+    return mock();
+}
+
+void expect_LookupAccountSidW_call(wchar_t *name, wchar_t *DomainName, int ret_value) {
+    will_return(wrap_LookupAccountSidW, name);
+    will_return(wrap_LookupAccountSidW, DomainName);
+    will_return(wrap_LookupAccountSidW, ret_value);
+}
+
 WINBOOL wrap_GetFileSecurity(LPCSTR lpFileName,
                              __UNUSED_PARAM(SECURITY_INFORMATION RequestedInformation),
                              PSECURITY_DESCRIPTOR pSecurityDescriptor,
