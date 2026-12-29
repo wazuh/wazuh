@@ -181,12 +181,12 @@ are only the IPv4 default routes and do not tell whether DHCP is used, and
 packages are only those of the image's package manager, not Python or Node.js
 ones.
 
-A container's operating system is read from its own `/etc/os-release`,
-`/usr/lib/os-release` and `/etc/centos-release` files, with the same rules as on
-the host. The version is `VERSION`, or `VERSION_ID` when there is no `VERSION`,
-and the major, minor and patch numbers are split from it. A version longer than
-256 characters is not split. An image without an `os-release` file has no
-operating system record.
+A container's operating system is read from its own `/etc/os-release`, or from
+`/usr/lib/os-release` when the first is missing or empty, and its codename also
+from `/etc/centos-release`. The files are parsed as on the host. The version is
+`VERSION`, or `VERSION_ID` when there is no `VERSION`, and the major, minor and
+patch numbers are split from it. A version longer than 256 characters is not
+split. An image without an `os-release` file has no operating system record.
 
 A container's users and groups are read from its own `/etc/passwd` and
 `/etc/group`, and their membership is reported as on the host: a group's users

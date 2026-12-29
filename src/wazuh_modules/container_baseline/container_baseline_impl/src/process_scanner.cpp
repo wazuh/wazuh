@@ -91,7 +91,7 @@ ProcStat ReadProcStat(pid_t pid)
     return out;
 }
 
-/// argv without its empty arguments, or nothing when argv[0] is empty.
+/// argv[0], which can be empty, and the arguments that are not.
 std::vector<std::string> ReadCmdline(pid_t pid)
 {
     std::vector<std::string> args;
@@ -100,8 +100,7 @@ std::vector<std::string> ReadCmdline(pid_t pid)
 
     // Not a stream iterator, which throws when the process exits after the open.
     for (std::string arg; std::getline(f, arg, '\0');) {
-        if (!arg.empty()) args.push_back(arg);
-        else if (args.empty()) break;
+        if (args.empty() || !arg.empty()) args.push_back(arg);
     }
     return args;
 }

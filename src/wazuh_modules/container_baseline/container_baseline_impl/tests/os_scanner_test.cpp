@@ -29,7 +29,7 @@ nlohmann::json ContainerOsRow(const std::string& etc, const std::string& usrLib 
     const std::filesystem::path root = ::mkdtemp(tmpl);
     std::filesystem::create_directories(root / "etc");
     std::filesystem::create_directories(root / "usr/lib");
-    std::ofstream(root / "etc/os-release", std::ios::binary) << etc;
+    if (!etc.empty()) std::ofstream(root / "etc/os-release", std::ios::binary) << etc;
     if (!usrLib.empty()) std::ofstream(root / "usr/lib/os-release") << usrLib;
     if (!centos.empty()) std::ofstream(root / "etc/centos-release") << centos;
 
@@ -134,12 +134,21 @@ TEST(ScanContainerOs, AcceptsAnyBytes)
     EXPECT_EQ(row.at("os_minor"), "4");
 }
 
-TEST(ScanContainerOs, FillsMissingKeysFromUsrLib)
+TEST(ScanContainerOs, DoesNotMixTheTwoFiles)
 {
-    const nlohmann::json row = ContainerOsRow("NAME=x\nVERSION_ID=1.2\n", "NAME=y\nVERSION_ID=3.4\nBUILD_ID=rolling\n");
+    const std::string usrLib = "NAME=y\nVERSION_ID=3.4\nBUILD_ID=rolling\n";
+    nlohmann::json row = ContainerOsRow("NAME=x\nVERSION_ID=1\n", usrLib);
     EXPECT_EQ(row.at("os_name"), "x");
-    EXPECT_EQ(row.at("os_version"), "1.2");
-    EXPECT_EQ(row.at("os_build"), "rolling");
+    EXPECT_EQ(row.at("os_major"), "1");
+    EXPECT_EQ(row.at("os_minor"), "");
+    EXPECT_EQ(row.at("os_build"), "");
+
+    // Over the size limit, so it could not be read.
+    EXPECT_EQ(ContainerOsRow("NAME=x\n", std::string(100000, '#')).at("os_name"), "x");
+
+    row = ContainerOsRow("", usrLib);
+    EXPECT_EQ(row.at("os_name"), "y");
+    EXPECT_EQ(row.at("os_version"), "3.4");
 }
 
 TEST(ScanContainerOs, ReadsTheCodenameFromCentosRelease)

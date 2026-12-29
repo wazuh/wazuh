@@ -24,7 +24,7 @@ std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProble
     nlohmann::json os;
     bool found = false;
 
-    // The files and order the host uses: each one only adds the keys still missing.
+    // The second file is only for an image whose first one is missing or empty.
     for (const char* path : {"/etc/os-release", "/usr/lib/os-release"})
     {
         const FileState state = ReadContainerFile(rootfs, path, MAX_OS_RELEASE_BYTES, content);
@@ -33,7 +33,8 @@ std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProble
         if (state != FileState::Ok) return out;
 
         std::istringstream file{content};
-        found = UnixOsParser{}.parseFile(file, os) || found;
+        found = UnixOsParser{}.parseFile(file, os);
+        if (found) break;
     }
     if (!found) return out;
 

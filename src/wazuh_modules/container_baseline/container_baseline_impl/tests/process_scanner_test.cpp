@@ -149,9 +149,9 @@ TEST(ScanContainerProcessesTest, UsesCommWithoutAnExecutableName)
 {
     const wazuh::container_baseline::ProcessBaselineRow row = RowOfShell("");
     EXPECT_FALSE(row.name.empty());
-    EXPECT_EQ(row.command_line, "");
-    EXPECT_EQ(row.args, "");
-    EXPECT_EQ(row.args_count, 0);
+    EXPECT_EQ(row.command_line, "-c echo; read x");
+    EXPECT_EQ(row.args, R"(["-c","echo; read x"])");
+    EXPECT_EQ(row.args_count, 2);
 }
 
 TEST(ScanContainerProcessesTest, AZombieHasNoCommandLine)
