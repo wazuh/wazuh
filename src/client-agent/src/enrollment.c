@@ -48,16 +48,19 @@ STATIC int w_enrollment_fallback_credential_exists(void);
 
 /* An hour between two ERRORs for the same refusal (w_enrollment_refusal_is_due()). */
 #define W_ENROLL_REFUSAL_REMINDER_SECONDS 3600
+/* Room for an authd code and the manager's message. */
+#define W_ENROLL_REFUSAL_REASON_SIZE (sizeof(((w_enroll_error_t *)0)->message) + 16)
 
 /* One slot per kind, so two refusals that alternate (cluster nodes that disagree behind a load
  * balancer) are each logged once an hour rather than each time the other one comes back. */
 static struct {
     bool logged;
     time_t at;
+    char reason[W_ENROLL_REFUSAL_REASON_SIZE];
 } w_enroll_refusal_note[W_ENROLL_REFUSAL_COUNT];
 static pthread_mutex_t w_enroll_refusal_lock = PTHREAD_MUTEX_INITIALIZER;
 
-bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, time_t now) {
+bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, const char *reason, time_t now) {
     bool due;
 
     if (kind <= W_ENROLL_REFUSAL_NONE || kind >= W_ENROLL_REFUSAL_COUNT) {
@@ -67,11 +70,14 @@ bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, time_t now) {
     w_mutex_lock(&w_enroll_refusal_lock);
     /* A clock that went back counts as an hour gone by rather than holding the reminder off. */
     due = !w_enroll_refusal_note[kind].logged || now < w_enroll_refusal_note[kind].at ||
-          now - w_enroll_refusal_note[kind].at >= W_ENROLL_REFUSAL_REMINDER_SECONDS;
+          now - w_enroll_refusal_note[kind].at >= W_ENROLL_REFUSAL_REMINDER_SECONDS ||
+          strcmp(w_enroll_refusal_note[kind].reason, reason ? reason : "") != 0;
 
     if (due) {
         w_enroll_refusal_note[kind].logged = true;
         w_enroll_refusal_note[kind].at = now;
+        snprintf(w_enroll_refusal_note[kind].reason, sizeof(w_enroll_refusal_note[kind].reason), "%s",
+                 reason ? reason : "");
     }
     w_mutex_unlock(&w_enroll_refusal_lock);
 
@@ -82,6 +88,21 @@ void w_enrollment_refusal_reset(void) {
     w_mutex_lock(&w_enroll_refusal_lock);
     memset(w_enroll_refusal_note, 0, sizeof(w_enroll_refusal_note));
     w_mutex_unlock(&w_enroll_refusal_lock);
+}
+
+/* Whether the caller logs this refusal as an ERROR. When it is not due, logs the debug line instead. */
+static bool w_enrollment_report_refusal(w_enroll_refusal_t kind, long http_code, const w_enroll_error_t *error) {
+    char reason[W_ENROLL_REFUSAL_REASON_SIZE];
+
+    snprintf(reason, sizeof(reason), "%d %s", error->authd_code, error->message);
+
+    if (w_enrollment_refusal_is_due(kind, reason, time(NULL))) {
+        return true;
+    }
+
+    mdebug1("Enrollment still rejected by the manager (HTTP %ld)%s%s; retrying.", http_code,
+            error->message[0] != '\0' ? ": " : "", error->message);
+    return false;
 }
 
 /* The password file an attempt read, for the log lines that name it. */
@@ -707,7 +728,7 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
 
                 /* Says nothing about retrying: wazuh-agent-auth logs this same line and exits, while
                  * agentd retries and logs each retry at debug level. */
-                if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, time(NULL))) {
+                if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, NULL, time(NULL))) {
                     merror("Enrollment rejected by the manager: a group in <enrollment><groups> ('%s') "
                            "does not exist on the manager, or its name is not valid there (%s). Create "
                            "the group on the manager, or fix <groups> in this agent's configuration.",
@@ -717,7 +738,7 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
                             "('%s') does not exist on the manager, or its name is not valid there; "
                             "retrying.", groups);
                 }
-            } else {
+            } else if (w_enrollment_report_refusal(W_ENROLL_REFUSAL_INVALID_REQUEST, result->http_code, &error)) {
                 merror("Enrollment rejected by the manager: invalid request.%s%s",
                        manager_message ? " " : "", manager_message ? manager_message : "");
             }
@@ -777,27 +798,35 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
             } else if (authd_code != 0) {
                 /* A code this agent does not know: still not "disabled", and the code is the one
                  * thing an operator can look up, so it is kept. */
-                merror("Enrollment rejected by the manager (HTTP 403, code %d): %s.", authd_code,
-                       manager_message ? manager_message : "no reason given");
+                if (w_enrollment_report_refusal(W_ENROLL_REFUSAL_FORBIDDEN, result->http_code, &error)) {
+                    merror("Enrollment rejected by the manager (HTTP 403, code %d): %s.", authd_code,
+                           manager_message ? manager_message : "no reason given");
+                }
                 status = W_ENROLL_ERR_FORBIDDEN;
             } else {
-                merror("Enrollment rejected by the manager (HTTP 403): %s.",
-                       manager_message ? manager_message : "no reason given");
+                if (w_enrollment_report_refusal(W_ENROLL_REFUSAL_FORBIDDEN, result->http_code, &error)) {
+                    merror("Enrollment rejected by the manager (HTTP 403): %s.",
+                           manager_message ? manager_message : "no reason given");
+                }
                 status = W_ENROLL_ERR_FORBIDDEN;
             }
             break;
         case 409:
             if (reenroll_kid && authd_code == 9030 && lost != W_ENROLL_LOST_NONE) {
                 *keep_unknown = true;
-                merror("A re-enrollment is already in progress on the manager after an earlier attempt of "
-                       "this agent %s. That attempt most likely rotated the credential. The agent keeps "
-                       "retrying; if the retries are then refused as an invalid signature, delete this "
-                       "agent on the manager and enroll it again with a new enrollment token.",
-                       lost_clause);
+                if (w_enrollment_report_refusal(W_ENROLL_REFUSAL_REENROLL_PENDING, result->http_code, &error)) {
+                    merror("A re-enrollment is already in progress on the manager after an earlier attempt of "
+                           "this agent %s. That attempt most likely rotated the credential. The agent keeps "
+                           "retrying; if the retries are then refused as an invalid signature, delete this "
+                           "agent on the manager and enroll it again with a new enrollment token.",
+                           lost_clause);
+                }
             } else if ((token_kid || !has_kid) && (authd_code == 9007 || authd_code == 9008) &&
                        lost != W_ENROLL_LOST_NONE) {
                 *keep_unknown = true;
-                if (token_kid) {
+                if (!w_enrollment_report_refusal(W_ENROLL_REFUSAL_LOST_REGISTRATION, result->http_code, &error)) {
+                    /* Logged at debug level already. */
+                } else if (token_kid) {
                     merror("Enrollment was refused as a duplicate after an earlier attempt in this start %s. "
                            "The manager most likely registered this agent from that attempt. The agent keeps "
                            "retrying with the same enrollment token; delete the agent on the manager so a "
@@ -813,7 +842,7 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
                            "succeed.",
                            lost_clause);
                 }
-            } else {
+            } else if (w_enrollment_report_refusal(W_ENROLL_REFUSAL_DUPLICATE, result->http_code, &error)) {
                 merror("Enrollment rejected by the manager: duplicate agent.%s%s",
                        manager_message ? " " : "", manager_message ? manager_message : "");
             }
@@ -949,7 +978,7 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
         if (credential == W_ENROLL_CREDENTIAL_PASSWORD) {
             const char *path = w_enrollment_password_path();
 
-            if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, time(NULL))) {
+            if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, NULL, time(NULL))) {
                 merror("Enrollment rejected by the manager: the enrollment password in '%s' does not "
                        "match the manager's%s%s%s. Set the same enrollment password on this agent and "
                        "on the manager.",
@@ -993,7 +1022,7 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
         const w_enroll_refusal_t kind =
             unusable_file ? W_ENROLL_REFUSAL_UNUSABLE_PASSWORD_FILE : W_ENROLL_REFUSAL_NO_CREDENTIAL;
 
-        if (w_enrollment_refusal_is_due(kind, time(NULL))) {
+        if (w_enrollment_refusal_is_due(kind, NULL, time(NULL))) {
             if (unusable_file) {
                 merror("Enrollment rejected by the manager: it requires an enrollment password or token, "
                        "and the agent could not use its password file '%s'%s%s%s. The file cannot be "

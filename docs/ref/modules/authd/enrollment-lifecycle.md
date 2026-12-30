@@ -593,8 +593,8 @@ has been told `503` (`Enrollment outcome unknown`), a proxy has answered `504`, 
 agent could not use a `200`, or it has heard nothing after its request was sent.
 The agent ties these explanations to the credential that signed that attempt or, for an enrollment
 without one (a token without a key, the enrollment password, open enrollment), to the agent name it
-requested. Every refusal of that credential or name is explained, until a stored key or a `4xx`
-verdict from authd (not `407`, `408` or `429`) ends it. A refusal for another credential or name, or
+requested. It ties every refusal of that credential or name to that attempt, until a stored key or a `4xx`
+verdict from authd (not `407`, `408` or `429`) ends it; a repeated `409` logs its explanation once an hour. A refusal for another credential or name, or
 one after `wazuh-agentd` restarts, keeps the generic message. A failure before the request was sent
 (DNS, connection refused, a refused TLS handshake) never triggers them.
 
@@ -661,6 +661,11 @@ either retries or exits with `Enrollment-token bootstrap failed: <reason>`:
 | `401` with no class, or one the agent does not know (for example a proxy's own page) | retried for about a minute, then exits |
 | `401` `invalid_request` or `invalid_signature` on a credential-less token (it signs with `authd.pass`, so the password is missing or wrong) | retried for about a minute, then exits naming the password |
 | Any other `400` (a malformed request), `401` `invalid_signature` or `invalid_request` on a credential-bearing token (its own key failed, or it was not presented), any other `403` (for example a refused client certificate), `401` `unknown_agent` | exits at once with the manager's reason |
+
+A retried `400`, `403` or `409` does not repeat its `ERROR` at every attempt, whether the agent enrolls with a token
+or without one: it is logged when it starts, when the reason given with that status changes, and then once an hour while it
+lasts. The retries in between log `Enrollment still rejected by the manager` at debug level. Disabled enrollment is
+not an error: it is logged at `INFO` at every attempt.
 
 The exit never costs the token: fix the cause (the certificate, the password, the configuration) and
 restart the agent.
