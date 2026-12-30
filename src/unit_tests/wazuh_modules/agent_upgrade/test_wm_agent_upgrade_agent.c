@@ -746,6 +746,54 @@ void test_wm_agent_upgrade_listen_messages_ok(void **state)
     wm_agent_upgrade_listen_messages(NULL);
 }
 
+void test_wm_agent_upgrade_listen_messages_full_size_request(void **state)
+{
+    int socket = 0;
+    int peer = 1111;
+    char *input = NULL;
+    char *response = NULL;
+
+    // The receive fills the whole buffer with no terminator, as a request of exactly OS_MAXSTR
+    // bytes does. Without the extra byte, using it as a string reads past the buffer.
+    os_calloc(OS_MAXSTR + 1, sizeof(char), input);
+    memset(input, 'x', OS_MAXSTR);
+
+    os_strdup("{\"error\":1,\"data\":[],\"message\":\"Could not parse message JSON\"}", response);
+
+    expect_string(__wrap_OS_BindUnixDomain, path, AGENT_UPGRADE_SOCK);
+    expect_value(__wrap_OS_BindUnixDomain, type, SOCK_STREAM);
+    expect_value(__wrap_OS_BindUnixDomain, max_msg_size, OS_MAXSTR);
+    will_return(__wrap_OS_BindUnixDomain, socket);
+
+    will_return(__wrap_select, 1);
+
+    will_return(__wrap_accept, peer);
+
+    expect_value(__wrap_OS_RecvSecureTCP, sock, peer);
+    expect_value(__wrap_OS_RecvSecureTCP, size, OS_MAXSTR);
+    will_return(__wrap_OS_RecvSecureTCP, input);
+    will_return(__wrap_OS_RecvSecureTCP, OS_MAXSTR);
+
+    expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:agent-upgrade");
+    expect_any(__wrap__mtdebug1, formatted_msg);
+
+    expect_string(__wrap_wm_agent_upgrade_process_command, buffer, input);
+    will_return(__wrap_wm_agent_upgrade_process_command, response);
+    will_return(__wrap_wm_agent_upgrade_process_command, strlen(response));
+
+    expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:agent-upgrade");
+    expect_string(__wrap__mtdebug1, formatted_msg, "(8156): Response message: '{\"error\":1,\"data\":[],\"message\":\"Could not parse message JSON\"}'");
+
+    expect_value(__wrap_OS_SendSecureTCP, sock, peer);
+    expect_value(__wrap_OS_SendSecureTCP, size, strlen(response));
+    expect_string(__wrap_OS_SendSecureTCP, msg, response);
+    will_return(__wrap_OS_SendSecureTCP, 0);
+
+    wm_agent_upgrade_listen_messages(NULL);
+
+    os_free(input);
+}
+
 void test_wm_agent_upgrade_listen_messages_receive_empty(void **state)
 {
     int socket = 0;
@@ -1052,6 +1100,7 @@ int main(void) {
 #ifndef TEST_WINAGENT
         // wm_agent_upgrade_listen_messages
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_ok),
+        cmocka_unit_test(test_wm_agent_upgrade_listen_messages_full_size_request),
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_receive_empty),
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_receive_error),
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_receive_sock_error),

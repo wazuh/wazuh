@@ -331,6 +331,66 @@ void test_recv_secure_TCP(void **state) {
     assert_string_equal(buffer, SENDSTRING);
 }
 
+/* On error, the buffer is left empty: it never keeps stale data or part of a message */
+void test_recv_secure_TCP_header_disconnected_empties_buffer(void **state) {
+    char buffer[BUFFERSIZE] = "previous data";
+
+    will_return(__wrap_recv, 0);
+
+    assert_int_equal(OS_RecvSecureTCP(5, buffer, BUFFERSIZE), 0);
+    assert_string_equal(buffer, "");
+}
+
+void test_recv_secure_TCP_header_error_empties_buffer(void **state) {
+    char buffer[BUFFERSIZE] = "previous data";
+
+    will_return(__wrap_recv, -1);
+
+    assert_int_equal(OS_RecvSecureTCP(5, buffer, BUFFERSIZE), -1);
+    assert_string_equal(buffer, "");
+}
+
+void test_recv_secure_TCP_too_long_empties_buffer(void **state) {
+    char buffer[BUFFERSIZE] = "previous data";
+
+    // The header announces 13 bytes, one more than the limit
+    will_return(__wrap_recv, 4);
+
+    assert_int_equal(OS_RecvSecureTCP(5, buffer, 12), OS_SOCKTERR);
+    assert_string_equal(buffer, "");
+}
+
+void test_recv_secure_TCP_payload_disconnected_empties_buffer(void **state) {
+    char buffer[BUFFERSIZE];
+
+    // The payload read stores data, then the connection is closed before the whole message arrives
+    will_return(__wrap_recv, 4);
+    will_return(__wrap_recv, 0);
+
+    assert_int_equal(OS_RecvSecureTCP(5, buffer, BUFFERSIZE), 0);
+    assert_string_equal(buffer, "");
+}
+
+void test_recv_secure_TCP_payload_error_empties_buffer(void **state) {
+    char buffer[BUFFERSIZE];
+
+    will_return(__wrap_recv, 4);
+    will_return(__wrap_recv, -1);
+
+    assert_int_equal(OS_RecvSecureTCP(5, buffer, BUFFERSIZE), -1);
+    assert_string_equal(buffer, "");
+}
+
+void test_recv_secure_TCP_zero_size(void **state) {
+    char buffer[1] = { 'x' };
+
+    // A zero-size buffer is never written
+    will_return(__wrap_recv, 4);
+
+    assert_int_equal(OS_RecvSecureTCP(5, buffer, 0), OS_SOCKTERR);
+    assert_int_equal(buffer[0], 'x');
+}
+
 void test_send_secure_TCP_timeout_zero_is_plain_send(void **state) {
     will_return(__wrap_send, 17);
 
@@ -718,6 +778,7 @@ void test_recv_secure_TCP_timeout_payload_poll_expired(void **state) {
 
     assert_int_equal(OS_RecvSecureTCPTimeout(5, buffer, BUFFERSIZE, 5), -1);
     assert_int_equal(errno, EAGAIN);
+    assert_string_equal(buffer, "");
 }
 
 void test_recv_secure_TCP_timeout_disconnected(void **state) {
@@ -1399,6 +1460,12 @@ int main(void) {
 
         /* Receive secure TCP message */
         cmocka_unit_test_setup_teardown(test_recv_secure_TCP, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_header_disconnected_empties_buffer, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_header_error_empties_buffer, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_too_long_empties_buffer, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_payload_disconnected_empties_buffer, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_payload_error_empties_buffer, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_zero_size, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_zero_is_plain_send, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_partial_send, test_setup, test_teardown),

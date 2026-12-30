@@ -32,6 +32,7 @@ All notable changes to this project will be documented in this file.
 #### Removed
 
 - Removed the unused `docutils` package from the embedded Python. ([#42987](https://github.com/wazuh/wazuh/pull/42987))
+- Fixed the `wazuh-authd` local socket and the `wazuh-modulesd` upgrade sockets not terminating requests of the maximum size. ([#42798](https://github.com/wazuh/wazuh/pull/42798))
 
 ### Agent
 
