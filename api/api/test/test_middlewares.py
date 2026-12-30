@@ -2,7 +2,7 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch, MagicMock, AsyncMock, call
 import binascii
 import jwt
@@ -18,7 +18,8 @@ from connexion.exceptions import ProblemException, OAuthProblem
 from content_size_limit_asgi import ContentSizeLimitMiddleware
 from freezegun import freeze_time
 
-from api.middlewares import check_rate_limit, check_blocked_ip, MAX_REQUESTS_EVENTS_DEFAULT, UNKNOWN_USER_STRING, \
+from api.middlewares import check_rate_limit, check_blocked_ip, settle_login_attempt, \
+    MAX_REQUESTS_EVENTS_DEFAULT, UNKNOWN_USER_STRING, \
     LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT, CheckRateLimitsMiddleware, WazuhAccessLoggerMiddleware, CheckBlockedIP, \
     SecureHeadersMiddleware, CheckExpectHeaderMiddleware, secure_headers, access_log, get_declared_content_length, \
     setup_middlewares
@@ -26,18 +27,10 @@ from api.alogging import MAX_LOGGED_BODY_SIZE
 from api.api_exception import ExpectFailedException, PayloadTooLargeException
 
 @pytest.fixture
-def request_info(request):
-    """Return the dictionary of the parametrize"""
-    return request.param if 'prevent_bruteforce_attack' in request.node.name else None
-
-@pytest.fixture
-def mock_req(request, request_info):
+def mock_req():
     """fixture to wrap functions with request"""
     req = MagicMock()
     req.client.host = 'ip'
-    if 'prevent_bruteforce_attack' in request.node.name:
-        for clave, valor in request_info.items():
-            setattr(req, clave, valor)
     req.json = AsyncMock(side_effect=lambda: {'ctx': ''} )
     req.context = MagicMock()
     req.context.get = MagicMock(return_value={})
@@ -46,14 +39,18 @@ def mock_req(request, request_info):
 
 
 @freeze_time(datetime(1970, 1, 1, 0, 0, 10))
+@pytest.mark.asyncio
 async def test_middlewares_check_blocked_ip(mock_req):
-    """Test check_blocked_ip function. 
-       Check if the ip_block is emptied when the blocking period has finished."""
+    """Test check_blocked_ip function.
+       Check if the ip_block is emptied when the blocking period has finished, and that the
+       current attempt is then counted."""
+    api_conf = {'access': {'block_time': 300, 'max_login_attempts': 50}}
     with patch("api.middlewares.ip_stats", new={'ip': {'timestamp': -300}}) as mock_ip_stats, \
-        patch("api.middlewares.ip_block", new={"ip"}) as mock_ip_block:
-        check_blocked_ip(mock_req)
-        # Assert that under these conditions, they have been emptied
-        assert not mock_ip_stats and not mock_ip_block
+         patch("api.middlewares.ip_block", new={"ip"}) as mock_ip_block, \
+         patch("api.middlewares.configuration.api_conf", new=api_conf):
+        await check_blocked_ip(mock_req)
+        assert "ip" not in mock_ip_block
+        assert mock_ip_stats == {'ip': {'attempts': 1, 'timestamp': 10.0}}
 
 
 @patch("api.middlewares.ip_stats", new={"ip": {'timestamp': 5}})
@@ -62,16 +59,160 @@ async def test_middlewares_check_blocked_ip(mock_req):
 @pytest.mark.asyncio
 async def test_middlewares_check_blocked_ip_ko(mock_req):
     """Test if `check_blocked_ip` raises an exception if the IP is still blocked."""
-    with pytest.raises(ProblemException) as exc_info, \
-        patch('api.middlewares.ConnexionRequest.from_starlette_request', returns_value=mock_req):
-        check_blocked_ip(mock_req)
+    with patch('api.middlewares.ConnexionRequest.from_starlette_request', returns_value=mock_req):
+        with pytest.raises(ProblemException) as exc_info:
+            await check_blocked_ip(mock_req)
+
+    assert exc_info.value.status == 403
+    assert exc_info.value.title == "Permission Denied"
+    assert exc_info.value.detail == (
+        "Limit of login attempts reached. The current IP has been blocked due "
+        "to a high number of login attempts"
+    )
+    assert exc_info.value.ext == {'code': 6000}
+
+
+@pytest.mark.asyncio
+@freeze_time(datetime(1970, 1, 1, 0, 0, 10))
+@pytest.mark.parametrize('stats, expected_attempts, expected_timestamp, expect_blocked', [
+    ({}, 1, 10.0, False),
+    ({'ip': {'attempts': 3, 'timestamp': 5}}, 4, 5, False),
+    ({'ip': {'attempts': 4, 'timestamp': 5}}, 5, 5, True),
+])
+async def test_middlewares_check_blocked_ip_counts_attempt(
+        stats, expected_attempts, expected_timestamp, expect_blocked, mock_req):
+    """Test that `check_blocked_ip` counts the current attempt atomically with the block
+       check (before authentication runs), and blocks the IP once max_login_attempts is
+       reached. The timestamp is set when the entry is created and kept afterwards."""
+    api_conf = {'access': {'block_time': 300, 'max_login_attempts': 5}}
+    with patch("api.middlewares.ip_stats", new=dict(stats)) as mock_ip_stats, \
+         patch("api.middlewares.ip_block", new=set()) as mock_ip_block, \
+         patch("api.middlewares.configuration.api_conf", new=api_conf):
+        await check_blocked_ip(mock_req)
+
+        assert mock_ip_stats['ip']['attempts'] == expected_attempts
+        assert mock_ip_stats['ip']['timestamp'] == expected_timestamp
+        assert ('ip' in mock_ip_block) == expect_blocked
+
+
+@pytest.mark.asyncio
+@freeze_time(datetime(1970, 1, 1, 0, 0, 10))
+async def test_middlewares_check_blocked_ip_enforces_limit_without_auth_failure(mock_req):
+    """Regression test for the check-then-count race: the block must trigger purely from
+       attempts counted at the gate, without any request having reached credential
+       validation or the (now removed) post-auth counter. This closes the window that
+       concurrent requests previously used to bypass max_login_attempts."""
+    api_conf = {'access': {'block_time': 300, 'max_login_attempts': 3}}
+    with patch("api.middlewares.ip_stats", new={}) as mock_ip_stats, \
+         patch("api.middlewares.ip_block", new=set()) as mock_ip_block, \
+         patch("api.middlewares.configuration.api_conf", new=api_conf):
+        await check_blocked_ip(mock_req)
+        await check_blocked_ip(mock_req)
+        await check_blocked_ip(mock_req)
+
+        assert mock_ip_stats['ip']['attempts'] == 3
+        assert "ip" in mock_ip_block
+
+        with pytest.raises(ProblemException) as exc_info:
+            await check_blocked_ip(mock_req)
         assert exc_info.value.status == 403
-        assert exc_info.value.title == "Permission Denied"
-        assert exc_info.value.detail == (
-            "Limit of login attempts reached. The current IP has been blocked due "
-            "to a high number of login attempts"
-        )
-        assert exc_info.ext == mock_req
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stats, max_login_attempts, expected_stats, expect_blocked', [
+    ({'ip': {'attempts': 1, 'timestamp': 10}}, 5, {}, False),
+    ({'ip': {'attempts': 3, 'timestamp': 10}}, 5, {'ip': {'attempts': 2, 'timestamp': 10}}, False),
+    ({'ip': {'attempts': 5, 'timestamp': 10}, }, 5, {'ip': {'attempts': 4, 'timestamp': 10}}, False),
+    ({'ip': {'attempts': 1, 'timestamp': 10}}, 1, {}, False),
+])
+async def test_middlewares_settle_login_attempt(
+        stats, max_login_attempts, expected_stats, expect_blocked, mock_req):
+    """Test that `settle_login_attempt` releases the attempt reserved by `check_blocked_ip`
+       for a successful login, drops the entry when no attempt is left, and unblocks the IP if
+       the release brings it back under max_login_attempts."""
+    api_conf = {'access': {'block_time': 300, 'max_login_attempts': max_login_attempts}}
+    starting_block = {'ip'} if stats['ip']['attempts'] >= max_login_attempts else set()
+    with patch("api.middlewares.ip_stats", new=dict(stats)) as mock_ip_stats, \
+         patch("api.middlewares.ip_block", new=starting_block) as mock_ip_block, \
+         patch("api.middlewares.configuration.api_conf", new=api_conf):
+        await settle_login_attempt(mock_req)
+
+        assert mock_ip_stats == expected_stats
+        assert ('ip' in mock_ip_block) == expect_blocked
+
+
+@pytest.mark.asyncio
+async def test_middlewares_settle_login_attempt_unknown_host(mock_req):
+    """Test that `settle_login_attempt` is a no-op for a host with no recorded attempts."""
+    with patch("api.middlewares.ip_stats", new={}) as mock_ip_stats, \
+         patch("api.middlewares.ip_block", new=set()) as mock_ip_block, \
+         patch("api.middlewares.configuration.api_conf", new={'access': {'max_login_attempts': 5}}):
+        await settle_login_attempt(mock_req)
+
+        assert mock_ip_stats == {}
+        assert mock_ip_block == set()
+
+
+@pytest.mark.asyncio
+@freeze_time(datetime(1970, 1, 1, 0, 0, 10))
+async def test_middlewares_repeated_successful_logins_never_block_ip(mock_req):
+    """Regression test: a client authenticating frequently from a single IP (NAT, load
+       balancer, token-per-call automation) must never be blocked as long as every attempt
+       succeeds, since check_blocked_ip's reservation is released by settle_login_attempt
+       on each successful login."""
+    api_conf = {'access': {'block_time': 300, 'max_login_attempts': 3}}
+    with patch("api.middlewares.ip_stats", new={}) as mock_ip_stats, \
+         patch("api.middlewares.ip_block", new=set()) as mock_ip_block, \
+         patch("api.middlewares.configuration.api_conf", new=api_conf):
+        for _ in range(20):
+            await check_blocked_ip(mock_req)
+            await settle_login_attempt(mock_req)
+
+        assert mock_ip_stats == {}
+        assert "ip" not in mock_ip_block
+
+
+@pytest.mark.asyncio
+async def test_middlewares_login_traffic_does_not_slide_the_window(mock_req):
+    """Regression test: failed attempts older than `block_time` expire even if the IP keeps
+       calling the login endpoint, so sporadic failures among successful logins never add up
+       to `max_login_attempts`."""
+    api_conf = {'access': {'block_time': 60, 'max_login_attempts': 3}}
+    with patch("api.middlewares.ip_stats", new={}) as mock_ip_stats, \
+         patch("api.middlewares.ip_block", new=set()) as mock_ip_block, \
+         patch("api.middlewares.configuration.api_conf", new=api_conf), \
+         freeze_time(datetime(1970, 1, 1)) as frozen:
+        # (seconds since the first failure, request succeeds)
+        for elapsed, succeeds in [(0, False), (20, True), (40, False), (60, True), (80, False)]:
+            frozen.move_to(datetime(1970, 1, 1) + timedelta(seconds=elapsed))
+            await check_blocked_ip(mock_req)
+            if succeeds:
+                await settle_login_attempt(mock_req)
+
+        assert mock_ip_stats['ip']['attempts'] == 1
+        assert "ip" not in mock_ip_block
+
+
+@pytest.mark.asyncio
+async def test_middlewares_window_starts_at_first_failed_attempt(mock_req):
+    """Test that successful logins before the first failure do not anchor the window: three
+       failures within `block_time` of each other block the IP even if the first request seen
+       from it was a successful login older than `block_time`."""
+    api_conf = {'access': {'block_time': 60, 'max_login_attempts': 3}}
+    with patch("api.middlewares.ip_stats", new={}) as mock_ip_stats, \
+         patch("api.middlewares.ip_block", new=set()) as mock_ip_block, \
+         patch("api.middlewares.configuration.api_conf", new=api_conf), \
+         freeze_time(datetime(1970, 1, 1)) as frozen:
+        await check_blocked_ip(mock_req)
+        await settle_login_attempt(mock_req)
+        assert mock_ip_stats == {}
+
+        for elapsed in (50, 70, 90):
+            frozen.move_to(datetime(1970, 1, 1) + timedelta(seconds=elapsed))
+            await check_blocked_ip(mock_req)
+
+        assert mock_ip_stats['ip'] == {'attempts': 3, 'timestamp': 50.0}
+        assert "ip" in mock_ip_block
 
 
 @freeze_time(datetime(1970, 1, 1))
@@ -168,6 +309,7 @@ async def test_check_rate_limits_middleware_ko(
     (False, None, 'b_pass', 'b_key', 'wazuh', '', ('bearer', {'sub':'wazuh'}), RUN_AS_LOGIN_ENDPOINT, 'POST', 403),
     (False, 'q_pass', None, 'b_key', 'wazuh', '', ('bearer', {'sub':'wazuh'}), RUN_AS_LOGIN_ENDPOINT, 'POST', 403),
     (False, 'q_pass', None, 'b_key', 'wazuh', '', ('other', ''), RUN_AS_LOGIN_ENDPOINT, 'POST', 403),
+    (False, None, None, None, 'wazuh', '', ('basic', 'wazuh:pwd'), LOGIN_ENDPOINT, 'HEAD', 403),
 ])
 async def test_access_log(json_body, q_password, b_password, b_key, c_user,
                           hash, sec_header, endpoint, method, status_code, mock_req):
@@ -234,7 +376,7 @@ async def test_access_log(json_body, q_password, b_password, b_key, c_user,
         )
         if status_code == 403 and \
             endpoint in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} and \
-                method in {'GET', 'POST'}:
+                method in {'GET', 'HEAD', 'POST'}:
             mock_log_warning.assert_called_once_with(
                 f"IP blocked due to exceeded number of logins attempts: {mock_req.client.host}")
 
@@ -360,10 +502,12 @@ async def test_secure_headers_middleware(mock_req):
     (RUN_AS_LOGIN_ENDPOINT, 'POST', True),
     (LOGIN_ENDPOINT, 'GET', True),
     (RUN_AS_LOGIN_ENDPOINT, 'GET', True),
+    (LOGIN_ENDPOINT, 'HEAD', True),
     (LOGIN_ENDPOINT, 'DELETE', False),
     (RUN_AS_LOGIN_ENDPOINT, 'DELETE', False),
     ('/agents', 'POST', False),
     ('/agents', 'GET', False),
+    ('/agents', 'HEAD', False),
     ('/agents', 'DELETE', False),
 ])
 async def test_check_block_ip_middleware(endpoint, method, call_check, mock_req):

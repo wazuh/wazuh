@@ -9,6 +9,7 @@ import time
 import logging
 import base64
 import jwt
+import asyncio
 
 from typing import Optional
 
@@ -44,6 +45,8 @@ UNKNOWN_USER_STRING = "unknown_user"
 # Run_as login endpoint path
 RUN_AS_LOGIN_ENDPOINT = "/security/user/authenticate/run_as"
 LOGIN_ENDPOINT = '/security/user/authenticate'
+# Starlette also serves HEAD on every GET route, so the GET login accepts it
+LOGIN_METHODS = {'GET', 'HEAD', 'POST'}
 
 # Authentication context hash key
 HASH_AUTH_CONTEXT_KEY = 'hash_auth_context'
@@ -59,6 +62,7 @@ start_stop_logger = logging.getLogger('start-stop-api')
 
 ip_stats = dict()
 ip_block = set()
+ip_lock = asyncio.Lock()
 general_request_counter = 0
 general_current_time = None
 events_request_counter = 0
@@ -145,12 +149,16 @@ async def access_log(request: ConnexionRequest, response: Response, prev_time: t
                    hash_auth_context=hash_auth_context, headers=headers)
     if response.status_code == 403 and \
         path in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} and \
-            method in {'GET', 'POST'}:
+            method in LOGIN_METHODS:
         logger.warning(f'IP blocked due to exceeded number of logins attempts: {host}')
 
 
-def check_blocked_ip(request: Request):
-    """Blocks/unblocks the IPs that are requesting an API token.
+async def check_blocked_ip(request: Request):
+    """Blocks/unblocks the IPs that are requesting an API token, counting the attempt.
+
+    The attempt is counted in the same locked section that checks the block, before the
+    request is dispatched to authentication, so concurrent requests observe each other's
+    in-flight attempts instead of only already-recorded failures.
 
     Parameters
     ----------
@@ -163,18 +171,63 @@ def check_blocked_ip(request: Request):
     global ip_block, ip_stats
     access_conf = configuration.api_conf['access']
     block_time = access_conf['block_time']
-    try:
-        if get_utc_now().timestamp() - block_time >= ip_stats[request.client.host]['timestamp']:
-            del ip_stats[request.client.host]
-            ip_block.remove(request.client.host)
-    except (KeyError, ValueError):
-        pass
-    if request.client.host in ip_block:
-        raise BlockedIPException(
-            status=403,
-            title="Permission Denied",
-            detail="Limit of login attempts reached. The current IP has been blocked due "
-                    "to a high number of login attempts")
+    max_login_attempts = access_conf['max_login_attempts']
+    host = request.client.host
+
+    async with ip_lock:
+        try:
+            if get_utc_now().timestamp() - block_time >= ip_stats[host]['timestamp']:
+                del ip_stats[host]
+                ip_block.remove(host)
+        except (KeyError, ValueError):
+            pass
+
+        if host in ip_block:
+            raise BlockedIPException(
+                status=403,
+                title="Permission Denied",
+                detail="Limit of login attempts reached. The current IP has been blocked due "
+                       "to a high number of login attempts"
+            )
+
+        # The timestamp is only set when the entry is created so `block_time` counts from the first attempt.
+        if host not in ip_stats:
+            ip_stats[host] = {'attempts': 1, 'timestamp': get_utc_now().timestamp()}
+        else:
+            ip_stats[host]['attempts'] += 1
+
+        if ip_stats[host]['attempts'] >= max_login_attempts:
+            ip_block.add(host)
+
+
+async def settle_login_attempt(request: Request):
+    """Release the attempt reserved by `check_blocked_ip` for a successful login.
+
+    Only failed login attempts should count towards `max_login_attempts`, so a
+    successful authentication releases the attempt that was counted at the gate
+    before credential validation ran.
+
+    Parameters
+    ----------
+    request : Request
+        HTTP request.
+    """
+    global ip_block, ip_stats
+    max_login_attempts = configuration.api_conf['access']['max_login_attempts']
+    host = request.client.host
+
+    async with ip_lock:
+        if host not in ip_stats:
+            return
+
+        attempts = ip_stats[host]['attempts'] - 1
+        # An entry with no outstanding attempts is dropped so the next window starts at the next attempt.
+        if attempts > 0:
+            ip_stats[host]['attempts'] = attempts
+        else:
+            del ip_stats[host]
+        if attempts < max_login_attempts:
+            ip_block.discard(host)
 
 
 def check_rate_limit(
@@ -248,8 +301,8 @@ class CheckBlockedIP(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """"Update and check if the client IP is locked."""
         if request.url.path in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} \
-           and request.method in {'GET', 'POST'}:
-            check_blocked_ip(request)
+           and request.method in LOGIN_METHODS:
+            await check_blocked_ip(request)
         return await call_next(request)
 
 
