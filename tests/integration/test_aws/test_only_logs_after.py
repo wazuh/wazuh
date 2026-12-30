@@ -24,7 +24,7 @@ from wazuh_testing.modules.aws.patterns import (NO_LOG_PROCESSED, NO_BUCKET_LOG_
 # Local module imports
 from . import event_monitor
 from .configurator import configurator
-from .utils import ERROR_MESSAGE, TIMEOUT, local_internal_options
+from .utils import FETCHING_LOGS_FINISHED, ERROR_MESSAGE, TIMEOUT, local_internal_options
 
 pytestmark = [pytest.mark.server]
 
@@ -162,6 +162,10 @@ def test_bucket_without_only_logs_after(
     # Detect any ERROR message
     log_monitor.start(
         timeout=session_parameters.default_timeout,
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -285,6 +289,10 @@ def test_service_without_only_logs_after(
     # Detect any ERROR message
     log_monitor.start(
         timeout=session_parameters.default_timeout,
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -420,6 +428,10 @@ def test_bucket_with_only_logs_after(
     # Detect any ERROR message
     log_monitor.start(
         timeout=session_parameters.default_timeout,
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -556,6 +568,10 @@ def test_cloudwatch_with_only_logs_after(
     # Detect any ERROR message
     log_monitor.start(
         timeout=session_parameters.default_timeout,
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
