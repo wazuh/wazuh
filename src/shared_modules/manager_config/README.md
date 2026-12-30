@@ -105,6 +105,9 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   is a `#/definitions/host` (a host name of dot-separated labels — letters, digits, `-` and `_`, which container names
   carry — or an `ip`); every `indexer.hosts` entry is a `#/definitions/url` (`http://` or `https://`, a host name,
   IPv4 address or bracketed IPv6 address, an optional `:port` and path), so `https://` alone is refused.
+  Likewise for clusterd, a `cluster.nodes` entry may not be `localhost`, `0.0.0.0` or `127.0.1.1` (exact text, as
+  `check_cluster_config()` compares it): a `not` over an `enum`, which `xmlToJson` does not read, so the case
+  normalization of enums never turns `LOCALHOST` into a refused value.
 - **Durations and sizes stop where the readers would**: `w_parse_time()`, `w_parse_size()` and
   `Utils::parseStrToTime()` overflow on long digit strings (or throw, for `std::stol`), and the consumers keep the
   result in an `int` (`rids_closing_time` refuses more than `INT_MAX`, the task manager casts
