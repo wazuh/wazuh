@@ -38,6 +38,8 @@
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Added a limit on how many files each container may keep in the file integrity database. |
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Added a limit on how much each container reports to the manager. |
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Added an optional limit on how many containers report to the manager. |
+| [#43118](https://github.com/wazuh/wazuh/issues/43118) | Added the packages of openSUSE and SUSE Linux Enterprise containers to the container inventory. |
+| [#41977](https://github.com/wazuh/wazuh/issues/41977) | Added the password status, hash algorithm and dates of container users to the container inventory. |
 
 #### Changed
 
