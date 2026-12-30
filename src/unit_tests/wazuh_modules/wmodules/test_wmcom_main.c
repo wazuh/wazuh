@@ -149,7 +149,7 @@ static void test_wmcom_main_closes_client_on_oversize_request(void **state) {
     will_return(__wrap_OS_RecvSecureTCP, OS_SOCKTERR);
 
     expect_string(__wrap__merror, formatted_msg,
-                  "At wmcom_main(): OS_RecvSecureTCP(): response size is bigger than expected");
+                  "At wmcom_main(): a local client sent a request larger than 65536 bytes. It was not processed.");
     expect_string(__wrap__mdebug1, formatted_msg, "Local server thread finished.");
 
     wmcom_main(NULL);
