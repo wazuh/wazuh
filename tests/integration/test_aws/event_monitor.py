@@ -200,7 +200,8 @@ def callback_detect_all_aws_err(line):
         Optional[str]: line if it matches.
     """
     if (re.match(fr"{PARSER_ERROR}", line) or
-            re.match(fr"{MODULE_ERROR}", line)
+            re.match(fr"{MODULE_ERROR}", line) or
+            re.match(r".*wm_aws_report_exec_failure\(\): ERROR: ", line)
     ):
         return line
 

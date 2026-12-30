@@ -15,7 +15,7 @@ from wazuh_testing.modules.aws.patterns import REMOVE_S3_FILE
 # Local module imports
 from . import event_monitor
 from .configurator import configurator
-from .utils import ERROR_MESSAGE, REMOVE_LOG_STREAM, TIMEOUT, local_internal_options
+from .utils import FETCHING_LOGS_FINISHED, ERROR_MESSAGE, REMOVE_LOG_STREAM, TIMEOUT, local_internal_options
 
 pytestmark = [pytest.mark.agent, pytest.mark.linux]
 
@@ -139,6 +139,10 @@ def test_remove_from_bucket(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -264,6 +268,10 @@ def test_remove_log_stream(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 

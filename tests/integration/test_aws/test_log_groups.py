@@ -17,7 +17,7 @@ from wazuh_testing.modules.aws.patterns import NON_EXISTENT_SPECIFIED_LOG_GROUPS
 # Local module imports
 from . import event_monitor
 from .configurator import configurator
-from .utils import ERROR_MESSAGE, TIMEOUT, local_internal_options
+from .utils import FETCHING_LOGS_FINISHED, ERROR_MESSAGE, TIMEOUT, local_internal_options
 
 
 pytestmark = [pytest.mark.agent, pytest.mark.linux]
@@ -160,6 +160,10 @@ def test_log_groups(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
