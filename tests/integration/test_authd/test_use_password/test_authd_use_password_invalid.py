@@ -113,6 +113,7 @@ def test_authd_use_password_invalid(test_configuration, test_metadata, set_wazuh
     expected_output:
         - .*Empty password provided.
         - .*Invalid password provided.
+        - .*Invalid password provided in file: etc/authd.pass
     '''
     log = test_metadata['error']
     if log == 'Invalid password provided.':
