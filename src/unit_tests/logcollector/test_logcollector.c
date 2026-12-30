@@ -25,6 +25,7 @@
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
 #include "../wrappers/externals/cJSON/cJSON_wrappers.h"
 #include <fcntl.h>
+#include <unistd.h>
 #include "../wrappers/wazuh/shared/file_op_wrappers.h"
 #include "../wrappers/wazuh/os_crypto/sha1_op_wrappers.h"
 #include "../wrappers/posix/pthread_wrappers.h"
@@ -6181,6 +6182,115 @@ void test_check_pattern_expand_match_gone(void ** state) {
     assert_null(ctx->glob_list[0].gfiles[0].file);
 }
 
+// A later wildcard already keeps the file: the earlier pattern must not add it again.
+typedef struct {
+    char dir[64];
+    char file[PATH_MAX];
+    char pattern_all[PATH_MAX];
+    char pattern_a[PATH_MAX];
+    logreader_glob glob_list[3];
+    logreader_glob * globs_bak;
+    int maximum_files_bak;
+    int current_files_bak;
+} overlap_expand_ctx_t;
+
+static int setup_overlap_expand(void ** state) {
+    overlap_expand_ctx_t * ctx = calloc(1, sizeof(overlap_expand_ctx_t));
+
+    if (ctx == NULL) {
+        return -1;
+    }
+
+    snprintf(ctx->dir, sizeof(ctx->dir), "/tmp/lc_overlap_expand_XXXXXX");
+    if (mkdtemp(ctx->dir) == NULL) {
+        free(ctx);
+        return -1;
+    }
+
+    snprintf(ctx->file, sizeof(ctx->file), "%s/a1.log", ctx->dir);
+    snprintf(ctx->pattern_all, sizeof(ctx->pattern_all), "%s/*.log", ctx->dir);
+    snprintf(ctx->pattern_a, sizeof(ctx->pattern_a), "%s/a*.log", ctx->dir);
+
+    // fopen()/fclose() are wrapped in this binary while test_mode is on.
+    {
+        int fd = open(ctx->file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            rmdir(ctx->dir);
+            free(ctx);
+            return -1;
+        }
+        if (write(fd, "line\n", 5) != 5) {
+            close(fd);
+            unlinkat(AT_FDCWD, ctx->file, 0);
+            rmdir(ctx->dir);
+            free(ctx);
+            return -1;
+        }
+        close(fd);
+    }
+
+    ctx->glob_list[0].gpath = ctx->pattern_all;
+    ctx->glob_list[0].gfiles = calloc(1, sizeof(logreader));
+    ctx->glob_list[1].gpath = ctx->pattern_a;
+    ctx->glob_list[1].gfiles = calloc(2, sizeof(logreader));
+    if (ctx->glob_list[0].gfiles == NULL || ctx->glob_list[1].gfiles == NULL) {
+        unlinkat(AT_FDCWD, ctx->file, 0);
+        rmdir(ctx->dir);
+        free(ctx->glob_list[0].gfiles);
+        free(ctx->glob_list[1].gfiles);
+        free(ctx);
+        return -1;
+    }
+
+    // The later block already monitors the overlapping file, as after duplicate removal.
+    ctx->glob_list[1].gfiles[0].file = ctx->file;
+    ctx->glob_list[1].gfiles[1].file = NULL;
+    ctx->glob_list[1].num_files = 1;
+    ctx->glob_list[2].gpath = NULL;
+
+    ctx->globs_bak = globs;
+    ctx->maximum_files_bak = maximum_files;
+    ctx->current_files_bak = current_files;
+    globs = ctx->glob_list;
+    maximum_files = 10;
+    current_files = 1;
+
+    *state = ctx;
+    return 0;
+}
+
+static int teardown_overlap_expand(void ** state) {
+    overlap_expand_ctx_t * ctx = *state;
+
+    test_mode = 1;
+    globs = ctx->globs_bak;
+    maximum_files = ctx->maximum_files_bak;
+    current_files = ctx->current_files_bak;
+
+    unlinkat(AT_FDCWD, ctx->file, 0);
+    unlinkat(AT_FDCWD, ctx->dir, AT_REMOVEDIR);
+    free(ctx->glob_list[0].gfiles);
+    free(ctx->glob_list[1].gfiles);
+    free(ctx);
+    return 0;
+}
+
+void test_check_pattern_expand_skips_file_kept_by_later_glob(void ** state) {
+    overlap_expand_ctx_t * ctx = *state;
+    int ret;
+
+    test_mode = 0;
+    ret = check_pattern_expand(1);
+    // A second check must stay quiet as well: this is the repeated (1957)/(1958) loop.
+    ret |= check_pattern_expand(1);
+    test_mode = 1;
+
+    assert_int_equal(ret, 0);
+    assert_int_equal(current_files, 1);
+    assert_null(ctx->glob_list[0].gfiles[0].file);
+    assert_string_equal(ctx->glob_list[1].gfiles[0].file, ctx->file);
+}
+
 // Any other stat() failure is still reported.
 void test_check_pattern_expand_stat_error(void ** state) {
     pattern_expand_ctx_t * ctx = *state;
@@ -6836,6 +6946,7 @@ int main(void) {
         // Test check_pattern_expand
         cmocka_unit_test_setup_teardown(test_check_pattern_expand_match_gone, setup_pattern_expand, teardown_pattern_expand),
         cmocka_unit_test_setup_teardown(test_check_pattern_expand_stat_error, setup_pattern_expand, teardown_pattern_expand),
+        cmocka_unit_test_setup_teardown(test_check_pattern_expand_skips_file_kept_by_later_glob, setup_overlap_expand, teardown_overlap_expand),
 
         // Test w_create_output_threads
         cmocka_unit_test_setup_teardown(test_w_create_output_threads_chained_targets, setup_output_threads, teardown_output_threads),
