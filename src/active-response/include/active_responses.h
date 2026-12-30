@@ -145,8 +145,8 @@ int isEnabledFromPattern(const char * output_buf, const char * str_pattern_1, co
 /**
  * Validate that a string is a bare numeric IP address and return its version.
  *
- * Unlike get_ip_version(), this performs a strict character-whitelist check and does NOT
- * rely on getaddrinfo/DNS, so it is available on every platform (get_ip_version is compiled
+ * Unlike get_ip_version(), this checks the text itself (a strict dotted quad for IPv4, a
+ * character whitelist for IPv6) and does NOT rely on getaddrinfo/DNS, so it is available on every platform (get_ip_version is compiled
  * out on Windows). Besides classifying the family it rejects any value that is not a plain
  * numeric IP - no CIDR prefix, whitespace or shell metacharacters - which is required before
  * a source IP is placed on a command line (e.g. the Windows netsh/route invocations, where
@@ -199,7 +199,7 @@ int lock(const char *lock_path, const char *lock_pid_path, const char *log_path,
 void unlock(const char *lock_path, const char *log_path);
 
 /**
- * Check ip version from a string
+ * Check ip version from a string. An IPv4 address must be a dotted quad without leading zeros
  * @param ip Ip to check version
  * @retval 4 If ip is ipv4
  * @retval 6 If ip is ipv6

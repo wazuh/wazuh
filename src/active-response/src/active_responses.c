@@ -438,6 +438,41 @@ int isEnabledFromPattern(const char * output_buf, const char * str_pattern_1, co
     return retVal;
 }
 
+/**
+ * Check that a string is an IPv4 address in dotted-quad form: four decimal octets from 0 to 255 without
+ * leading zeros. Other forms are not read the same way everywhere: 010.0.0.1 is 8.0.0.1 where a leading
+ * zero means octal.
+ * @param ip String to check
+ * @return true if it is, false otherwise
+ */
+static bool is_dotted_quad(const char *ip) {
+    for (int octet = 0; octet < 4; octet++) {
+        int value = 0;
+        int digits = 0;
+
+        for (; *ip >= '0' && *ip <= '9'; ip++) {
+            if (digits > 0 && value == 0) {
+                return false;
+            }
+
+            value = value * 10 + (*ip - '0');
+            digits++;
+
+            if (value > 255) {
+                return false;
+            }
+        }
+
+        if (digits == 0 || *ip != (octet < 3 ? '.' : '\0')) {
+            return false;
+        }
+
+        ip++;
+    }
+
+    return true;
+}
+
 int validate_srcip(const char *srcip) {
     if (!srcip || srcip[0] == '\0') {
         return OS_INVALID;
@@ -449,26 +484,20 @@ int validate_srcip(const char *srcip) {
         return OS_INVALID;
     }
 
-    const bool is_ipv6 = (strchr(srcip, ':') != NULL);
+    if (strchr(srcip, ':') == NULL) {
+        return is_dotted_quad(srcip) ? 4 : OS_INVALID;
+    }
 
     for (size_t i = 0; i < len; i++) {
         const char c = srcip[i];
-        const bool is_digit = (c >= '0' && c <= '9');
-        if (is_ipv6) {
-            // IPv6: hex digits, ':' and '.' (the latter for IPv4-mapped forms like ::ffff:1.2.3.4)
-            const bool is_hex = is_digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (!is_hex && c != ':' && c != '.') {
-                return OS_INVALID;
-            }
-        } else {
-            // IPv4: decimal digits and '.' only
-            if (!is_digit && c != '.') {
-                return OS_INVALID;
-            }
+        // IPv6: hex digits, ':' and '.' (the latter for IPv4-mapped forms like ::ffff:1.2.3.4)
+        const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!is_hex && c != ':' && c != '.') {
+            return OS_INVALID;
         }
     }
 
-    return is_ipv6 ? 6 : 4;
+    return 6;
 }
 
 #ifndef WIN32
@@ -662,7 +691,8 @@ int get_ip_version(const char *ip) {
     }
     if (res->ai_family == AF_INET) {
         freeaddrinfo(res);
-        return 4;
+        // getaddrinfo() also takes octal, hexadecimal and short forms
+        return is_dotted_quad(ip) ? 4 : OS_INVALID;
     } else if (res->ai_family == AF_INET6) {
         freeaddrinfo(res);
         return 6;

@@ -73,6 +73,7 @@
 | [#42937](https://github.com/wazuh/wazuh/issues/42937) | Fixed macOS unified log collection stopping until the agent restarted when the `log` process reported an error and stopped twice in a row. It is now started again every 10 minutes. |
 | [#42945](https://github.com/wazuh/wazuh/issues/42945) | Fixed Logcollector on Windows replacing the non-ASCII characters of the events read with the `eventlog` format with `?` or `�`. The events are now sent in UTF-8, as they were logged. |
 | [#42604](https://github.com/wazuh/wazuh/issues/42604) | Fixed `wazuh-execd` logging `Adding offenders timeout` for a `0` in `repeated_offenders`, which ends the list, and for the values after it, which are never used. |
+| [#42604](https://github.com/wazuh/wazuh/issues/42604) | Fixed `block-ip` accepting an IPv4 address with leading zeros or in another non-standard form, which could block a different address: on Linux, `010.0.0.1` blocked `8.0.0.1`. |
 | [#42885](https://github.com/wazuh/wazuh/issues/42885) | Fixed `ignore_binaries` on Windows keeping a file that is neither ASCII nor UTF-8 when its lines end with LF, and logging the `(1116)` error for it at every file check. Also fixed it excluding, on every OS, a short UTF-8 file that ends with a multi-byte character. |
 | [#41722](https://github.com/wazuh/wazuh/issues/41722) | Fixed `<stats_report>yes</stats_report>` and `<config_report>yes</config_report>` being silently ignored. |
 

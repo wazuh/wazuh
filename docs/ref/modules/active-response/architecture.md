@@ -618,9 +618,10 @@ Debug lines need `execd.debug` for execd and `agent.debug` for agentd (`windows.
   `root:wazuh` mode `0750`.
 - **Privileges**: executables inherit execd's privileges (root on Unix, the agent service's account
   on Windows).
-- **Input validation**: `block-ip` accepts only a numeric IP address (resolved with `getaddrinfo`
-  and no DNS on Unix and macOS, a character whitelist on Windows); `disable-account` accepts only a
-  valid local user name and never `root`.
+- **Input validation**: `block-ip` accepts only a numeric IP address, never resolved by DNS. An
+  IPv4 address must have four decimal octets without leading zeros; an IPv6 one is parsed with
+  `getaddrinfo` on Unix and macOS, and checked against a character whitelist on Windows.
+  `disable-account` accepts only a valid local user name and never `root`.
 - **Allowlist**: execd does not run a response whose `source.ip` is the manager, loopback, an
   unspecified address or an `<allowlist>` entry (see [Configuration](configuration.md#allowlist)).
 - **Commands**: the shipped executables accept only `enable` and `disable`, and only `continue` and
