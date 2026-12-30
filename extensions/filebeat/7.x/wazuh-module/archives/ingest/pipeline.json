@@ -3,6 +3,15 @@
   "processors": [
     { "json" : { "field" : "message", "add_to_root": true } },
     {
+      "script": {
+        "if": "ctx.data instanceof Map && ctx.data.office365 instanceof Map",
+        "lang": "painless",
+        "params": { "fields": ["Parameters", "ModifiedProperties"] },
+        "source": "def o365 = ctx.data.office365; for (def field : params.fields) { def value = o365.get(field); if (value == null || value instanceof Map) { continue; } if (value instanceof List) { def objects = new ArrayList(); def text = new ArrayList(); for (def item : value) { if (item instanceof Map) { objects.add(item); } else if (item != null) { text.add(item.toString()); } } if (text.isEmpty()) { continue; } o365.put(field + 'Text', text); if (objects.isEmpty()) { o365.remove(field); } else { o365.put(field, objects); } } else { o365.put(field + 'Text', value.toString()); o365.remove(field); } }",
+        "ignore_failure": true
+      }
+    },
+    {
       "set": {
         "field": "data.aws.region",
         "value": "{{data.aws.awsRegion}}",
