@@ -9,6 +9,7 @@
  */
 #include "sysInfoPort_test.h"
 #include "ports/portImpl.h"
+#include "ports/portProcessNameLinux.h"
 
 void SysInfoPortTest::SetUp() {};
 
@@ -65,4 +66,23 @@ TEST_F(SysInfoPortTest, Test_SPEC_Data)
     EXPECT_EQ("9", port.at("interface_state").get_ref<const std::string&>());
     EXPECT_EQ(10, port.at("process_pid").get<int32_t>());
     EXPECT_EQ("11", port.at("process_name").get_ref<const std::string&>());
+}
+
+TEST_F(SysInfoPortTest, ProcessNameFromStat)
+{
+    EXPECT_EQ("ctl", processNameFromStat("13207 (ctl) S 1 13207 13207 0 -1 4194304\n"));
+    EXPECT_EQ("tmux: server", processNameFromStat("812 (tmux: server) S 1 812 812 0 -1 4194304\n"));
+}
+
+TEST_F(SysInfoPortTest, ProcessNameFromStatKeepsParentheses)
+{
+    EXPECT_EQ("x)y", processNameFromStat("13201 (x)y) S 1 13201 13201 0 -1 4194304\n"));
+    EXPECT_EQ("a) S 1 (b", processNameFromStat("13202 (a) S 1 (b) S 1 13202 13202 0 -1 4194304\n"));
+    EXPECT_EQ("(sd-pam)", processNameFromStat("905 ((sd-pam)) S 904 904 904 0 -1 4194304\n"));
+}
+
+TEST_F(SysInfoPortTest, ProcessNameFromStatWithoutNameIsUnknown)
+{
+    EXPECT_EQ(UNKNOWN_VALUE, processNameFromStat(""));
+    EXPECT_EQ(UNKNOWN_VALUE, processNameFromStat("13201 (x"));
 }
