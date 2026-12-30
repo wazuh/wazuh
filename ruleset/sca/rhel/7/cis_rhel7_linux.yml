@@ -1622,7 +1622,7 @@ checks:
           - "Hide Artifacts"
     condition: all
     rules:
-      - 'f:/boot/grub2/user.cfg -> r:^GRUB2_PASSWORD\s*=\.+'
+      - 'f:/boot/grub2/user.cfg -> r:^GRUB2_PASSWORD\s*=.+'
 
   # 1.4.2 Ensure permissions on bootloader config are configured. (Automated)
   - id: 4529
@@ -2060,7 +2060,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - 'f:/boot/grub2/grubenv -> r:kernelopts=\.*selinux=0|kernelopts=\.*enforcing=0'
+      - 'f:/boot/grub2/grubenv -> r:kernelopts=.*selinux=0|kernelopts=.*enforcing=0'
 
   # 1.6.1.3 Ensure SELinux policy is configured. (Automated)
   - id: 4537
@@ -3111,9 +3111,9 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'f:/etc/chrony.conf -> r:^server\s*\t*\.+|^pool\s*\t*\.+'
-      - 'not c:ps -ef -> r:\.+/chronyd\s*\t*$ && !r:^\s*\t*chrony\s*\t*'
-      - 'f:/etc/sysconfig/chronyd -> r:^\s*\t*OPTIONS\.*-u chrony'
+      - 'f:/etc/chrony.conf -> r:^server\s*\t*.+|^pool\s*\t*.+'
+      - 'not c:ps -ef -> r:.+/chronyd\s*\t*$ && !r:^\s*\t*chrony\s*\t*'
+      - 'f:/etc/sysconfig/chronyd -> r:^\s*\t*OPTIONS.*-u chrony'
 
   # 2.2.1.3 Ensure ntp is configured. (Automated)
   - id: 4556
@@ -6751,7 +6751,7 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'c:grubby --info=ALL -> n:^args=\.*\saudit_backlog_limit=(\d+) compare >= 8192'
+      - 'c:grubby --info=ALL -> n:^args=.*\saudit_backlog_limit=(\d+) compare >= 8192'
 
   # 4.1.3 Ensure events that modify date and time information are collected. (Automated)
   - id: 4623
@@ -6836,10 +6836,10 @@ checks:
     condition: all
     rules:
       - "d:/etc/audit/rules.d"
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:^-a && r:always,exit|exit,always && r:-F arch=b64|-F arch=b32 && r:-S && r:adjtimex && r:settimeofday|settimeofday -S stime && r:-k time-change|key=time-change'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:^-a && r:always,exit|exit,always && r:-F arch=b32|-F arch=b64 && r:-S && r:clock_settime && r:-k time-change|key=time-change'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:^-w && r:/etc/localtime && r:-p wa && r:-k time-change|key=time-change'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:^-a && r:always,exit|exit,always && r:-F arch=b64|-F arch=b32 && r:-S && r:adjtimex && r:settimeofday|settimeofday -S stime && r:-k time-change|key=time-change'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:^-a && r:always,exit|exit,always && r:-F arch=b32|-F arch=b64 && r:-S && r:clock_settime && r:-k time-change|key=time-change'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:^-w && r:/etc/localtime && r:-p wa && r:-k time-change|key=time-change'
       - "c:auditctl -l -> r:^-a && r:always,exit|exit,always && r:-F arch=b64|-F arch=b32 && r:-S && r:adjtimex && r:settimeofday|settimeofday -S stime && r:-k time-change|key=time-change"
       - "c:auditctl -l -> r:^-a && r:always,exit|exit,always && r:-F arch=b32|-F arch=b64 && r:-S && r:clock_settime && r:-k time-change|key=time-change"
       - "c:auditctl -l -> r:^-w && r:/etc/localtime && r:-p wa && r:-k time-change|key=time-change"
@@ -6912,11 +6912,11 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> -w /etc/group -p wa -k identity'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> -w /etc/passwd -p wa -k identity'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> -w /etc/gshadow -p wa -k identity'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> -w /etc/shadow -p wa -k identity'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> -w /etc/security/opasswd -p wa -k identity'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> -w /etc/group -p wa -k identity'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> -w /etc/passwd -p wa -k identity'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> -w /etc/gshadow -p wa -k identity'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> -w /etc/shadow -p wa -k identity'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> -w /etc/security/opasswd -p wa -k identity'
       - "c:auditctl -l -> r:^-w && r:/etc/group && r:-p wa && r:-k identity|key=identity"
       - "c:auditctl -l -> r:^-w && r:/etc/passwd && r:-p wa && r:-k identity|key=identity"
       - "c:auditctl -l -> r:^-w && r:/etc/gshadow && r:-p wa && r:-k identity|key=identity"
@@ -7087,8 +7087,8 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:-w /etc/selinux/ -p wa -k MAC-policy'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:-w /usr/share/selinux/ -p wa -k MAC-policy'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:-w /etc/selinux/ -p wa -k MAC-policy'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:-w /usr/share/selinux/ -p wa -k MAC-policy'
       - "c:auditctl -l -> r:^-w && r:/etc/selinux && r:-p wa && r:-k MAC-policy|key=MAC-policy"
       - "c:auditctl -l -> r:^-w && r:/usr/share/selinux && r:-p wa && r:-k MAC-policy|key=MAC-policy"
 
@@ -7157,8 +7157,8 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:-w /var/log/lastlog -p wa -k logins'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:-w /var/run/faillock/ -p wa -k logins'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:-w /var/log/lastlog -p wa -k logins'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:-w /var/run/faillock/ -p wa -k logins'
       - "c:auditctl -l -> r:^-w && r:/var/log/lastlog && r:-p wa && r:-k logins|key=logins"
       - "c:auditctl -l -> r:^-w && r:/var/run/faillock && r:-p wa && r:-k logins|key=logins"
 
@@ -7228,9 +7228,9 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:-w /var/run/utmp -p wa -k session'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:-w /var/log/wtmp -p wa -k logins'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:-w /var/log/btmp -p wa -k logins'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:-w /var/run/utmp -p wa -k session'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:-w /var/log/wtmp -p wa -k logins'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:-w /var/log/btmp -p wa -k logins'
       - "c:auditctl -l -> r:^-w && r:/var/run/utmp && r:-p wa && r:-k session|key=session"
       - "c:auditctl -l -> r:^-w && r:/var/log/wtmp && r:-p wa && r:-k session|key=session"
       - "c:auditctl -l -> r:^-w && r:/var/log/btmp && r:-p wa && r:-k session|key=session"
@@ -7623,8 +7623,8 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$'
-      - 'd:/etc/audit/rules.d -> r:\.+.rules$ -> r:^-a && r:exit,always|always,exit && r:-F arch=b64|-F arch=b32 && r:-C euid!=uid|-C uid!=euid && r:-F euid=0 && r:-F auid!=4294967295 && r:-k actions|key=actions'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$'
+      - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:^-a && r:exit,always|always,exit && r:-F arch=b64|-F arch=b32 && r:-C euid!=uid|-C uid!=euid && r:-F euid=0 && r:-F auid!=4294967295 && r:-k actions|key=actions'
       - "c:auditctl -l -> r:^-a && r:exit,always|always,exit && r:-F arch=b64|-F arch=b32 && r:-C euid!=uid|-C uid!=euid && r:-F euid=0 && r:-k actions|key=actions"
 
   # 4.1.16 Ensure kernel module loading and unloading is collected. (Automated)
@@ -7760,7 +7760,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'not d:/etc/audit/rules.d -> r:\.+.rules$ -> !r:\s*\t*-e 2$'
+      - 'c:sh -c "grep -iEh ''^[[:space:]]*-e 2[[:space:]]*$'' /etc/audit/rules.d/*.rules | tail -1" -> r:^\s*\t*-e 2\s*$'
 
   ###############################################
   # 4.2 Configure Logging
@@ -8111,7 +8111,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'not d:/etc/rsyslog.d -> r:\.+.conf$ -> r:^\s*\t*\$ModLoad imtcp|\s*\t*^\$InputTCPServerRun|^\s*\t*module load="imtcp"|^\s*\t*input type="imtcp" port="514"'
+      - 'not d:/etc/rsyslog.d -> r:.+\.conf$ -> r:^\s*\t*\$ModLoad imtcp|\s*\t*^\$InputTCPServerRun|^\s*\t*module load="imtcp"|^\s*\t*input type="imtcp" port="514"'
       - 'not f:/etc/rsyslog.conf -> r:^\s*\t*\$ModLoad imtcp|^\s*\t*\$InputTCPServerRun|^\s*\t*module load="imtcp"|^\s*\t*input type="imtcp" port="514"'
 
   ###############################################
@@ -10291,8 +10291,8 @@ checks:
           - "Hide Artifacts"
     condition: all
     rules:
-      - 'f:/etc/pam.d/password-auth -> r:^\s*auth\.+required\.+pam_faillock.so\.+ && n:deny=(\d+) compare <= 5 && n:unlock_time=(\d+) compare >= 900'
-      - 'f:/etc/pam.d/system-auth -> r:^\s*auth\.+required\.+pam_faillock.so\.+ && n:deny=(\d+) compare <= 5 && n:unlock_time=(\d+) compare >= 900'
+      - 'f:/etc/pam.d/password-auth -> r:^\s*auth.+required.+pam_faillock\.so.+ && n:deny=(\d+) compare <= 5 && n:unlock_time=(\d+) compare >= 900'
+      - 'f:/etc/pam.d/system-auth -> r:^\s*auth.+required.+pam_faillock\.so.+ && n:deny=(\d+) compare <= 5 && n:unlock_time=(\d+) compare >= 900'
 
   # 5.4.3 Ensure password hashing algorithm is SHA-512. (Automated)
   - id: 4679
@@ -10363,8 +10363,8 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'f:/etc/pam.d/password-auth -> r:^\s*password\.+sufficient\.+pam_unix\.so && r:sha512'
-      - 'f:/etc/pam.d/system-auth -> r:^\s*password\.+sufficient\.+pam_unix\.so && r:sha512'
+      - 'f:/etc/pam.d/password-auth -> r:^\s*password.+sufficient.+pam_unix\.so && r:sha512'
+      - 'f:/etc/pam.d/system-auth -> r:^\s*password.+sufficient.+pam_unix\.so && r:sha512'
 
   # 5.4.4 Ensure password reuse is limited. (Automated)
   - id: 4680
@@ -10435,8 +10435,8 @@ checks:
           - "Pluggable Authentication Modules"
     condition: all
     rules:
-      - 'f:/etc/pam.d/system-auth -> r:^\s*password\.+requisite\.+pam_pwquality\.so\.+ && n:remember=(\d+) compare >= 5'
-      - 'f:/etc/pam.d/system-auth -> r:^\s*password\.+sufficient\.+pam_unix\.so\.+ && n:remember=(\d+) compare >= 5'
+      - 'f:/etc/pam.d/system-auth -> r:^\s*password.+requisite.+pam_pwquality\.so.+ && n:remember=(\d+) compare >= 5'
+      - 'f:/etc/pam.d/system-auth -> r:^\s*password.+sufficient.+pam_unix\.so.+ && n:remember=(\d+) compare >= 5'
 
   ###############################################
   # 5.5 User Accounts and Environment

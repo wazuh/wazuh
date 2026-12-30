@@ -1775,7 +1775,7 @@ checks:
     condition: all
     rules:
       - 'f:/etc/dnf/dnf.conf -> r:^\s*gpgcheck\s*=\s*1'
-      - 'd:/etc/yum.repos.d/ -> \.+ -> !r:^# && !r:^\s*gpgcheck\s*=\s*0'
+      - 'not d:/etc/yum.repos.d/ -> r:.+\.repo$ -> r:^\s*gpgcheck\s*=\s*0'
 
   # 1.2.3 Ensure package manager repositories are configured. (Manual) - Not Implemented
 
