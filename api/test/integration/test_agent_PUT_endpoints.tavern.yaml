@@ -1442,7 +1442,7 @@ stages:
           failed_items:
             - error:
                 code: 1824
-                message: 'The WPK file does not exist'
+                message: 'The WPK file does not exist in /var/wazuh-manager/var/upgrade or cannot be read: copy it there, readable by the manager, and pass its file name'
               id:
                 - '009'
                 - '010'

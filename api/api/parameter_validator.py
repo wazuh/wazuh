@@ -2,18 +2,27 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+from os import path
 from typing import Optional
 
 from connexion.utils import is_null, is_nullable
 from connexion.validators import ParameterValidator
 from jsonschema import Draft4Validator, ValidationError
 
+from wazuh.core import common
+
+# A format whose name alone does not tell the caller what to send.
+FORMAT_MESSAGES = {
+    'wpk_path': f"must name a .wpk file directly in {path.join(common.WAZUH_PATH, 'var', 'upgrade')}, whose name "
+                "has only ASCII letters, digits, '.', '_' and '-' and does not start with a dot",
+}
+
 # Wording for every keyword the specification applies to a parameter. Each message names the
 # violated constraint and nothing else: jsonschema's own text opens with the submitted value and is
 # followed by the failing subschema as a Python dict literal, neither of which belongs in a response.
 CONSTRAINT_MESSAGES = {
     'enum': lambda value: f"must be one of: {', '.join(str(item) for item in value)}",
-    'format': lambda value: f"must match the '{value}' format",
+    'format': lambda value: FORMAT_MESSAGES.get(value, f"must match the '{value}' format"),
     'maxItems': lambda value: f"must contain at most {value} item{'s' if value != 1 else ''}",
     'maxLength': lambda value: f'must be at most {value} characters long',
     'maximum': lambda value: f'must be less than or equal to {value}',
