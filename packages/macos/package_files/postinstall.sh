@@ -117,20 +117,20 @@ find ${DIR}/logs/ -type f -links 1 -exec chmod 660 {} +
 find ${DIR}/tmp ! -type l \( -type d -o -links 1 \) -exec chown root:${GROUP} {} +
 chmod 1750 ${DIR}/tmp
 
-chmod 770 ${DIR}/etc
-chown ${USER}:${GROUP} ${DIR}/etc
-# etc/ is owned by the wazuh account, so a file in it may be a link that account planted. Set the
+chmod 1770 ${DIR}/etc
+chown root:${GROUP} ${DIR}/etc
+# etc/ is writable by the wazuh account, so a file in it may be a link that account planted. Set the
 # mode and owner only on a regular file with a single hard link that is not a symlink, so a planted
 # symlink or hard link (macOS has no protected_hardlinks) leaves its target untouched.
 harden_etc_file() {
     if [ -f "$2" ] && [ ! -L "$2" ] && [ -n "$(find "$2" -prune -links 1 2>/dev/null)" ]; then
         chmod "$1" "$2"
-        [ "${3:-}" = nochown ] || chown root:${GROUP} "$2"
+        [ "${3:-}" = nochown ] || chown ${3:-root}:${GROUP} "$2"
     fi
 }
 harden_etc_file 640 ${DIR}/etc/internal_options.conf
 harden_etc_file 640 ${DIR}/etc/local_internal_options.conf
-harden_etc_file 640 ${DIR}/etc/client.keys
+harden_etc_file 640 ${DIR}/etc/client.keys ${USER}
 harden_etc_file 640 ${DIR}/etc/localtime nochown
 # etc/shared only when it is a real directory (a trailing-slash find would follow a symlinked
 # shared into its target); inside it skip a symlink and a hard-linked file, so chown/chmod cannot
@@ -140,7 +140,7 @@ if [ -d ${DIR}/etc/shared ] && [ ! -L ${DIR}/etc/shared ]; then
     find ${DIR}/etc/shared ! -type l \( -type d -o -links 1 \) -exec chown root:${GROUP} {} +
     find ${DIR}/etc/shared -type f -links 1 -exec chmod 660 {} +
 fi
-harden_etc_file 660 ${DIR}/etc/ossec.conf
+harden_etc_file 640 ${DIR}/etc/ossec.conf
 harden_etc_file 640 ${DIR}/etc/wpk_root.pem
 
 chmod 770 ${DIR}/.ssh

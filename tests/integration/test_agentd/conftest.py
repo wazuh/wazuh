@@ -8,7 +8,6 @@ import time
 
 from wazuh_testing.constants.paths.variables import AGENTD_STATE
 from wazuh_testing.constants.paths.configurations import WAZUH_CLIENT_KEYS_PATH
-from wazuh_testing.utils.client_keys import add_client_keys_entry
 
 
 @pytest.fixture()
@@ -18,17 +17,16 @@ def remove_state_file() -> None:
 
 
 @pytest.fixture()
-def clean_keys() -> None:
+def clean_keys(write_client_keys) -> None:
     # Cleans content of client.keys file
-    with open(WAZUH_CLIENT_KEYS_PATH, 'w'):
-        pass
+    write_client_keys()
     time.sleep(1)
 
 
 @pytest.fixture()
-def add_keys() -> None:
+def add_keys(write_client_keys) -> None:
     # Add content of client.keys file
-    add_client_keys_entry("001", "ubuntu-agent", "any", "SuperSecretKey")
+    write_client_keys("001 ubuntu-agent any SuperSecretKey\n")
 
 
 @pytest.fixture()

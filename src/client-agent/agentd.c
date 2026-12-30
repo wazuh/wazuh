@@ -50,6 +50,15 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
         merror_exit(SETGID_ERROR, group, errno, strerror(errno));
     }
 
+    /* The service account replaces client.keys by rename, which the sticky etc/ allows only to its owner */
+    FILE *keys_file = w_fopen_nofollow("etc", "client.keys", "a");
+    if (!keys_file || fchown(fileno(keys_file), uid, -1) < 0) {
+        mdebug1("Could not change the owner of '%s': %s (%d)", KEYS_FILE, strerror(errno), errno);
+    }
+    if (keys_file) {
+        fclose(keys_file);
+    }
+
     if (Privsep_SetUser(uid) < 0) {
         merror_exit(SETUID_ERROR, user, errno, strerror(errno));
     }

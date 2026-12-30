@@ -59,7 +59,6 @@ from wazuh_testing.modules.agentd.patterns import *
 from wazuh_testing.tools.monitors.file_monitor import FileMonitor
 from wazuh_testing.tools.simulators.authd_simulator import AuthdSimulator
 from wazuh_testing.utils import callbacks
-from wazuh_testing.utils.client_keys import add_client_keys_entry
 from wazuh_testing.utils.configuration import get_test_cases_data, load_configuration_template
 
 from . import CONFIGS_PATH, TEST_CASES_PATH
@@ -96,7 +95,7 @@ How does this test work:
 """
 @pytest.mark.parametrize('test_configuration, test_metadata', zip(test_configuration, test_metadata), ids=test_cases_ids)
 def test_agentd_multi_server(test_configuration, test_metadata, set_wazuh_configuration, configure_local_internal_options, truncate_monitored_files,
-                             remove_keys_file, start_remoted_simulators, daemons_handler):
+                             remove_keys_file, write_client_keys, start_remoted_simulators, daemons_handler):
     '''
     description: Check the agent's enrollment and connection to a manager in a multi-server environment.
                  Initialize an environment with multiple simulated servers in which the agent is forced to enroll
@@ -176,7 +175,7 @@ def test_agentd_multi_server(test_configuration, test_metadata, set_wazuh_config
         else:
             if(test_metadata['SIMULATOR_MODES']['AUTHD_PREV_MODE'] == 'ACCEPT'):
                 authd_server = None
-                add_client_keys_entry("001", "ubuntu-agent", "any", "SuperSecretKey")
+                write_client_keys("001 ubuntu-agent any SuperSecretKey\n")
 
         # Start FileMonitor
         log_monitor = FileMonitor(WAZUH_LOG_PATH)
