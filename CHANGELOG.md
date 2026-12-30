@@ -75,6 +75,7 @@
 | [#41806](https://github.com/wazuh/wazuh/issues/41806) | Fixed Chromium-based browser extensions showing an install date in January 1970 in the inventory. |
 | [#41806](https://github.com/wazuh/wazuh/issues/41806) | Reported the install time of Debian and Ubuntu, Homebrew, npm and Python (pypi) packages instead of leaving it empty. |
 | [#42618](https://github.com/wazuh/wazuh/issues/42618) | Fixed the ports inventory of Windows and macOS agents reporting a single row for all the sessions a server accepts on one port and for all the processes bound to one address. |
+| [#42553](https://github.com/wazuh/wazuh/issues/42553) | Fixed an issue where agents reported an empty error message and line 0 when parsing malformed `ossec.conf` files at startup. |
 | [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting a Windows group id that changed with group membership. |
 | [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting a fixed `cmd.exe` shell for Windows users. |
 | [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting unexpanded home paths for Windows service accounts. |
