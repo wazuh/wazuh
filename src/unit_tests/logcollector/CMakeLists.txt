@@ -44,6 +44,9 @@ if(${TARGET} STREQUAL "winagent")
     list(APPEND logcollector_names "test_logcollector_win")
     list(APPEND logcollector_flags "-Wl,--wrap,w_fopen_vetted_follow -Wl,--wrap=syscom_dispatch -Wl,--wrap=Start_win32_Syscheck \
                                     -Wl,--wrap=is_fim_shutdown -Wl,--wrap,_merror -Wl,--wrap,_mdebug1")
+
+    list(APPEND logcollector_names "test_json_line")
+    list(APPEND logcollector_flags "-Wl,--wrap=syscom_dispatch -Wl,--wrap=Start_win32_Syscheck -Wl,--wrap=is_fim_shutdown")
 else()
     list(APPEND logcollector_names "test_logcollector")
     list(APPEND logcollector_flags "-Wl,--wrap,OS_SHA1_Stream -Wl,--wrap,merror_exit \
@@ -192,6 +195,9 @@ else()
                                     -Wl,--wrap,wfopen -Wl,--wrap,w_lc_slot_init -Wl,--wrap,w_lc_slot_take \
                                     -Wl,--wrap,w_lc_slot_release -Wl,--wrap,w_msg_hash_queues_push_slot -Wl,--wrap,check_ignore_and_restrict \
                                     -Wl,--wrap,_merror -Wl,--wrap,feof -Wl,--wrap,EVP_MD_CTX_copy ${DEBUG_OP_WRAPPERS}")
+
+    list(APPEND logcollector_names "test_json_line")
+    list(APPEND logcollector_flags " ")
 
     list(APPEND logcollector_names "test_read_json")
     list(APPEND logcollector_flags "-Wl,--wrap,fopen -Wl,--wrap,popen -Wl,--wrap,fclose -Wl,--wrap,fflush -Wl,--wrap,fgets \
