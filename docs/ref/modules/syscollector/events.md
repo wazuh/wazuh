@@ -360,6 +360,8 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 | `network_netmask` | `network.netmask` (array) |
 | `network_broadcast` | `network.broadcast` (array) |
 
+On Linux, `network.broadcast` is `null` on loopback and point-to-point interfaces and for `/31` and `/32` networks. Any other interface with no broadcast address set reports the one its address and netmask give.
+
 ```json
 {
     "collector": "dbsync_network_address",

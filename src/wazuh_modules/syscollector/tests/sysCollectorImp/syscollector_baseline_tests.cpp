@@ -552,6 +552,40 @@ TEST_F(SyscollectorBaselineTest, FirstScanSessionArmsTheVDMarker)
     EXPECT_TRUE(Syscollector::instance().isVDFirstSyncDone());
 }
 
+// The feed offset arrived while the session was in flight: it is sent again in the same cycle.
+TEST_F(SyscollectorBaselineTest, SessionIsSentAgainWhenTheFeedOffsetArrivedMeanwhile)
+{
+    initVDModule(true, {});
+    INJECT_MOCK_PROTOCOLS();
+    SyncModuleResult caughtUp;
+    caughtUp.feedOffsetCaughtUp = true;
+    EXPECT_CALL(*vdProtocol, synchronizeModule(_, Option::VDFIRST))
+    .WillOnce(Return(caughtUp))
+    .WillOnce(Return(sentResult()));
+
+    EXPECT_TRUE(Syscollector::instance().synchronizeVDTables(Mode::DELTA).success);
+    EXPECT_TRUE(Syscollector::instance().isVDFirstSyncDone());
+}
+
+// Once per cycle, and never when the module was stopped.
+TEST_F(SyscollectorBaselineTest, SessionIsSentAgainOnlyOnceAndNotWhenStopped)
+{
+    initVDModule(true, {});
+    INJECT_MOCK_PROTOCOLS();
+    SyncModuleResult caughtUp;
+    caughtUp.feedOffsetCaughtUp = true;
+    SyncModuleResult stopped = caughtUp;
+    stopped.stopped = true;
+    EXPECT_CALL(*vdProtocol, synchronizeModule(_, Option::VDFIRST))
+    .WillOnce(Return(caughtUp))
+    .WillOnce(Return(caughtUp))
+    .WillOnce(Return(stopped));
+
+    EXPECT_FALSE(Syscollector::instance().synchronizeVDTables(Mode::DELTA).success);
+    EXPECT_TRUE(Syscollector::instance().synchronizeVDTables(Mode::DELTA).stopped);
+    EXPECT_FALSE(Syscollector::instance().isVDFirstSyncDone());
+}
+
 // Any start with the lane disabled -- the cleanup of the vulnerabilities, or an agent whose marker
 // an earlier SYNC session armed -- leaves the lane to be resent as a first scan.
 TEST_F(SyscollectorBaselineTest, DisabledLaneAtStartClearsTheVDMarkerAndHoldsTheLane)

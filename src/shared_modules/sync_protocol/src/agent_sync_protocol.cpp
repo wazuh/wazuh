@@ -95,8 +95,10 @@ namespace
 
 // Various synchronization functions write a SyncResult into `m_syncState.lastSyncResult`
 // We use that to generate a std::string message which will be reported as a warning by each module (FIM, SCA, Syscollector, AgentInfo).
+// sentFeedOffset is the feed offset the failed session carried, if any: the current one may have changed since.
 static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result, bool isFeedBased,
-                                                               const std::string& failureBody)
+                                                               const std::string& failureBody,
+                                                               const std::optional<uint64_t>& sentFeedOffset)
 {
     std::string failureReason;
 
@@ -151,15 +153,13 @@ static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result
                 if (kind == "version_mismatch")
                 {
                     const auto currentVersion = jsonCurrentVersion(failureBody);
-                    agent_metadata_t metadata {};
-                    const bool haveOwnOffset = metadata_provider_get(&metadata) == 0;
 
                     failureReason = "Manager reported a feed version mismatch (409) for this session";
                     std::string separator = ": ";
 
-                    if (haveOwnOffset)
+                    if (sentFeedOffset)
                     {
-                        failureReason += separator + "agent's feed offset is " + std::to_string(metadata.vd_feed_offset);
+                        failureReason += separator + "the session carried feed offset " + std::to_string(*sentFeedOffset);
                         separator = ", ";
                     }
 
@@ -169,12 +169,6 @@ static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result
                     }
 
                     failureReason += "; it will be retried on the next sync cycle.";
-
-                    // Unconditional and safe regardless of haveOwnOffset: metadata_provider_get()
-                    // only allocates metadata.groups on success (matches every other call site in
-                    // this file, e.g. currentAgentId() above), and metadata_provider_free_metadata()
-                    // is itself a no-op on an already-null groups pointer.
-                    metadata_provider_free_metadata(&metadata);
                 }
                 else if (kind == "checksum_mismatch")
                 {
@@ -198,6 +192,29 @@ static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result
     }
 
     return failureReason;
+}
+
+// True when a session was refused for its feed offset and the agent has received the manager's since.
+static bool feedOffsetCaughtUp(SyncResult result, const std::string& failureBody,
+                               const std::optional<uint64_t>& sentFeedOffset)
+{
+    if (result != SyncResult::CHECKSUM_ERROR || !sentFeedOffset || jsonErrorKind(failureBody) != "version_mismatch")
+    {
+        return false;
+    }
+
+    const auto managerOffset = jsonCurrentVersion(failureBody);
+
+    if (!managerOffset || *managerOffset == *sentFeedOffset)
+    {
+        return false;
+    }
+
+    agent_metadata_t metadata {};
+    const bool caughtUp = metadata_provider_get(&metadata) == 0 && metadata.vd_feed_offset == *managerOffset;
+    metadata_provider_free_metadata(&metadata);
+
+    return caughtUp;
 }
 
 std::atomic<size_t> AgentSyncProtocol::s_sessionMaxBytes {AgentSyncProtocol::FULLSESSION_MAX_BYTES};
@@ -524,6 +541,7 @@ SyncModuleResult AgentSyncProtocol::synchronizeDeltaByBlocks(Option option)
     bool managerNotReady = false;
     bool awaitingPrerequisite = false;
     bool feedNotReady = false;
+    bool offsetCaughtUp = false;
     {
         // These fields are also written by applyHttpResult() on the response
         // thread while phase stays WaitingResponse (cleared only by
@@ -531,13 +549,16 @@ SyncModuleResult AgentSyncProtocol::synchronizeDeltaByBlocks(Option option)
         // against a late/duplicate HCRESULT for this session. (CID 562615)
         std::lock_guard<std::mutex> lock(m_syncState.mtx);
         failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult, m_isFeedBased,
-                                                                    m_syncState.lastSyncFailureBody);
+                                                                    m_syncState.lastSyncFailureBody,
+                                                                    m_syncState.sentFeedOffset);
         managerNotReady = m_syncState.lastSyncManagerNotReady;
         awaitingPrerequisite = m_syncState.lastSyncAwaitingPrerequisite;
         feedNotReady = m_syncState.lastSyncResult == SyncResult::FEED_NOT_READY;
+        offsetCaughtUp = !success && feedOffsetCaughtUp(m_syncState.lastSyncResult, m_syncState.lastSyncFailureBody,
+                                                        m_syncState.sentFeedOffset);
     }
     const bool stopped = shouldStop();
-    const unsigned int consecutiveFailures = trackSyncOutcome(success, stopped || feedNotReady);
+    const unsigned int consecutiveFailures = trackSyncOutcome(success, stopped || feedNotReady || offsetCaughtUp);
     clearSyncState();
     // Designated on purpose: this struct gains fields from more than one direction, they are all
     // bool, and a positional list binds by position -- a new field landing between two of these
@@ -553,7 +574,8 @@ SyncModuleResult AgentSyncProtocol::synchronizeDeltaByBlocks(Option option)
             .feedNotReady = feedNotReady,
             // A VD sync fetches the whole queue in its first block, so reaching the limit
             // leaves nothing behind.
-            .reachedBlockLimit = !uncapped && success && blocksSent >= m_maxBlocksPerSync};
+            .reachedBlockLimit = !uncapped && success && blocksSent >= m_maxBlocksPerSync,
+            .feedOffsetCaughtUp = offsetCaughtUp};
 }
 
 unsigned int AgentSyncProtocol::trackSyncOutcome(bool success, bool expectedFailure)
@@ -693,7 +715,8 @@ IntegrityCheckResult AgentSyncProtocol::requiresFullSync(const std::string& inde
             if (!isChecksumMismatch)
             {
                 failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult, m_isFeedBased,
-                                                                            m_syncState.lastSyncFailureBody);
+                                                                            m_syncState.lastSyncFailureBody,
+                                                                            m_syncState.sentFeedOffset);
                 managerNotReady = m_syncState.lastSyncManagerNotReady;
             }
         }
@@ -903,7 +926,8 @@ SyncModuleResult AgentSyncProtocol::synchronizeMetadataOrGroups(Mode mode,
         // comment there. (CID 562619)
         std::lock_guard<std::mutex> lock(m_syncState.mtx);
         failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult, m_isFeedBased,
-                                                                    m_syncState.lastSyncFailureBody);
+                                                                    m_syncState.lastSyncFailureBody,
+                                                                    m_syncState.sentFeedOffset);
         managerNotReady = m_syncState.lastSyncManagerNotReady;
         awaitingPrerequisite = m_syncState.lastSyncAwaitingPrerequisite;
     }
@@ -1020,7 +1044,8 @@ SyncModuleResult AgentSyncProtocol::notifyDataClean(const std::vector<std::strin
         // Same unlocked-read race as synchronizeModule(); see the comment there. (CID 562619)
         std::lock_guard<std::mutex> lock(m_syncState.mtx);
         failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult, m_isFeedBased,
-                                                                    m_syncState.lastSyncFailureBody);
+                                                                    m_syncState.lastSyncFailureBody,
+                                                                    m_syncState.sentFeedOffset);
         managerNotReady = m_syncState.lastSyncManagerNotReady;
         awaitingPrerequisite = m_syncState.lastSyncAwaitingPrerequisite;
     }
@@ -1183,6 +1208,9 @@ flatbuffers::Offset<Wazuh::SyncSchema::Start> AgentSyncProtocol::waitMetadataAnd
         if (isUncappedSyncOption(option))
         {
             startBuilder.add_feed_offset(metadata.vd_feed_offset);
+
+            std::lock_guard<std::mutex> lock(m_syncState.mtx);
+            m_syncState.sentFeedOffset = metadata.vd_feed_offset;
         }
 
         auto startOffset = startBuilder.Finish();
@@ -1382,6 +1410,7 @@ bool AgentSyncProtocol::runSession(const SessionContent& content)
         // Record the session ID so applyHttpResult() can reject stale HCRESULT
         // callbacks that arrive after a timeout and a subsequent session start.
         m_syncState.currentSession = session;
+        m_syncState.sentFeedOffset.reset();
     }
 
     const auto message = buildFullSessionMessage(content);

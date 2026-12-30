@@ -429,6 +429,7 @@ TEST_F(SysInfoNetworkLinuxTest, Test_BROADCAST_IS_DERIVED_WHEN_THE_INTERFACE_HAS
     iface.ifa_name = ifaceName;
     iface.ifa_addr = reinterpret_cast<sockaddr*>(&address);
     iface.ifa_netmask = reinterpret_cast<sockaddr*>(&netmask);
+    iface.ifa_flags = IFF_UP | IFF_BROADCAST;
     iface.ifa_ifu.ifu_broadaddr = nullptr;
 
     EXPECT_EQ("192.168.1.255", NetworkLinuxInterface(&iface, ifaceName, nullptr, nullptr).broadcast());
@@ -729,6 +730,7 @@ namespace
             : name{ ifName }
         {
             entry.ifa_name = const_cast<char*>(name.c_str());
+            entry.ifa_flags = IFF_UP | IFF_BROADCAST;
         }
 
         void setIPv4(const char* ip, const char* mask, const char* broadcastIp = nullptr)
@@ -794,6 +796,47 @@ TEST_F(SysInfoNetworkLinuxTest, Test_WrapperDerivesBroadcastFromMask)
     fake.setIPv4("10.77.1.5", "255.255.0.0");
 
     EXPECT_EQ("10.77.255.255", NetworkLinuxInterface(&fake.entry, "wztest0", nullptr, nullptr).broadcast());
+}
+
+// getifaddrs() reports the interface's own address when no broadcast address is set.
+TEST_F(SysInfoNetworkLinuxTest, Test_WrapperDerivesBroadcastWhenItIsTheOwnAddress)
+{
+    FakeAddressEntry fake { "wztest0" };
+    fake.setIPv4("10.77.1.5", "255.255.255.0", "10.77.1.5");
+
+    EXPECT_EQ("10.77.1.255", NetworkLinuxInterface(&fake.entry, "wztest0", nullptr, nullptr).broadcast());
+}
+
+TEST_F(SysInfoNetworkLinuxTest, Test_WrapperBroadcastUnknownForNetworksWithoutOne)
+{
+    for (const auto* mask :
+            {"255.255.255.254", "255.255.255.255"
+            })
+    {
+        FakeAddressEntry fake { "wztest0" };
+        fake.setIPv4("10.77.1.4", mask, "10.77.1.4");
+
+        EXPECT_EQ(" ", NetworkLinuxInterface(&fake.entry, "wztest0", nullptr, nullptr).broadcast()) << mask;
+    }
+
+    // An Ethernet interface whose address has a peer: the field holds the address of the peer.
+    FakeAddressEntry peer { "wztest0" };
+    peer.setIPv4("10.77.1.5", "255.255.255.255", "10.77.1.1");
+    EXPECT_EQ(" ", NetworkLinuxInterface(&peer.entry, "wztest0", nullptr, nullptr).broadcast());
+}
+
+TEST_F(SysInfoNetworkLinuxTest, Test_WrapperBroadcastUnknownWithoutTheBroadcastFlag)
+{
+    FakeAddressEntry loopback { "lo" };
+    loopback.setIPv4("127.0.0.1", "255.0.0.0", "127.0.0.1");
+    loopback.entry.ifa_flags = IFF_UP | IFF_LOOPBACK;
+    EXPECT_EQ(" ", NetworkLinuxInterface(&loopback.entry, "lo", nullptr, nullptr).broadcast());
+
+    // The field holds the address of the peer.
+    FakeAddressEntry tunnel { "wztun0" };
+    tunnel.setIPv4("10.77.5.1", "255.255.255.255", "10.77.5.2");
+    tunnel.entry.ifa_flags = IFF_UP | IFF_POINTOPOINT;
+    EXPECT_EQ(" ", NetworkLinuxInterface(&tunnel.entry, "wztun0", nullptr, nullptr).broadcast());
 }
 
 TEST_F(SysInfoNetworkLinuxTest, Test_WrapperBroadcastUnknownWithoutMask)

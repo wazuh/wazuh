@@ -98,6 +98,8 @@
     FRIEND_TEST(SyscollectorBaselineTest, ConcurrentMetadataWritesKeepEveryKey);                                       \
     FRIEND_TEST(SyscollectorBaselineTest, SyncSessionDoesNotArmTheVDMarker);                                           \
     FRIEND_TEST(SyscollectorBaselineTest, FirstScanSessionArmsTheVDMarker);                                            \
+    FRIEND_TEST(SyscollectorBaselineTest, SessionIsSentAgainWhenTheFeedOffsetArrivedMeanwhile);                        \
+    FRIEND_TEST(SyscollectorBaselineTest, SessionIsSentAgainOnlyOnceAndNotWhenStopped);                                \
     FRIEND_TEST(SyscollectorBaselineTest, DisabledLaneAtStartClearsTheVDMarkerAndHoldsTheLane);                        \
     FRIEND_TEST(SyscollectorBaselineTest, PendingRearmHoldsTheVDSession);                                              \
     FRIEND_TEST(SyscollectorBaselineTest, RearmWaitsForACompleteScan);                                                 \

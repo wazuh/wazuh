@@ -400,6 +400,9 @@ class AgentSyncProtocol : public IAgentSyncProtocol
             /// mismatch apart from a checksum mismatch instead of guessing from isFeedBased alone.
             std::string lastSyncFailureBody;
 
+            /// @brief Feed offset the session in flight carries. Empty unless it is a VD session.
+            std::optional<uint64_t> sentFeedOffset;
+
             /// @brief Numeric session ID of the current in-flight session.
             ///
             /// Set by runSession() before the first send attempt and cleared on reset().
@@ -430,6 +433,7 @@ class AgentSyncProtocol : public IAgentSyncProtocol
                 lastSyncManagerNotReady = false;
                 lastSyncAwaitingPrerequisite = false;
                 lastSyncFailureBody.clear();
+                sentFeedOffset.reset();
                 currentSession = 0;
             }
         };
