@@ -155,6 +155,19 @@ int main(int argc, char **argv) {
 
     OS_SetName(AGENT_AUTH_NAME);
 
+#ifdef WIN32
+    /* gethostname() names the agent when <agent_name> is not set, and it fails until Winsock is
+     * started. libcurl starts it too, but only at the first request, and with a token that embeds
+     * the CA the name is read before any request is sent. */
+    WSADATA wsa_data;
+    int wsa_error = WSAStartup(MAKEWORD(2, 0), &wsa_data);
+
+    if (wsa_error != 0) {
+        fprintf(stderr, "%s: could not start Winsock: error %d.\n", AGENT_AUTH_NAME, wsa_error);
+        exit(AGENT_AUTH_ERR_USAGE);
+    }
+#endif
+
     /* Both globals, not just agt: ClientConf() writes atc->package_uninstallation too, so
      * allocating only one segfaults it (config.c). agentd's own main() allocates the pair for
      * the same reason. */
