@@ -78,8 +78,6 @@ void ExecdTimeoutRun(int *childcount);
 void ExecdShutdown(int sig);
 #endif
 
-size_t wcom_unmerge(const char *file_path, char **output);
-size_t wcom_uncompress(const char * source, const char * target, char ** output);
 size_t wcom_dispatch(char *command, char **output);
 size_t lock_restart(int timeout);
 size_t wcom_getconfig(const char * section, char ** output);

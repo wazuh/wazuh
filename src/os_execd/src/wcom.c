@@ -14,7 +14,6 @@
 #include "sha1_op.h"
 #include "signature.h"
 #include "wmodules.h"
-#include "zlib.h"
 #include "agentd.h"
 #include "logcollector.h"
 #include "rootcheck.h"
@@ -24,49 +23,19 @@
  * active-response, logging and internal sections. */
 #define WCOM_MODULE_NAME "execd"
 
-static int _jailfile(char finalpath[PATH_MAX + 1], const char * basedir, const char * filename);
 int req_timeout;
 int max_restart_lock;
 
 size_t wcom_dispatch(char *command, char ** output) {
     char *rcv_comm = command;
     char *rcv_args = NULL;
-    char * source;
-    char * target;
 
     if ((rcv_args = strchr(rcv_comm, ' '))) {
         *rcv_args = '\0';
         rcv_args++;
     }
 
-    if (strcmp(rcv_comm, "unmerge") == 0) {
-        if (!rcv_args) {
-            mdebug1("WCOM unmerge needs arguments.");
-            os_strdup("err WCOM unmerge needs arguments", *output);
-            return strlen(*output);
-        }
-        // unmerge [file_path]
-        return wcom_unmerge(rcv_args, output);
-
-    } else if (strcmp(rcv_comm, "uncompress") == 0) {
-        if (!rcv_args) {
-            mdebug1("WCOM uncompress needs arguments.");
-            os_strdup("err WCOM uncompress needs arguments", *output);
-            return strlen(*output);
-        }
-        // uncompress [file_path]
-        source = rcv_args;
-
-        if (target = strchr(rcv_args, ' '), target) {
-            *(target++) = '\0';
-            return wcom_uncompress(source, target, output);
-        } else {
-            mdebug1("Bad WCOM uncompress message.");
-            os_strdup("err Too few commands", *output);
-            return strlen(*output);
-        }
-
-    } else if (strcmp(rcv_comm, "lock_restart") == 0) {
+    if (strcmp(rcv_comm, "lock_restart") == 0) {
         max_restart_lock = 0;
         int timeout = -2;
 
@@ -113,94 +82,6 @@ size_t wcom_dispatch(char *command, char ** output) {
         os_strdup("err Unrecognized command", *output);
         return strlen(*output);
     }
-}
-
-size_t wcom_unmerge(const char *file_path, char ** output) {
-    char final_path[PATH_MAX + 1];
-
-    if (_jailfile(final_path, INCOMING_DIR, file_path) < 0) {
-        merror("At WCOM unmerge: Invalid file name");
-        os_strdup("err Invalid file name", *output);
-        return strlen(*output);
-    }
-
-    if (UnmergeFiles(final_path, INCOMING_DIR, OS_BINARY, NULL) != UNMERGE_COMPLETE) {
-        merror("At WCOM unmerge: Error unmerging file '%s.'", final_path);
-        os_strdup("err Cannot unmerge file", *output);
-        return strlen(*output);
-    } else {
-        os_strdup("ok ", *output);
-        return strlen(*output);
-    }
-}
-
-size_t wcom_uncompress(const char * source, const char * target, char ** output) {
-    char final_source[PATH_MAX + 1];
-    char final_target[PATH_MAX + 1];
-    char buffer[4096];
-    gzFile fsource;
-    FILE *ftarget;
-    int length;
-
-    if (_jailfile(final_source, INCOMING_DIR, source) < 0) {
-        merror("At WCOM uncompress: Invalid file name");
-        os_strdup("err Invalid file name", *output);
-        return strlen(*output);
-    }
-
-    if (_jailfile(final_target, INCOMING_DIR, target) < 0) {
-        merror("At WCOM uncompress: Invalid file name");
-        os_strdup("err Invalid file name", *output);
-        return strlen(*output);
-    }
-
-    // Not gzopen(): a symlink left at final_source would be followed, disclosing whatever it points to.
-    if (fsource = w_gzopen_nofollow(INCOMING_DIR, source, "rb"), !fsource) {
-        const int open_errno = errno;
-        if (open_errno == ELOOP) {
-            merror("At WCOM uncompress: Refused to open '%s': the path is a symbolic link", final_source);
-        } else {
-            merror("At WCOM uncompress: Unable to open '%s'", final_source);
-        }
-        os_strdup("err Unable to open source", *output);
-        return strlen(*output);
-    }
-
-    // Not wfopen(): a symlink left under the incoming directory would be followed and its target
-    // overwritten with the decompressed archive contents.
-    if (ftarget = w_fopen_nofollow(INCOMING_DIR, target, "wb"), !ftarget) {
-        const int open_errno = errno;
-        gzclose(fsource);
-        if (open_errno == ELOOP) {
-            merror("At WCOM uncompress: Refused to open '%s': the path is a symbolic link.", final_target);
-        } else {
-            merror("At WCOM uncompress: Unable to open '%s'", final_target);
-        }
-        os_strdup("err Unable to open target", *output);
-        return strlen(*output);
-    }
-
-    while (length = gzread(fsource, buffer, 4096), length > 0) {
-        if ((int)fwrite(buffer, 1, length, ftarget) != length) {
-            gzclose(fsource);
-            fclose(ftarget);
-            merror("At WCOM uncompress: Unable to write '%s'", final_target);
-            os_strdup("err Unable to write target", *output);
-            return strlen(*output);
-        }
-    }
-
-    if (length < 0) {
-        merror("At WCOM uncompress: Unable to read '%s'", final_source);
-        os_strdup("err Unable to read source", *output);
-    } else {
-        unlink(final_source);
-        os_strdup("ok ", *output);
-    }
-
-    gzclose(fsource);
-    fclose(ftarget);
-    return strlen(*output);
 }
 
 size_t wcom_getallconfig(char ** output) {
@@ -442,22 +323,6 @@ void * wcom_main(__attribute__((unused)) void * arg) {
 }
 
 #endif
-
-int _jailfile(char finalpath[PATH_MAX + 1], const char * basedir, const char * filename) {
-
-    // A bare file name is all that is ever legitimate here. Rejecting separators also keeps the
-    // directory-relative open in w_fopen_nofollow() confined to basedir, since a separator-containing
-    // or absolute name would otherwise be resolved ignoring the directory descriptor.
-    if (!w_is_bare_filename(filename)) {
-        return -1;
-    }
-
-#ifndef WIN32
-    return snprintf(finalpath, PATH_MAX + 1, "%s/%s", basedir, filename) > PATH_MAX ? -1 : 0;
-#else
-    return snprintf(finalpath, PATH_MAX + 1, "%s\\%s", basedir, filename) > PATH_MAX ? -1 : 0;
-#endif
-}
 
 size_t lock_restart(int timeout) {
     pending_upg = time(NULL) + (time_t) timeout;

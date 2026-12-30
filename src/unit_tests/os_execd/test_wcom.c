@@ -199,6 +199,23 @@ static void test_wcom_main_terminates_a_full_size_request(void **state) {
     os_free(request);
 }
 
+static void test_wcom_dispatch_rejects_unmerge_and_uncompress(void **state) {
+    (void)state;
+    char unmerge[] = "unmerge merged.mg";
+    char uncompress[] = "uncompress file.gz file";
+    char *output = NULL;
+
+    expect_string(__wrap__mdebug1, formatted_msg, "WCOM Unrecognized command 'unmerge'.");
+    assert_int_equal(wcom_dispatch(unmerge, &output), strlen("err Unrecognized command"));
+    assert_string_equal(output, "err Unrecognized command");
+    os_free(output);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "WCOM Unrecognized command 'uncompress'.");
+    assert_int_equal(wcom_dispatch(uncompress, &output), strlen("err Unrecognized command"));
+    assert_string_equal(output, "err Unrecognized command");
+    os_free(output);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup(test_wcom_main_closes_client_on_oversize_request, setup),
@@ -206,6 +223,7 @@ int main(void) {
         cmocka_unit_test_setup(test_wcom_main_closes_client_on_empty_request, setup),
         cmocka_unit_test_setup(test_wcom_main_answers_and_closes_client, setup),
         cmocka_unit_test_setup(test_wcom_main_terminates_a_full_size_request, setup),
+        cmocka_unit_test(test_wcom_dispatch_rejects_unmerge_and_uncompress),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
