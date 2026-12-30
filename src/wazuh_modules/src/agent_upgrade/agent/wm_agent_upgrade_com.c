@@ -197,8 +197,11 @@ STATIC char * wm_agent_upgrade_com_upgrade(const cJSON* json_object) {
         mterror(WM_AGENT_UPGRADE_LOGTAG, WM_UPGRADE_COMMAND_TIMEOUT, "upgrade", installer_j, req_timeout);
         return wm_agent_upgrade_command_ack(ERROR_EXEC_TIMEOUT, error_messages[ERROR_EXEC_TIMEOUT]);
     } else {
-        char status_str[5];
-        sprintf(status_str, "%d", status);
+        // wm_exec() hands back whatever GetExitCodeProcess() reported on Windows, so status is not
+        // limited to a 0-255 exit status there: an installer killed by a fault carries an NTSTATUS
+        // value such as 0xC0000005, which prints as -1073741819. The buffer has to fit any int.
+        char status_str[12];
+        snprintf(status_str, sizeof(status_str), "%d", status);
         return wm_agent_upgrade_command_ack(ERROR_OK, status_str);
     }
 }
