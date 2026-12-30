@@ -357,6 +357,39 @@ static bool waitUntil(const std::function<bool()>& predicate,
     return predicate();
 }
 
+// Lets a test stop the collector as soon as its startup scan finishes.
+class ScanWaiter
+{
+    public:
+        // Syscollector keeps the logger after the test, so the logger shares the flag instead of referencing this object.
+        std::function<void(const modules_log_level_t, const std::string&)> logFunction() const
+        {
+            return [finished = m_finished](const modules_log_level_t, const std::string & log)
+            {
+                if (log == "Evaluation finished.")
+                {
+                    *finished = true;
+                }
+            };
+        }
+
+        void stopAfterScan(std::thread& worker) const
+        {
+            // Long enough for a scan under Valgrind.
+            EXPECT_TRUE(waitUntil([this]()
+            {
+                return m_finished->load();
+            }, std::chrono::seconds{120})) << "Timed out waiting for the scan to finish";
+            Syscollector::instance().destroy();
+            worker.join();
+            // destroy() skips the teardown while the worker holds the scan mutex, so repeat it once the worker is gone.
+            Syscollector::instance().destroy();
+        }
+
+    private:
+        std::shared_ptr<std::atomic<bool>> m_finished {std::make_shared<std::atomic<bool>>(false)};
+};
+
 // Expected results for persist callback - shared across all tests
 static const auto expectedPersistHW
 {
@@ -523,14 +556,15 @@ TEST_F(SyscollectorImpTest, defaultCtor)
 
     // Note: Mock validators are automatically initialized in SetUp() to prevent Wine issues
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -540,13 +574,7 @@ TEST_F(SyscollectorImpTest, defaultCtor)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, intervalSeconds)
@@ -789,14 +817,15 @@ TEST_F(SyscollectorImpTest, noHardware)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -806,13 +835,7 @@ TEST_F(SyscollectorImpTest, noHardware)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
 }
 
@@ -912,14 +935,15 @@ TEST_F(SyscollectorImpTest, noOs)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -929,13 +953,7 @@ TEST_F(SyscollectorImpTest, noOs)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noNetwork)
@@ -1026,14 +1044,15 @@ TEST_F(SyscollectorImpTest, noNetwork)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -1043,13 +1062,7 @@ TEST_F(SyscollectorImpTest, noNetwork)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noPackages)
@@ -1143,14 +1156,15 @@ TEST_F(SyscollectorImpTest, noPackages)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -1160,13 +1174,7 @@ TEST_F(SyscollectorImpTest, noPackages)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noPorts)
@@ -1265,14 +1273,15 @@ TEST_F(SyscollectorImpTest, noPorts)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -1282,13 +1291,7 @@ TEST_F(SyscollectorImpTest, noPorts)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noPortsAll)
@@ -1392,14 +1395,15 @@ TEST_F(SyscollectorImpTest, noPortsAll)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -1409,13 +1413,7 @@ TEST_F(SyscollectorImpTest, noPortsAll)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noProcesses)
@@ -1509,14 +1507,15 @@ TEST_F(SyscollectorImpTest, noProcesses)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -1526,13 +1525,7 @@ TEST_F(SyscollectorImpTest, noProcesses)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noHotfixes)
@@ -1631,14 +1624,15 @@ TEST_F(SyscollectorImpTest, noHotfixes)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -1648,13 +1642,7 @@ TEST_F(SyscollectorImpTest, noHotfixes)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noUsers)
@@ -1753,14 +1741,15 @@ TEST_F(SyscollectorImpTest, noUsers)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -1770,13 +1759,7 @@ TEST_F(SyscollectorImpTest, noUsers)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noGroups)
@@ -1875,14 +1858,15 @@ TEST_F(SyscollectorImpTest, noGroups)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -1892,13 +1876,7 @@ TEST_F(SyscollectorImpTest, noGroups)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noServices)
@@ -1997,14 +1975,15 @@ TEST_F(SyscollectorImpTest, noServices)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistGroup, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -2014,13 +1993,7 @@ TEST_F(SyscollectorImpTest, noServices)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, noBrowserExtensions)
@@ -2119,14 +2092,15 @@ TEST_F(SyscollectorImpTest, noBrowserExtensions)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistGroup, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -2136,13 +2110,7 @@ TEST_F(SyscollectorImpTest, noBrowserExtensions)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, portAllEnable)
@@ -2308,14 +2276,15 @@ TEST_F(SyscollectorImpTest, portAllEnable)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistPorts3, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistPorts4, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackData, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackData, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackData,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -2325,13 +2294,7 @@ TEST_F(SyscollectorImpTest, portAllEnable)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, portAllDisable)
@@ -2485,14 +2448,15 @@ TEST_F(SyscollectorImpTest, portAllDisable)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistPorts2, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistPorts3, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackData, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackData, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackData,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -2502,13 +2466,7 @@ TEST_F(SyscollectorImpTest, portAllDisable)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, PackagesDuplicated)
@@ -2568,14 +2526,15 @@ TEST_F(SyscollectorImpTest, PackagesDuplicated)
     // Only packages enabled in this test
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistPackage, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackData, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackData, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackData,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -2585,13 +2544,7 @@ TEST_F(SyscollectorImpTest, PackagesDuplicated)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 static void runPortsScan(const bool portsAll,
@@ -3257,14 +3210,15 @@ TEST_F(SyscollectorImpTest, sanitizeJsonValues)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistService, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, expectedPersistBrowserExtension, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -3274,13 +3228,7 @@ TEST_F(SyscollectorImpTest, sanitizeJsonValues)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, sanitizeJsonValuesReplacesInvalidUtf8)
@@ -3317,14 +3265,15 @@ TEST_F(SyscollectorImpTest, sanitizeJsonValuesReplacesInvalidUtf8)
     EXPECT_CALL(wrapper, callbackMock(testing::HasSubstr(expectedName))).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, testing::HasSubstr(expectedName), testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackData, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackData, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackData,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -3334,13 +3283,7 @@ TEST_F(SyscollectorImpTest, sanitizeJsonValuesReplacesInvalidUtf8)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 }
 
 TEST_F(SyscollectorImpTest, usersWindowsNotCollectedFlagsAreStoredAndReportedAsNull)
@@ -3942,14 +3885,15 @@ TEST_F(SyscollectorImpTest, scanSetsFirstScanCompletedMarkerAfterFullScan)
     EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_SERVICES_JSON)));
     EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_BROWSER_EXTENSIONS_JSON)));
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper]()
+        [&spInfoWrapper, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           reportFunction,
                                           persistFunction,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_TEST_DB_PATH,
                                           "",
                                           "",
@@ -3959,13 +3903,7 @@ TEST_F(SyscollectorImpTest, scanSetsFirstScanCompletedMarkerAfterFullScan)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Verify the raw timestamp was written and is non-zero.
     sqlite3* db = nullptr;
@@ -4037,14 +3975,15 @@ TEST_F(SyscollectorImpTest, scanFirstScanCompletedMarkerIsIdempotent)
     sqlite3_close(db);
 
     // Now run a full scan — the marker must NOT be overwritten.
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper]()
+        [&spInfoWrapper, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           reportFunction,
                                           persistFunction,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_TEST_DB_PATH,
                                           "",
                                           "",
@@ -4054,13 +3993,7 @@ TEST_F(SyscollectorImpTest, scanFirstScanCompletedMarkerIsIdempotent)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Verify the original timestamp was preserved.
     db = nullptr;
@@ -5352,14 +5285,15 @@ TEST_F(SyscollectorImpTest, schemaValidationAcceptsValidDataAfterCorrections)
     // Expect persist callback for valid hardware data (will pass validation)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-hardware"), testing::_, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -5373,13 +5307,7 @@ TEST_F(SyscollectorImpTest, schemaValidationAcceptsValidDataAfterCorrections)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Reset factory after test
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
@@ -5447,14 +5375,15 @@ TEST_F(SyscollectorImpTest, schemaValidationWithCorrectedDataTypes)
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-hardware"), testing::_, testing::_)).Times(1);
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-ports"), testing::_, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -5468,13 +5397,7 @@ TEST_F(SyscollectorImpTest, schemaValidationWithCorrectedDataTypes)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Reset factory after test
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
@@ -5764,14 +5687,15 @@ TEST_F(SyscollectorImpTest, packageSizeZeroIsReportedAsNull)
 
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-packages"), testing::_, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -5785,13 +5709,7 @@ TEST_F(SyscollectorImpTest, packageSizeZeroIsReportedAsNull)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Reset factory after test
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
@@ -6106,14 +6024,15 @@ TEST_F(SyscollectorImpTest, serviceArrayFieldsDecodeJsonArrayStrings)
 
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-services"), testing::_, testing::_)).Times(2);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -6127,13 +6046,7 @@ TEST_F(SyscollectorImpTest, serviceArrayFieldsDecodeJsonArrayStrings)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     ASSERT_EQ(documents.count("com.example.encoded"), 1u);
     const auto& encoded = documents["com.example.encoded"];
@@ -6320,14 +6233,15 @@ TEST_F(SyscollectorImpTest, hardwareCpuSpeedZeroIsReportedAsNull)
 
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-hardware"), testing::_, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -6341,13 +6255,7 @@ TEST_F(SyscollectorImpTest, hardwareCpuSpeedZeroIsReportedAsNull)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Reset factory after test
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
@@ -6403,14 +6311,15 @@ TEST_F(SyscollectorImpTest, hardwareMemoryUsageIsComputedAsFraction)
 
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-hardware"), testing::_, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -6424,13 +6333,7 @@ TEST_F(SyscollectorImpTest, hardwareMemoryUsageIsComputedAsFraction)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Reset factory after test
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
@@ -6484,14 +6387,15 @@ TEST_F(SyscollectorImpTest, hardwareMemoryUsageIsNullWhenTotalIsZero)
 
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-hardware"), testing::_, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -6505,13 +6409,7 @@ TEST_F(SyscollectorImpTest, hardwareMemoryUsageIsNullWhenTotalIsZero)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Reset factory after test
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
@@ -7812,14 +7710,15 @@ TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnWindows)
 
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-interfaces"), testing::_, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -7833,13 +7732,7 @@ TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnWindows)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Reset factory after test
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
@@ -7898,14 +7791,15 @@ TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnUnix)
 
     EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-interfaces"), testing::_, testing::_)).Times(1);
 
+    const ScanWaiter scan;
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &scan]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackDataDelta,
                                           callbackDataPersist,
-                                          logFunction,
+                                          scan.logFunction(),
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
@@ -7919,13 +7813,7 @@ TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnUnix)
         }
     };
 
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    Syscollector::instance().destroy();
-
-    if (t.joinable())
-    {
-        t.join();
-    }
+    scan.stopAfterScan(t);
 
     // Reset factory after test
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
