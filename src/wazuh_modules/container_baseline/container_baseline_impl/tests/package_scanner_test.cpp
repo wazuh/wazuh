@@ -5,6 +5,7 @@
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -163,6 +164,26 @@ TEST_F(DetectPackageDbsTest, SqliteWinsOverStaleBdb)
     EXPECT_EQ(found[0], PackageDbFormat::RpmSqlite);
 }
 
+TEST_F(DetectPackageDbsTest, NdbWinsOverStaleBdbInBothFolders)
+{
+    Touch("/var/lib/rpm/Packages");
+
+    for (const std::string folder : {"/usr/lib/sysimage/rpm", "/var/lib/rpm"})
+    {
+        Touch(folder + "/Packages.db");
+        const auto found = DetectPackageDbs(root_);
+        ASSERT_EQ(found.size(), 1u);
+        EXPECT_EQ(found[0], PackageDbFormat::RpmNdb);
+        std::filesystem::remove(root_ + folder + "/Packages.db");
+    }
+
+    Touch("/var/lib/rpm/Packages.db");
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    const auto found = DetectPackageDbs(root_);
+    ASSERT_EQ(found.size(), 1u);
+    EXPECT_EQ(found[0], PackageDbFormat::RpmSqlite);
+}
+
 TEST_F(DetectPackageDbsTest, DetectsSysimageRpmLocation)
 {
     Touch("/usr/lib/sysimage/rpm/rpmdb.sqlite");
@@ -174,14 +195,19 @@ TEST_F(DetectPackageDbsTest, DetectsSysimageRpmLocation)
 TEST_F(DetectPackageDbsTest, AnUnusableDatabaseHidesTheOlderOne)
 {
     Touch("/var/lib/rpm/Packages");
-    ASSERT_EQ(0, ::mkfifo((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), 0600));
-    const auto found = DetectPackageDbs(root_);
-    ASSERT_EQ(found.size(), 1u);
-    EXPECT_EQ(found[0], PackageDbFormat::RpmSqlite);
 
-    ReadProblems problems;
-    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
-    EXPECT_FALSE(problems.failed);
+    for (const auto& [name, format] : {std::pair{"Packages.db", PackageDbFormat::RpmNdb}, {"rpmdb.sqlite", PackageDbFormat::RpmSqlite}})
+    {
+        ASSERT_EQ(0, ::mkfifo((root_ + "/var/lib/rpm/" + name).c_str(), 0600));
+        const auto found = DetectPackageDbs(root_);
+        ASSERT_EQ(found.size(), 1u);
+        EXPECT_EQ(found[0], format);
+
+        ReadProblems problems;
+        EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+        EXPECT_FALSE(problems.failed);
+        EXPECT_TRUE(problems.refused);
+    }
 }
 
 TEST_F(DetectPackageDbsTest, ReadsDpkgAndStatusD)
@@ -436,6 +462,138 @@ TEST_F(RpmBdbTest, TheDatabaseCopyIsAlwaysRemoved)
     ScanContainerPackages(root_, refused);
     EXPECT_TRUE(refused.refused);
     EXPECT_EQ(copies(), before);
+}
+
+class RpmNdbTest : public DetectPackageDbsTest
+{
+protected:
+    void SetUp() override
+    {
+        DetectPackageDbsTest::SetUp();
+        path_ = root_ + "/var/lib/rpm/Packages.db";
+        std::filesystem::create_directories(root_ + "/var/lib/rpm");
+
+        // The file header, one page of slots, and two records in the opposite
+        // order to their slots, with a gap between them and a free slot.
+        for (int i = 0; i < 256; ++i) db_ += "Slot" + std::string(12, '\0');
+        db_.replace(0, 32, "RpmP" + Words({0, 1, 1, 8, 0, 0, 0}));
+        AddRecord(4, 5, std::string{kBashHeader}.replace(24, 4, "dash"));
+        db_ += std::string(16, '\0');
+        record_ = db_.size();
+        AddRecord(2, 7, kBashHeader);
+        Save(db_);
+    }
+
+    static std::string Words(const std::vector<uint32_t>& words)
+    {
+        std::string bytes;
+        for (const auto word : words)
+        {
+            for (int shift = 0; shift < 32; shift += 8) bytes += static_cast<char>(word >> shift & 0xff);
+        }
+        return bytes;
+    }
+
+    void AddRecord(std::size_t slot, uint32_t package, const std::string& header)
+    {
+        const auto length = static_cast<uint32_t>(header.size());
+        const auto offset = static_cast<uint32_t>(db_.size() / 16);
+
+        db_ += "BlbS" + Words({package, 1, length}) + header;
+        while (db_.size() % 16 != 4) db_ += '\0';
+
+        const auto* record = reinterpret_cast<const Bytef*>(db_.data()) + offset * 16;
+        const auto checksum = adler32(1, record, static_cast<uInt>(db_.size() - offset * 16));
+        db_ += Words({static_cast<uint32_t>(checksum), length}) + "BlbE";
+
+        db_.replace(slot * 16 + 4, 12, Words({package, offset, static_cast<uint32_t>(db_.size() / 16) - offset}));
+    }
+
+    void Save(const std::string& content) const
+    {
+        std::ofstream{path_, std::ios::binary} << content;
+    }
+
+    std::string path_;
+    std::string db_;
+    std::size_t record_{0}; ///< The record of the first slot.
+};
+
+TEST_F(RpmNdbTest, ReadsEveryPackage)
+{
+    ReadProblems problems;
+    const auto rows = ScanContainerPackages(root_, problems);
+    EXPECT_FALSE(problems.failed);
+    EXPECT_FALSE(problems.refused);
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0].name, "bash");
+    EXPECT_EQ(rows[1].name, "dash");
+}
+
+TEST_F(RpmNdbTest, ADamagedDatabaseIsAFailedRead)
+{
+    const auto patched = [this](std::size_t offset, uint32_t word) { return std::string{db_}.replace(offset, 4, Words({word})); };
+
+    // The first slot is at 32, and its record takes four blocks.
+    const std::vector<std::pair<std::string, std::string>> damaged
+    {
+        {"file magic", patched(0, 0)},
+        {"version", patched(4, 1)},
+        {"no slot pages", patched(12, 0)},
+        {"too many slot pages", patched(12, 0xffffffff)},
+        {"slot magic", patched(32, 0)},
+        {"package 0", patched(36, 0)},
+        {"another package's record", patched(36, 5)},
+        {"record inside the slots", patched(40, 255)},
+        {"record outside the file", patched(40, 0x00ffffff)},
+        {"offset plus count over 32 bits", patched(40, 0xfffffffe)},
+        {"no blocks", patched(44, 0)},
+        {"fewer blocks than the record", patched(44, 3)},
+        {"record magic", patched(record_, 0)},
+        {"record length", patched(record_ + 12, 0xffffffff)},
+        {"record content", patched(record_ + 16, 0)},
+        {"checksum", patched(record_ + 52, 0)},
+        {"tail length", patched(record_ + 56, 0)},
+        {"tail magic", patched(record_ + 60, 0)},
+        {"not whole blocks", db_ + "x"},
+        {"cut in the records", db_.substr(0, record_ + 16)},
+        {"cut in the slots", db_.substr(0, 2048)},
+        {"cut in the header", db_.substr(0, 8)},
+        {"empty", ""},
+    };
+
+    for (const auto& [name, content] : damaged)
+    {
+        Save(content);
+        ReadProblems problems;
+        EXPECT_TRUE(ScanContainerPackages(root_, problems).empty()) << name;
+        EXPECT_TRUE(problems.failed) << name;
+        EXPECT_FALSE(problems.refused) << name;
+    }
+}
+
+TEST_F(RpmNdbTest, ALargeRecordIsRefused)
+{
+    AddRecord(5, 9, std::string(wazuh::container_baseline::MAX_RPM_HEADER_BYTES + 1, 'x'));
+    Save(db_);
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+    EXPECT_TRUE(problems.refused);
+}
+
+TEST_F(RpmNdbTest, MoreSlotsThanTheLimitAreRefused)
+{
+    const uint32_t pages = wazuh::container_baseline::MAX_TABLE_ROWS / 256 + 1;
+    std::string db = "RpmP" + Words({0, 1, pages, 1, 0, 0, 0});
+    while (db.size() < pages * 4096) db += "Slot" + Words({1, pages * 256, 1});
+    Save(db + std::string(16, '\0'));
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+    EXPECT_TRUE(problems.refused);
 }
 
 TEST_F(DetectPackageDbsTest, MorePackagesThanTheLimitAreReportedAsNone)

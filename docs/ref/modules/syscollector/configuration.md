@@ -263,8 +263,8 @@ container are re-read without waiting for the `interval`. Only the tables a chan
 
 Installing, upgrading or removing a package needs `<packages>`, and re-reads that
 container's packages and services. A package manager locks its
-database while it writes it (dpkg and apt, apk, and rpm with dnf, yum and
-microdnf), and the container is refreshed as soon as the process that took the
+database while it writes it (dpkg and apt, apk, and rpm with dnf, yum,
+microdnf and zypper), and the container is refreshed as soon as the process that took the
 lock exits: for apt, `apt-get` itself rather than the `dpkg` runs it starts.
 Each transaction is read once it is complete and its changes are
 reported right away, and a process that keeps a lock open holds back no other

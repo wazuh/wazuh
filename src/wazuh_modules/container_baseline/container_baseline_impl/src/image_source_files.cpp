@@ -17,6 +17,8 @@ constexpr ImageSourceFile kImageSourceFiles[] = {
     {"/lib/apk/db/installed", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/var/lib/rpm/rpmdb.sqlite", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/usr/lib/sysimage/rpm/rpmdb.sqlite", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
+    {"/var/lib/rpm/Packages.db", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
+    {"/usr/lib/sysimage/rpm/Packages.db", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/var/lib/rpm/Packages", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/usr/lib/sysimage/rpm/Packages", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     // The package scanner applies a non-empty WAL to its copy of the database.
