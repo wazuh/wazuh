@@ -59,6 +59,8 @@ nlohmann::json SysInfo::getHardware() const
 {
     nlohmann::json hardware;
     hardware["serial_number"] = getSerialNumber();
+    hardware["system_serial_number"] = UNKNOWN_VALUE;
+    hardware["system_uuid"] = UNKNOWN_VALUE;
     hardware["cpu_name"] = getCpuName();
     hardware["cpu_cores"] = getCpuCores();
     hardware["cpu_speed"] = double(getCpuMHz());

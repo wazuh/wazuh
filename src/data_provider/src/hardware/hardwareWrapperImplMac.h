@@ -46,6 +46,17 @@ class OSHardwareWrapperMac final : public IOSHardwareWrapper, public TOsPrimitiv
             return ret;
         }
 
+        std::string systemUuid() const
+        {
+            std::string ret{UNKNOWN_VALUE};
+            const auto rawData{UtilsWrapperMac::exec("system_profiler SPHardwareDataType | grep 'Hardware UUID'")};
+
+            if (!rawData.empty())
+                ret = Utils::toLowerCase(Utils::trim(rawData.substr(rawData.find(":")), " :\t\r\n"));
+
+            return ret;
+        }
+
         std::string cpuName() const
         {
             size_t len{0};

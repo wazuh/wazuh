@@ -11,6 +11,8 @@
 
 #include "sysInfoHardwareLinux_test.h"
 #include "hardware/cpuInfoLinux.h"
+#include "hardware/dmiInfoLinux.h"
+#include <cstdio>
 
 void SysInfoHardwareLinuxTest::SetUp() {};
 
@@ -129,4 +131,27 @@ TEST_F(SysInfoHardwareLinuxTest, cpuNameSkipsEmptyModelName)
 TEST_F(SysInfoHardwareLinuxTest, cpuNameUnknown)
 {
     EXPECT_EQ(UNKNOWN_VALUE, CpuInfoLinux::cpuName({}));
+}
+
+static std::string readDmiValue(const std::string& content)
+{
+    const std::string path{"dmi_value_test"};
+    std::ofstream{path, std::ios::binary} << content;
+    const auto value{DmiInfoLinux::readValue(path)};
+    std::remove(path.c_str());
+    return value;
+}
+
+TEST_F(SysInfoHardwareLinuxTest, dmiValueKeepsInnerSpaces)
+{
+    EXPECT_EQ("VMware-56 4d 1a 2b", readDmiValue("VMware-56 4d 1a 2b\n"));
+    EXPECT_EQ("ABC1234", readDmiValue("  ABC1234 \n"));
+}
+
+TEST_F(SysInfoHardwareLinuxTest, dmiValueNotAvailable)
+{
+    EXPECT_EQ(UNKNOWN_VALUE, readDmiValue(""));
+    EXPECT_EQ(UNKNOWN_VALUE, readDmiValue("\n"));
+    EXPECT_EQ(UNKNOWN_VALUE, readDmiValue("   \n"));
+    EXPECT_EQ(UNKNOWN_VALUE, DmiInfoLinux::readValue("dmi_value_missing"));
 }

@@ -21,6 +21,7 @@
 #include "cmdHelper.h"
 #include "osinfo/sysOsParsers.h"
 #include "hardware/cpuInfoLinux.h"
+#include "hardware/dmiInfoLinux.h"
 #include "sysInfo.hpp"
 #include "procpsWrapperLinux.hpp"
 #include "processes/processArgs.h"
@@ -250,6 +251,8 @@ nlohmann::json SysInfo::getHardware() const
 {
     nlohmann::json hardware;
     hardware["serial_number"] = getSerialNumber();
+    hardware["system_serial_number"] = DmiInfoLinux::readValue(WM_SYS_PRODUCT_SERIAL);
+    hardware["system_uuid"] = DmiInfoLinux::readValue(WM_SYS_PRODUCT_UUID);
     hardware["cpu_name"] = getCpuName();
     hardware["cpu_cores"] = getCpuCores();
     hardware["cpu_speed"] = double(getCpuMHz());

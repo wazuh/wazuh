@@ -22,6 +22,7 @@ class IOSHardwareWrapper
         // LCOV_EXCL_STOP
 
         virtual std::string boardSerial() const = 0;
+        virtual std::string systemUuid() const = 0;
         virtual std::string cpuName() const = 0;
         virtual int cpuCores() const = 0;
         virtual double cpuMhz() = 0;

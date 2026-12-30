@@ -126,6 +126,8 @@ def populate_syscollector_db():
                 memory_total INTEGER,
                 memory_free INTEGER,
                 memory_used INTEGER,
+                system_serial_number TEXT,
+                system_uuid TEXT,
                 checksum TEXT,
                 version INTEGER NOT NULL DEFAULT 1, db_status_field_dm INTEGER DEFAULT 1,
                 PRIMARY KEY (serial_number)) WITHOUT ROWID;
@@ -333,8 +335,8 @@ def populate_syscollector_db():
         ''')
 
         cursor.execute('''
-            INSERT OR IGNORE INTO dbsync_hwinfo (serial_number, cpu_name, cpu_cores, cpu_speed, memory_total, memory_free, memory_used, checksum)
-            VALUES ('TEST123456', 'Intel Core i7', 8, 3.6, 16384, 8192, 8192, 'hw_checksum_1')
+            INSERT OR IGNORE INTO dbsync_hwinfo (serial_number, cpu_name, cpu_cores, cpu_speed, memory_total, memory_free, memory_used, system_serial_number, system_uuid, checksum)
+            VALUES ('TEST123456', 'Intel Core i7', 8, 3.6, 16384, 8192, 8192, 'SYS123456', '4c4c4544-0042-4310-8031-c4c04f313233', 'hw_checksum_1')
         ''')
 
         cursor.execute('''

@@ -23,6 +23,8 @@
 #include <system_error>
 #include <winsock2.h>
 #include <windows.h>
+#include <algorithm>
+#include <cstddef>
 #include <time.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -52,7 +54,12 @@ constexpr auto WINDOWS_UNIX_EPOCH_DIFF_SECONDS
     11644473600ULL
 };
 
-constexpr int BASEBOARD_INFORMATION_TYPE
+constexpr BYTE SYSTEM_INFORMATION_TYPE
+{
+    1
+};
+
+constexpr BYTE BASEBOARD_INFORMATION_TYPE
 {
     2
 };
@@ -310,73 +317,104 @@ namespace Utils
     }
 
     /* Reference: https://www.dmtf.org/sites/default/files/standards/documents/DSP0134_2.6.0.pdf */
-    static std::string getSerialNumberFromSmbios(const BYTE* rawData, const DWORD rawDataSize)
+    // Offset of the first structure of the given type, or rawDataSize if there is none.
+    static DWORD findSmbiosStructure(const BYTE* rawData, const DWORD rawDataSize, const BYTE type, const BYTE minLength)
     {
-        std::string serialNumber;
         DWORD offset{0};
 
-        if (nullptr != rawData)
+        while (nullptr != rawData && rawDataSize - offset > sizeof(SMBIOSStructureHeader))
         {
-            std::unique_ptr<BYTE[]> tmpBuffer { std::make_unique<BYTE[]>(rawDataSize + 1) };
-            memcpy(tmpBuffer.get(), rawData, rawDataSize);
+            const BYTE length{rawData[offset + offsetof(SMBIOSStructureHeader, FormattedAreaLength)]};
 
-            while (offset < rawDataSize && serialNumber.empty())
+            if (length >= rawDataSize - offset)
             {
-                if (offset + sizeof(SMBIOSStructureHeader) >= rawDataSize)
+                break;
+            }
+
+            if (type == rawData[offset] && length >= minLength)
+            {
+                return offset;
+            }
+
+            offset += length;
+
+            // Search for the end of the unformatted structure (\0\0)
+            while (offset + 1 < rawDataSize && (rawData[offset] || rawData[offset + 1]))
+            {
+                ++offset;
+            }
+
+            offset = std::min<DWORD>(offset + 2, rawDataSize);
+        }
+
+        return rawDataSize;
+    }
+
+    // The baseboard (type 2) and the system (type 1) structures hold the serial number at the same offset.
+    static std::string getSerialNumberFromSmbios(const BYTE* rawData, const DWORD rawDataSize, const BYTE type = BASEBOARD_INFORMATION_TYPE)
+    {
+        const auto structure{findSmbiosStructure(rawData, rawDataSize, type, sizeof(SMBIOSBaseboardInfoStructure))};
+
+        if (structure < rawDataSize)
+        {
+            auto offset{structure + rawData[structure + offsetof(SMBIOSStructureHeader, FormattedAreaLength)]};
+
+            // String references start at 1, 0 means that there is no string.
+            for (auto reference{rawData[structure + offsetof(SMBIOSBaseboardInfoStructure, SerialNumber)]}; reference > 0 && offset < rawDataSize; --reference)
+            {
+                const auto value{reinterpret_cast<const char*>(rawData + offset)};
+                const auto length{strnlen(value, rawDataSize - offset)};
+
+                if (0 == length)
                 {
                     break;
                 }
 
-                SMBIOSStructureHeader header{};
-                memcpy(&header, tmpBuffer.get() + offset, sizeof(SMBIOSStructureHeader));
-
-                if (offset + header.FormattedAreaLength >= rawDataSize || offset + sizeof(SMBIOSBaseboardInfoStructure) >= rawDataSize)
+                if (1 == reference)
                 {
-                    break;
+                    return std::string(value, length);
                 }
 
-                if (BASEBOARD_INFORMATION_TYPE == header.Type)
-                {
-                    SMBIOSBaseboardInfoStructure info{};
-                    memcpy(&info, tmpBuffer.get() + offset, sizeof(SMBIOSBaseboardInfoStructure));
-                    offset += info.FormattedAreaLength;
-
-                    for (BYTE i = 1; i < info.SerialNumber; ++i)
-                    {
-                        const char* tmp{reinterpret_cast<const char*>(tmpBuffer.get() + offset)};
-
-                        if (offset < rawDataSize)
-                        {
-                            const auto len{ nullptr != tmp ? strlen(tmp) : 0 };
-                            offset += len + sizeof(char);
-                        }
-                    }
-
-                    if (offset < rawDataSize)
-                    {
-                        serialNumber = reinterpret_cast<const char*>(tmpBuffer.get() + offset);
-                    }
-                }
-                else
-                {
-                    offset += header.FormattedAreaLength;
-
-                    // Search for the end of the unformatted structure (\0\0)
-                    while (offset + 1 < rawDataSize)
-                    {
-                        if (!(*(tmpBuffer.get() + offset)) && !(*(tmpBuffer.get() + offset + 1)))
-                        {
-                            offset += 2;
-                            break;
-                        }
-
-                        offset++;
-                    }
-                }
+                offset += length + 1;
             }
         }
 
-        return serialNumber;
+        return "";
+    }
+
+    // Empty when the firmware does not set it (all bits to 0 or to 1).
+    static std::string getSystemUuidFromSmbios(const BYTE* rawData, const DWORD rawDataSize)
+    {
+        constexpr auto UUID_OFFSET{8};
+        constexpr auto UUID_SIZE{16};
+        const auto structure{findSmbiosStructure(rawData, rawDataSize, SYSTEM_INFORMATION_TYPE, UUID_OFFSET + UUID_SIZE)};
+
+        if (structure >= rawDataSize)
+        {
+            return "";
+        }
+
+        const auto uuid{rawData + structure + UUID_OFFSET};
+        const auto isByte{[uuid](const BYTE value) { return std::all_of(uuid, uuid + UUID_SIZE, [value](const BYTE byte) { return byte == value; }); }};
+
+        if (isByte(0x00) || isByte(0xFF))
+        {
+            return "";
+        }
+
+        // Little-endian for every SMBIOS version, to match Win32_ComputerSystemProduct.UUID.
+        constexpr BYTE BYTE_ORDER_WMI[] {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+        std::string ret;
+
+        for (auto i = 0; i < UUID_SIZE; ++i)
+        {
+            char hex[3]{};
+            snprintf(hex, sizeof(hex), "%02x", uuid[BYTE_ORDER_WMI[i]]);
+            ret += (4 == i || 6 == i || 8 == i || 10 == i) ? "-" : "";
+            ret += hex;
+        }
+
+        return ret;
     }
 
     static std::string buildTimestamp(const ULONGLONG time)

@@ -450,3 +450,29 @@ TEST_F(SysInfoHardwareWrapperMacTest, Test_BoardSerial_Failed_UnknowValue)
     EXPECT_NO_THROW(ret = wrapper->boardSerial());
     EXPECT_STREQ(ret.c_str(), UNKNOWN_VALUE);
 }
+
+TEST_F(SysInfoHardwareWrapperMacTest, Test_SystemUuid_Succeed)
+{
+    auto utils_mock { std::make_shared<UtilsMock>() };
+    gs_utils_mock = utils_mock.get();
+
+    auto wrapper { std::make_shared<OSHardwareWrapperMac<OsPrimitivesMacMock>>() };
+    EXPECT_CALL(*utils_mock, exec(_, _)).Times(1).WillOnce(Return("      Hardware UUID: 4C4C4544-0042-4310-8031-C4C04F313233\n"));
+
+    std::string ret;
+    EXPECT_NO_THROW(ret = wrapper->systemUuid());
+    EXPECT_STREQ(ret.c_str(), "4c4c4544-0042-4310-8031-c4c04f313233");
+}
+
+TEST_F(SysInfoHardwareWrapperMacTest, Test_SystemUuid_Failed_UnknowValue)
+{
+    auto utils_mock { std::make_shared<UtilsMock>() };
+    gs_utils_mock = utils_mock.get();
+
+    auto wrapper { std::make_shared<OSHardwareWrapperMac<OsPrimitivesMacMock>>() };
+    EXPECT_CALL(*utils_mock, exec(_, _)).Times(1).WillOnce(Return(""));
+
+    std::string ret;
+    EXPECT_NO_THROW(ret = wrapper->systemUuid());
+    EXPECT_STREQ(ret.c_str(), UNKNOWN_VALUE);
+}
