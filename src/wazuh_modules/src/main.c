@@ -133,6 +133,12 @@ int main(int argc, char **argv)
     os_free(start_cwd);
 #endif
 
+#ifdef CLIENT
+    if (test_config) {
+        w_logging_config_test(WAZUHCONF);
+    }
+#endif
+
     // Get default debug level
 
     if (wm_debug == 0) {

@@ -422,6 +422,19 @@ bool w_agent_validate_ssl_ca(const agent *cfg)
     return true;
 }
 
+bool w_agent_validate_ssl_client_pair(const agent *cfg)
+{
+    const bool has_certificate = cfg->ssl.certificate != NULL && *cfg->ssl.certificate != '\0';
+    const bool has_key = cfg->ssl.key != NULL && *cfg->ssl.key != '\0';
+
+    if (has_certificate != has_key) {
+        merror(AG_SSL_CLIENT_PAIR, has_certificate ? "certificate" : "key");
+        return false;
+    }
+
+    return true;
+}
+
 /* An agent whose anchor is missing or unreadable, with no <verification_mode> of its own and no
  * marker saying it ever held one, resolves to 'none' exactly like a stock install that was never
  * given trust material, and it starts and connects without checking the manager. The transport's

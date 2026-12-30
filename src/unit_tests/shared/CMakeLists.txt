@@ -495,6 +495,12 @@ list(APPEND shared_tests_names "test_debug_op")
 list(APPEND shared_tests_flags " ")
 endif()
 
+if(${TARGET} STREQUAL "agent")
+# No debug_op wrappers: it reads back what the real logger writes.
+list(APPEND shared_tests_names "test_logging_config_test")
+list(APPEND shared_tests_flags " ")
+endif()
+
 if(NOT ${TARGET} STREQUAL "winagent")
 list(APPEND shared_tests_names "test_log_rotate")
 list(APPEND shared_tests_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,time -Wl,--wrap,IsDir -Wl,--wrap,IsFile -Wl,--wrap,FileSize \
@@ -530,6 +536,11 @@ foreach(counter RANGE ${count})
     # Same for test_agent_op: the agent library resolves WAZUHCONF and WAZUHCONFIG
     # with CLIENT, so the test must expect the agent's paths too.
     if("${test_name}" STREQUAL "test_agent_op" AND NOT ${TARGET} STREQUAL "manager")
+        target_compile_definitions(${test_name} PRIVATE CLIENT)
+    endif()
+
+    # w_logging_config_test() is only declared with CLIENT.
+    if("${test_name}" STREQUAL "test_logging_config_test")
         target_compile_definitions(${test_name} PRIVATE CLIENT)
     endif()
 

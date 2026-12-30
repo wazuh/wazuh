@@ -479,6 +479,10 @@ bool __wrap_w_agent_validate_ssl_ca(__attribute__((unused)) const agent *cfg) {
     return mock_type(bool);
 }
 
+bool __wrap_w_agent_validate_ssl_client_pair(__attribute__((unused)) const agent *cfg) {
+    return mock_type(bool);
+}
+
 int __wrap_ExecdConfig(const char *cfgfile) {
     check_expected(cfgfile);
     return mock_type(int);
@@ -494,7 +498,7 @@ int __wrap_LogCollectorConfig(const char *cfgfile) {
 }
 
 /* The steps in the order config_readers_accept() runs them; each one passes until `failing`. */
-enum reader_step { FILE_PRESENT, CLIENT_CONF, MANAGER_ADDRESS, IPV6_LINK_LOCAL, SSL_CA, EXECD_CONF, LOGCOLLECTOR_CONF, WM_CONF, NO_FAILURE };
+enum reader_step { FILE_PRESENT, CLIENT_CONF, MANAGER_ADDRESS, IPV6_LINK_LOCAL, SSL_CA, SSL_CLIENT_PAIR, EXECD_CONF, LOGCOLLECTOR_CONF, WM_CONF, NO_FAILURE };
 
 static void expect_readers(enum reader_step failing) {
     expect_string(__wrap_File_DateofChange, file, "ossec.conf");
@@ -516,6 +520,9 @@ static void expect_readers(enum reader_step failing) {
         will_return(__wrap_w_agent_validate_ssl_ca, failing != SSL_CA);
     }
     if (failing > SSL_CA) {
+        will_return(__wrap_w_agent_validate_ssl_client_pair, failing != SSL_CLIENT_PAIR);
+    }
+    if (failing > SSL_CLIENT_PAIR) {
         expect_string(__wrap_ExecdConfig, cfgfile, "ossec.conf");
         will_return(__wrap_ExecdConfig, failing == EXECD_CONF ? -1 : 0);
     }

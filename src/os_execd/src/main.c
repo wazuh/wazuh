@@ -100,6 +100,10 @@ int main(int argc, char **argv)
         }
     }
 
+    if (test_config) {
+        w_logging_config_test(cfg);
+    }
+
     if (debug_level == 0) {
         /* Get debug level */
         debug_level = getDefine_Int("execd", "debug", 0, 2);

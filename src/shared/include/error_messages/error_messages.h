@@ -305,6 +305,7 @@
                                    "to 'none', so the start is refused. Restore the anchor, reinstall " \
                                    "it with 'wazuh-agent-auth --certs-only', or set " \
                                    "<ssl><verification_mode> explicitly to say what was intended."
+#define AG_SSL_CLIENT_PAIR         "(4130): <ssl><certificate> and <ssl><key> must be set together: only <%s> is set."
 #ifndef WIN32
 #define AG_NOT_ENROLLED            "(4128): This agent is not enrolled yet. Enroll it as root before " \
                                    "starting it: echo '<TOKEN>' | %s/bin/wazuh-agent-auth"

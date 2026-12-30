@@ -22,7 +22,7 @@ Format of the daemon log.
 | Values | `plain`, `json`, or both | `plain`, `json`, or both |
 | Default | `plain` | `plain` (also when the element is missing or empty) |
 | How to give both | `plain,json` (comma-separated, tokens trimmed), or one `<log_format>` element per format | `plain,json` only: an agent reads the first `<log_format>` element and ignores any other |
-| Invalid value | The configuration is rejected: `(1244): Invalid configuration at '/logging/log_format/<n>': …` (keyword `enum`), and `wazuh-manager-control start` refuses to start anything | `(1235): Invalid value for element 'log_format': <value>.` and the daemon exits |
+| Invalid value | The configuration is rejected: `(1244): Invalid configuration at '/logging/log_format/<n>': …` (keyword `enum`), and `wazuh-manager-control start` refuses to start anything | `(1235): Invalid value for element 'log_format': <value>.` and the daemon exits. The `-t` option of every agent daemon reports it too |
 
 On the manager the option is a list (schema: `minItems` 1, `maxItems` 2, unique items), so an empty
 element or a repeated format (`plain,plain`) is rejected as well. Its generated entry is in the
@@ -159,6 +159,11 @@ option `wazuh_modules.manager_task_log_compress=0` they stay plain `.log` and `.
   configuration available it falls back to `plain`. The engine has no such hook: it reads the same
   setting through `base::managerConfig::logFormat()` at start-up and writes with its own sink
   (`src/engine/source/base/src/managerLogSink.cpp`). On an agent it reads `ossec.conf` directly.
+- **Configuration test (`-t`) on an agent:** everything is printed on the terminal. The log files are only
+  written when there is an error: they then get the errors and the warnings. `wazuh-control start` runs
+  `-t` for each daemon before starting any, so when the test logs no error each warning is logged once, by
+  the start. With `-c <file>`, nothing found in that file is written to the log files. `wazuh-modulesd` has no
+  `-c` option on an agent.
 - **Default file:** the installer writes the block from `etc/templates/config/generic/logging.template`
   (`plain`).
 

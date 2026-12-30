@@ -51,6 +51,10 @@ void w_agent_resolve_ssl_posture(agent *cfg);
  * Returns false when the agent must not start. */
 bool w_agent_validate_ssl_ca(const agent *cfg);
 
+/* Check that <ssl><certificate> and <ssl><key> are both set or both unset; empty counts as unset.
+ * Returns false when the agent must not start: every connection would be refused. */
+bool w_agent_validate_ssl_client_pair(const agent *cfg);
+
 /* Warn, naming the anchor, when verification was left unset and resolved to 'none' because no
  * trust anchor is readable. Call it once the enrollment-token bootstrap has had its chance to
  * install the anchor, so a first boot that is about to get one is not warned about it. */

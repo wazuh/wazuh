@@ -264,6 +264,10 @@ int main(int argc, char **argv)
         exit(0);
     }
 
+    if (test_config) {
+        w_logging_config_test(cfg);
+    }
+
     agt = (agent *)calloc(1, sizeof(agent));
     if (!agt) {
         merror_exit(MEM_ERROR, errno, strerror(errno));
@@ -310,7 +314,7 @@ int main(int argc, char **argv)
      * (which polls for this process's PID file before starting syscheckd/logcollector/modulesd)
      * halts the whole start instead of launching the other daemons around a transport that will
      * never come up. */
-    if (!w_agent_validate_ssl_ca(agt)) {
+    if (!w_agent_validate_ssl_ca(agt) || !w_agent_validate_ssl_client_pair(agt)) {
         mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
     }
 

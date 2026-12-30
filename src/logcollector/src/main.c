@@ -104,6 +104,10 @@ int main(int argc, char **argv)
 
     }
 
+    if (test_config) {
+        w_logging_config_test(cfg);
+    }
+
     /* Check if the group given is valid */
     gid = Privsep_GetGroup(group);
     if (gid == (gid_t) - 1) {

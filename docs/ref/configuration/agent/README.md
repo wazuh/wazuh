@@ -95,9 +95,8 @@ Two limits apply to every daemon, and they have different owners:
 When the hard limit is below the option, the daemon runs with the hard limit and logs a warning
 naming both values, for example
 `File descriptor limit is 4096, below the 8192 requested by 'wazuh_modules.rlimit_nofile'. Raise the limit the process is started with (LimitNOFILE, ulimit -n, container ulimits) to go higher.`
-For `wazuh_modules.rlimit_nofile` the line is emitted twice per start, because `wazuh-control start`
-runs `wazuh-modulesd -t` first and modulesd raises its limit before that check;
-`wazuh-logcollector` raises its limit only after its `-t` exit, so it logs the line once. An option
+The line is logged once per start. For `wazuh_modules.rlimit_nofile` it is also printed on the terminal by
+the `wazuh-modulesd -t` that `wazuh-control start` runs first. An option
 above the hard limit never fails and never logs an error.
 
 To go higher than the ceiling the unit declares, use a systemd drop-in rather than editing the
