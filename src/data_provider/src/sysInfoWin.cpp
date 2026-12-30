@@ -521,6 +521,28 @@ static void getPackagesFromReg(const HKEY key, const std::string& subKey, std::f
     }
 }
 
+static void getDotNetFrameworkPackages(std::function<void(nlohmann::json&)> returnCallback)
+{
+    for (const auto& framework : PackageWindowsHelper::getDotNetFrameworks(HKEY_LOCAL_MACHINE))
+    {
+        nlohmann::json packageJson;
+        packageJson["name"]         = framework.name;
+        packageJson["description"]  = UNKNOWN_VALUE;
+        packageJson["version"]      = framework.version;
+        packageJson["groups"]       = UNKNOWN_VALUE;
+        packageJson["priority"]     = UNKNOWN_VALUE;
+        packageJson["size"]         = 0;
+        packageJson["vendor"]       = "Microsoft Corporation";
+        packageJson["source"]       = UNKNOWN_VALUE;
+        packageJson["install_time"] = framework.installTime.empty() ? UNKNOWN_VALUE : framework.installTime;
+        packageJson["location"]     = framework.location.empty() ? UNKNOWN_VALUE : framework.location;
+        packageJson["architecture"] = UNKNOWN_VALUE;
+        packageJson["format"]       = "win";
+
+        returnCallback(packageJson);
+    }
+}
+
 static void getStorePackages(const HKEY key, const std::string& user, std::function<void(nlohmann::json&)> returnCallback)
 {
     std::set<std::string> cacheReg;
@@ -1014,6 +1036,7 @@ void SysInfo::getPackages(std::function<void(nlohmann::json&)> callback) const
 
     getPackagesFromReg(HKEY_LOCAL_MACHINE, UNINSTALL_REGISTRY, fillList, KEY_WOW64_64KEY);
     getPackagesFromReg(HKEY_LOCAL_MACHINE, UNINSTALL_REGISTRY, fillList, KEY_WOW64_32KEY);
+    getDotNetFrameworkPackages(fillList);
 
     for (const auto& user : Utils::Registry {HKEY_USERS, "", KEY_READ | KEY_ENUMERATE_SUB_KEYS}.enumerate())
     {
