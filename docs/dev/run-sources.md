@@ -378,6 +378,8 @@ module blocks such as `<sca>`, `<agent-info>` and the wodles are checked by `waz
 /var/ossec/bin/wazuh-modulesd -t
 ```
 
+Everything is printed. `ossec.log` is only written when there is an error, and then gets the warnings too.
+
 ### Agent Not Connecting to Server
 
 1. Verify network connectivity to the manager's agent listener (HTTPS, port 1517 by default):

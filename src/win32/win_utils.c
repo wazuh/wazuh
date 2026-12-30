@@ -340,7 +340,7 @@ STATIC bool config_readers_accept(const char *cfg)
         return false;
     }
 
-    if (!w_agent_validate_ssl_ca(agt)) {
+    if (!w_agent_validate_ssl_ca(agt) || !w_agent_validate_ssl_client_pair(agt)) {
         merror(CONFIG_ERROR, cfg);
         return false;
     }
@@ -453,7 +453,7 @@ int local_start()
 
     /* Checked here, before any module thread is created, instead of failing much later
      * inside w_https_client_start(). */
-    if (!w_agent_validate_ssl_ca(agt)) {
+    if (!w_agent_validate_ssl_ca(agt) || !w_agent_validate_ssl_client_pair(agt)) {
         mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
     }
 

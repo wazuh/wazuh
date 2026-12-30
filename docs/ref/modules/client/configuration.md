@@ -103,7 +103,7 @@ Path to an optional client (mTLS) certificate the agent presents to the manager.
 
 - **Default value:** None (no client certificate presented)
 - **Allowed values:** Path to a PEM-encoded certificate file, readable by the agent
-- **Note:** Must be set together with `<key>`; setting only one of the two is rejected.
+- **Note:** Must be set together with `<key>`. With only one of the two, the agent does not start and `wazuh-agentd -t` fails: both log `(4130)`.
 
 #### key
 
@@ -111,7 +111,7 @@ Path to the private key matching `<certificate>`.
 
 - **Default value:** None
 - **Allowed values:** Path to a PEM-encoded private key file, readable by the agent
-- **Note:** Must be set together with `<certificate>`; setting only one of the two is rejected.
+- **Note:** Must be set together with `<certificate>`. With only one of the two, the agent does not start and `wazuh-agentd -t` fails: both log `(4130)`.
 
 #### certificate_authorities
 

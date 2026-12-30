@@ -108,6 +108,20 @@ void w_logging_init();
  */
 void w_logging_stderr_only(void);
 
+#ifdef CLIENT
+/**
+ * @brief Set up the log for a configuration test (-t) and check <logging><log_format>.
+ *
+ * Exits with an error when the format is not valid, as the start does. A test that logs no error writes to
+ * stderr only: the start logs its warnings again. From the first error on, the log files get everything, with
+ * the warnings before it: they may be what explains it, and wazuh-control does not start the agent. When
+ * @p cfg is not the agent's own configuration, nothing is written to the log files.
+ *
+ * @param cfg Configuration file under test.
+ */
+void w_logging_config_test(const char *cfg);
+#endif
+
 /* Function to read the logging format configuration */
 void os_logging_config();
 cJSON *getLoggingConfig(void);

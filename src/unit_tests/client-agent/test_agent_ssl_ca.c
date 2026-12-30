@@ -1045,6 +1045,40 @@ static void test_warn_inferred_none_with_a_pending_delivered_ca_is_silent(void *
     w_agent_warn_unverified_without_anchor(&cfg);
 }
 
+/* --- the client certificate and its key --- */
+
+static void test_client_pair_both_or_none_is_valid(void **state)
+{
+    (void)state;
+    agent cfg = make_config(AGENT_VERIFY_NONE, NULL);
+
+    assert_true(w_agent_validate_ssl_client_pair(&cfg));
+
+    cfg.ssl.certificate = "";
+    assert_true(w_agent_validate_ssl_client_pair(&cfg));
+
+    cfg.ssl.certificate = "etc/agent.pem";
+    cfg.ssl.key = "etc/agent.key";
+    assert_true(w_agent_validate_ssl_client_pair(&cfg));
+}
+
+static void test_client_pair_half_set_is_refused(void **state)
+{
+    (void)state;
+    agent cfg = make_config(AGENT_VERIFY_NONE, NULL);
+
+    cfg.ssl.certificate = "etc/agent.pem";
+    expect_string(__wrap__merror, formatted_msg,
+                  "(4130): <ssl><certificate> and <ssl><key> must be set together: only <certificate> is set.");
+    assert_false(w_agent_validate_ssl_client_pair(&cfg));
+
+    cfg.ssl.certificate = "";
+    cfg.ssl.key = "etc/agent.key";
+    expect_string(__wrap__merror, formatted_msg,
+                  "(4130): <ssl><certificate> and <ssl><key> must be set together: only <key> is set.");
+    assert_false(w_agent_validate_ssl_client_pair(&cfg));
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -1110,6 +1144,8 @@ int main(void)
         cmocka_unit_test(test_warn_verifying_mode_is_silent),
         cmocka_unit_test(test_warn_inferred_none_with_anchor_is_silent),
         cmocka_unit_test(test_warn_inferred_none_with_a_pending_delivered_ca_is_silent),
+        cmocka_unit_test(test_client_pair_both_or_none_is_valid),
+        cmocka_unit_test(test_client_pair_half_set_is_refused),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

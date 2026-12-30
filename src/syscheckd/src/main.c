@@ -247,6 +247,10 @@ int main(int argc, char **argv)
         merror_exit(CHDIR_ERROR, home_path, errno, strerror(errno));
     }
 
+    if (test_config) {
+        w_logging_config_test(cfg);
+    }
+
     mdebug1(WAZUH_HOMEDIR, home_path);
     os_free(home_path);
 

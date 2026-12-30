@@ -19,7 +19,21 @@
 static int dbg_flag = 0;
 static int daemon_flag = 0;
 static int stderr_only = 0;
+static int config_test = 0;
 static int pid;
+
+/* Warnings of a configuration test, kept until an error shows that the test failed. */
+typedef struct held_warning {
+    char *tag;
+    char *file;
+    char *func;
+    char *text;
+    int line;
+    bool plain_only;
+    struct held_warning *next;
+} held_warning;
+
+static held_warning *held_warnings = NULL;
 
 static struct{
   unsigned int log_plain:1;
@@ -188,6 +202,77 @@ static void write_plain_message(FILE * fp, const char * msg, va_list args) {
     free(text);
 }
 
+static void free_held_warning(held_warning * held) {
+    free(held->tag);
+    free(held->file);
+    free(held->func);
+    free(held->text);
+    free(held);
+}
+
+/* Not the os_ variants: they log when they fail. A warning that cannot be kept was already printed. */
+static void hold_warning(const char *tag, const char * file, int line, const char * func, const char *msg, bool plain_only, va_list args) {
+    held_warning ** last = &held_warnings;
+    held_warning * held = calloc(1, sizeof(held_warning));
+    va_list args_len;
+    int len;
+
+    if (!held) {
+        return;
+    }
+
+    va_copy(args_len, args);
+    len = vsnprintf(NULL, 0, msg, args_len);
+    va_end(args_len);
+
+    held->tag = strdup(tag);
+    held->file = strdup(file);
+    held->func = strdup(func);
+    held->text = len < 0 ? NULL : malloc((size_t)len + 1);
+    held->line = line;
+    held->plain_only = plain_only;
+
+    if (!held->tag || !held->file || !held->func || !held->text) {
+        free_held_warning(held);
+        return;
+    }
+
+    (void)vsnprintf(held->text, (size_t)len + 1, msg, args);
+
+    while (*last) {
+        last = &(*last)->next;
+    }
+    *last = held;
+}
+
+static void log_held_warning(const held_warning * held, const char * msg, ...) __attribute__((format(printf, 2, 3))) __attribute__((nonnull));
+static void log_held_warning(const held_warning * held, const char * msg, ...) {
+    va_list args;
+
+    va_start(args, msg);
+    _log_function(LOGLEVEL_WARNING, held->tag, held->file, held->line, held->func, msg, held->plain_only, args);
+    va_end(args);
+}
+
+/* The configuration test failed: from now on everything goes to the log files, starting with the warnings
+ * kept so far. They are already on stderr, so they are not printed again. */
+static void end_config_test(void) {
+    const int daemon = daemon_flag;
+
+    config_test = 0;
+    daemon_flag = 1;
+
+    while (held_warnings) {
+        held_warning * held = held_warnings;
+
+        held_warnings = held->next;
+        log_held_warning(held, "%s", held->text);
+        free_held_warning(held);
+    }
+
+    daemon_flag = daemon;
+}
+
 static void _log_function(int level, const char *tag, const char * file, int line, const char * func, const char *msg, bool plain_only, va_list args)
 {
     va_list args2; /* For the stderr print */
@@ -221,16 +306,23 @@ static void _log_function(int level, const char *tag, const char * file, int lin
     va_copy(args3, args);
 
     /* A command-line tool that reports to its caller: nothing is read from the configuration and
-       nothing is written to the log files. */
-    if (stderr_only) {
+       nothing is written to the log files. In a configuration test, nothing is until an error. */
+    if (stderr_only || (config_test && level < LOGLEVEL_ERROR)) {
         if (filename = strrchr(file, '/'), filename) {
             file = filename + 1;
         }
         print_stderr_msg(timestamp, tag, file, line, func, strlevel[level], msg, true, args2);
+        if (!stderr_only && level == LOGLEVEL_WARNING) {
+            hold_warning(tag, file, line, func, msg, plain_only, args);
+        }
         free(timestamp);
         va_end(args2);
         va_end(args3);
         return;
+    }
+
+    if (config_test) {
+        end_config_test();
     }
 
     if (!flags.initialized) {
@@ -408,7 +500,7 @@ void os_logging_config(){
   cJSON_Delete(logging);
 }
 #else
-void os_logging_config(){
+static void read_logging_config(const char * cfg){
   OS_XML xml;
   const char * xmlf[] = {WAZUHCONFIG, "logging", "log_format", NULL};
   char * logformat;
@@ -417,11 +509,11 @@ void os_logging_config(){
 
   pid = (int)getpid();
 
-  if (OS_ReadXML(WAZUHCONF, &xml) < 0){
+  if (OS_ReadXML(cfg, &xml) < 0){
     flags.log_plain = 1;
     flags.log_json = 0;
     OS_ClearXML(&xml);
-    mlerror_exit(LOGLEVEL_ERROR, XML_ERROR, WAZUHCONF, xml.err, xml.err_line);
+    mlerror_exit(LOGLEVEL_ERROR, XML_ERROR, cfg, xml.err, xml.err_line);
   }
 
   logformat = OS_GetOneContentforElement(&xml, xmlf);
@@ -461,6 +553,21 @@ void os_logging_config(){
     free(logformat);
     OS_ClearXML(&xml);
   }
+}
+
+void os_logging_config(){
+  read_logging_config(WAZUHCONF);
+}
+
+void w_logging_config_test(const char *cfg){
+  if (strcmp(cfg, WAZUHCONF) != 0) {
+    stderr_only = 1;
+    read_logging_config(cfg);
+    return;
+  }
+
+  config_test = 1;
+  w_logging_init();
 }
 #endif /* CLIENT */
 

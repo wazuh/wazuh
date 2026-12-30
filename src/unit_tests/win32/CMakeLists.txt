@@ -49,6 +49,7 @@ list(APPEND win32_flags "-Wl,--wrap,cJSON_GetObjectItem -Wl,--wrap,cJSON_GetArra
                         -Wl,--wrap,wm_config -Wl,--wrap,wm_check \
                         -Wl,--wrap,File_DateofChange -Wl,--wrap,ClientConf -Wl,--wrap,w_agent_validate_manager_address \
                         -Wl,--wrap,Validate_IPv6_Link_Local_Interface -Wl,--wrap,w_agent_validate_ssl_ca \
+                        -Wl,--wrap,w_agent_validate_ssl_client_pair \
                         -Wl,--wrap,ExecdConfig -Wl,--wrap,w_msg_hash_queues_init -Wl,--wrap,LogCollectorConfig \
                         -Wl,--wrap,OS_ReadXML -Wl,--wrap,OS_ClearXML -Wl,--wrap,w_get_attr_val_by_name \
                         -Wl,--wrap,_plain_merror \
