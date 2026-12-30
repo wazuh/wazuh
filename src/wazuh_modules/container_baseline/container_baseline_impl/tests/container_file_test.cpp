@@ -116,12 +116,78 @@ TEST_F(ContainerFileTest, FailingToReadIsNotAbsence)
 
     const FileState state = read("/etc/passwd");
     ReadProblems problems;
-    const auto users = ScanContainerUsers(m_root, problems);
+    auto users = ScanContainerUsers(m_root, problems);
+    ReadProblems shadowProblems;
+    ReadPasswordFields(m_root, users, shadowProblems);
 
     ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &saved));
     EXPECT_EQ(state, FileState::Error);
     EXPECT_TRUE(problems.failed);
+    EXPECT_TRUE(shadowProblems.failed);
     EXPECT_TRUE(users.empty());
+}
+
+TEST_F(ContainerFileTest, PasswordFieldsAreJoinedByNameAndTheLastEntryCounts)
+{
+    write("/etc/passwd", "root:x:0:0::/:/bin/sh\nweb:x:5:5::/:/bin/sh\nnoentry:x:6:6::/:/bin/sh\n");
+    write("/etc/shadow", "web:!:20000:0:99999:7:::\nother:$6$a$b:20000::::::\nroot::20000:0:99999:7:::\nweb:$y$j9T$a$b:20000:0:99999:7:::\n");
+
+    ReadProblems problems;
+    auto users = ScanContainerUsers(m_root, problems);
+    ASSERT_EQ(users.size(), 3u);
+    EXPECT_EQ(users[1].password.status, "") << "FIM reads only the names";
+
+    ReadPasswordFields(m_root, users, problems);
+    EXPECT_EQ(users[0].password.status, "empty");
+    EXPECT_EQ(users[1].password.status, "active");
+    EXPECT_EQ(users[1].password.hash_algorithm, "y");
+    EXPECT_EQ(users[2].password.status, "");
+    EXPECT_FALSE(problems.failed);
+    EXPECT_FALSE(problems.refused);
+}
+
+TEST_F(ContainerFileTest, AnUnreadableShadowFileLeavesOutTheAccounts)
+{
+    write("/etc/passwd", "root:x:0:0::/:/bin/sh\n");
+    write("/etc/group", "root:x:0:\n");
+    write("/etc/shadow", "root:*:20000:0:99999:7:::\n");
+    std::vector<UserBaselineRow> users;
+    std::vector<GroupBaselineRow> groups;
+
+    ReadProblems problems;
+    ScanContainerAccounts(m_root, users, groups, problems);
+    EXPECT_FALSE(problems.failed);
+    ASSERT_EQ(users.size(), 1u);
+    EXPECT_EQ(users[0].password.status, "locked");
+    EXPECT_EQ(users[0].groups, std::vector<std::string> {"root"});
+    EXPECT_EQ(groups.size(), 1u);
+
+    if (::geteuid() == 0)
+    {
+        GTEST_SKIP() << "root reads it whatever its mode";
+    }
+    ASSERT_EQ(0, ::chmod((m_root + "/etc/shadow").c_str(), 0));
+    ScanContainerAccounts(m_root, users, groups, problems);
+    EXPECT_TRUE(problems.failed);
+    EXPECT_TRUE(users.empty());
+    EXPECT_TRUE(groups.empty());
+}
+
+TEST_F(ContainerFileTest, UsersAreKeptWhenThereIsNoUsableShadowFile)
+{
+    write("/etc/passwd", "root:x:0:0::/:/bin/sh\n");
+    ReadProblems problems;
+    auto users = ScanContainerUsers(m_root, problems);
+
+    ReadPasswordFields(m_root, users, problems);
+    EXPECT_FALSE(problems.failed || problems.refused) << "a missing file is normal";
+
+    ASSERT_EQ(0, ::mkfifo((m_root + "/etc/shadow").c_str(), 0600));
+    ReadPasswordFields(m_root, users, problems);
+    EXPECT_TRUE(problems.refused);
+    EXPECT_FALSE(problems.failed);
+    ASSERT_EQ(users.size(), 1u);
+    EXPECT_EQ(users[0].password.status, "");
 }
 
 TEST_F(ContainerFileTest, CopiesWithinTheLimit)

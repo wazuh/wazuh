@@ -366,6 +366,33 @@ TEST(BuildUserDbsyncRow, FillsTheHostsMembershipAndSignedFields)
     EXPECT_EQ(data.at("user_is_remote"), 0);
 }
 
+TEST(BuildUserDbsyncRow, FillsThePasswordFieldsAsTheHostDoes)
+{
+    UserBaselineRow row;
+    row.name = "none";
+
+    // No shadow entry.
+    auto data = nlohmann::json::parse(BuildUserDbsyncRow(row));
+    EXPECT_EQ(data.at("user_password_status"), "");
+    EXPECT_EQ(data.at("user_password_expiration_date"), "");
+    EXPECT_EQ(data.at("user_password_max_days_between_changes"), 0);
+
+    row.password = {"active", "6", 1747699200, 2147472000, 1, 99999, 7, -1};
+    data = nlohmann::json::parse(BuildUserDbsyncRow(row));
+    EXPECT_EQ(data.at("user_password_status"), "active");
+    EXPECT_EQ(data.at("user_password_hash_algorithm"), "6");
+    EXPECT_EQ(data.at("user_password_last_change"), 1747699200);
+    EXPECT_EQ(data.at("user_password_expiration_date"), "2038-01-19T00:00:00.000Z");
+    EXPECT_EQ(data.at("user_password_min_days_between_changes"), 1);
+    EXPECT_EQ(data.at("user_password_max_days_between_changes"), 99999);
+    EXPECT_EQ(data.at("user_password_warning_days_before_expiration"), 7);
+    EXPECT_EQ(data.at("user_password_inactive_days"), -1);
+
+    row.password.expiration = -1;
+    data = nlohmann::json::parse(BuildUserDbsyncRow(row));
+    EXPECT_EQ(data.at("user_password_expiration_date"), "");
+}
+
 TEST(BuildUserDbsyncRow, ReplacesInvalidUtf8InsteadOfThrowing)
 {
     UserBaselineRow row;

@@ -8,6 +8,7 @@ namespace {
 constexpr ImageSourceFile kImageSourceFiles[] = {
     {"/etc/passwd", IMAGE_SOURCE_USERS, ImageSourceKind::File},
     {"/etc/group", IMAGE_SOURCE_USERS, ImageSourceKind::File},
+    {"/etc/shadow", IMAGE_SOURCE_USERS, ImageSourceKind::File},
     {"/etc/os-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
     {"/usr/lib/os-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
     {"/etc/centos-release", IMAGE_SOURCE_OS, ImageSourceKind::File},

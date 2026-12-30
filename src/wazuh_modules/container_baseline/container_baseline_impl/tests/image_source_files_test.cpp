@@ -60,7 +60,7 @@ TEST(ImageSourceFiles, EachFileFeedsOneCachedPart)
         const std::string path {files[i].path};
         unsigned expected = IMAGE_SOURCE_PACKAGES;
 
-        if (path == "/etc/passwd" || path == "/etc/group")
+        if (path == "/etc/passwd" || path == "/etc/group" || path == "/etc/shadow")
         {
             expected = IMAGE_SOURCE_USERS;
         }

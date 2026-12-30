@@ -10,6 +10,8 @@ using wazuh::container_baseline::ReadProblems;
 using wazuh::container_baseline::GroupBaselineRow;
 using wazuh::container_baseline::ParseGroupLine;
 using wazuh::container_baseline::ParsePasswdLine;
+using wazuh::container_baseline::ParseShadowLine;
+using wazuh::container_baseline::PasswordFields;
 using wazuh::container_baseline::ResolveAccountMemberships;
 using wazuh::container_baseline::UserBaselineRow;
 
@@ -211,6 +213,79 @@ TEST(ParseGroupLine, RejectsNonNumericGid)
 {
     GroupBaselineRow row;
     EXPECT_FALSE(ParseGroupLine("root:x:g0:", row));
+}
+
+TEST(ParseShadowLine, DerivesTheStatusAndTheAlgorithm)
+{
+    const std::string longField(1 << 20, 'a'); // a recursive match would overflow the stack.
+    const std::vector<std::vector<std::string>> cases
+    {
+        // The password field, its status and its algorithm.
+        {"", "empty", ""},
+        {"!!", "not_set", ""},
+        {"!", "locked", ""},
+        {"*", "locked", ""},
+        {"x", "locked", ""},
+        {"!$6$salt$hash", "locked", "6"},
+        {"!!$y$j9T$salt$hash", "locked", "y"},
+        {"$1$salt$hash", "active", "1"},
+        {"$2b$10$hash", "active", "2b"},
+        {"$argon2id$v=19$hash", "active", "argon2id"},
+        {"ab8sVl2DbyLHM", "active", ""},
+        {"$6", "active", ""},
+        {"$$hash", "active", ""},
+        {"$" + longField + "$", "active", ""},
+        {"!" + longField, "locked", ""},
+    };
+
+    for (const auto& each : cases)
+    {
+        std::string name;
+        PasswordFields fields;
+        ASSERT_TRUE(ParseShadowLine("u:" + each[0] + ":20000:0:99999:7:::", name, fields)) << each[0].substr(0, 40);
+        EXPECT_EQ(name, "u");
+        EXPECT_EQ(fields.status, each[1]) << each[0].substr(0, 40);
+        EXPECT_EQ(fields.hash_algorithm, each[2]) << each[0].substr(0, 40);
+    }
+}
+
+TEST(ParseShadowLine, ReadsTheDaysAsTheHostDoes)
+{
+    std::string name;
+    PasswordFields fields;
+
+    ASSERT_TRUE(ParseShadowLine("u:!:20228:1:99999:7:30:20819:", name, fields));
+    EXPECT_EQ(fields.last_change, 1747699200);
+    EXPECT_EQ(fields.min_days, 1);
+    EXPECT_EQ(fields.max_days, 99999);
+    EXPECT_EQ(fields.warning_days, 7);
+    EXPECT_EQ(fields.inactive_days, 30);
+    EXPECT_EQ(fields.expiration, 1798761600);
+
+    // Empty counts.
+    ASSERT_TRUE(ParseShadowLine("u:!:::::::", name, fields));
+    EXPECT_EQ(fields.last_change, 0);
+    EXPECT_EQ(fields.min_days, -1);
+    EXPECT_EQ(fields.max_days, -1);
+    EXPECT_EQ(fields.warning_days, -1);
+    EXPECT_EQ(fields.inactive_days, -1);
+    EXPECT_EQ(fields.expiration, -1);
+
+    // Past 2038, and past 32 bits.
+    ASSERT_TRUE(ParseShadowLine("u:!:99999999999:0:0:7::24856:", name, fields));
+    EXPECT_EQ(fields.last_change, 0);
+    EXPECT_EQ(fields.expiration, -1);
+}
+
+TEST(ParseShadowLine, RejectsWhatGlibcRejects)
+{
+    std::string name;
+    PasswordFields fields;
+
+    for (const std::string line : {"", "# u:!:1:2:3:4:5:6:", "u", "u:!", "u:!:", "u:!:1:2", "u:!:a:0:0:7:::", "u:!:1:2:3:4", "u:!:1:2:3:4:5:6:7:8"})
+    {
+        EXPECT_FALSE(ParseShadowLine(line, name, fields)) << line;
+    }
 }
 
 TEST(ScanContainerUsers, MissingRootfsYieldsEmpty)
