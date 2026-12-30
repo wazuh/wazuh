@@ -1614,6 +1614,30 @@ void set_read(logreader *current, int i, int j) {
     }
 }
 
+/* A later wildcard block already reading this path keeps it after duplicate removal.
+ * Skipping the match here stops the earlier pattern from adding it again on every check. */
+static int file_tracked_by_later_glob(const char *file, int current_glob) {
+    int gj;
+    int gi;
+
+    if (!file || !globs) {
+        return 0;
+    }
+
+    for (gj = current_glob + 1; globs[gj].gpath; gj++) {
+        if (!globs[gj].gfiles) {
+            continue;
+        }
+        for (gi = 0; globs[gj].gfiles[gi].file; gi++) {
+            if (!strcmp(globs[gj].gfiles[gi].file, file)) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
 #ifndef WIN32
 STATIC int check_pattern_expand(int do_seek) {
     glob_t g;
@@ -1673,6 +1697,11 @@ STATIC int check_pattern_expand(int do_seek) {
                     }
                 }
                 if (!found) {
+                    if (file_tracked_by_later_glob(g.gl_pathv[glob_offset], j)) {
+                        glob_offset++;
+                        continue;
+                    }
+
                     retval = 1;
                     char *ex_file = OSHash_Get(excluded_files,g.gl_pathv[glob_offset]);
                     int added = 0;
@@ -1848,6 +1877,11 @@ STATIC int check_pattern_expand(int do_seek) {
                     }
 
                     if (!found) {
+                        if (file_tracked_by_later_glob(full_path, j)) {
+                            os_free(full_path);
+                            continue;
+                        }
+
                         retval = 1;
                         int added = 0;
 

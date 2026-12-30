@@ -63,6 +63,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42785](https://github.com/wazuh/wazuh/issues/42785) | Fixed Logcollector logging `(1957)` and `(1958)` at every file check when two wildcard locations match the same file. A file already kept by a later block is skipped quietly. |
 | [#40246](https://github.com/wazuh/wazuh/issues/40246) | Fixed running `dpkg -i` again after an interrupted Debian agent upgrade leaving the agent without its key and configuration. |
 | [#40246](https://github.com/wazuh/wazuh/issues/40246) | Fixed running `dpkg -i` again after an interrupted Debian agent install leaving the package template in `ossec.conf` instead of the generated configuration. |
 | [#39179](https://github.com/wazuh/wazuh/issues/39179) | Reported a network interface type on macOS for tunnel and virtual interfaces (gif, stf, utun, VLAN, bridge, cellular) instead of leaving them blank. |
