@@ -73,14 +73,14 @@ inline const std::vector<std::string>& packageLockNames()
 /// The files a container's users and groups are read from.
 inline const std::vector<std::string>& accountFilePaths()
 {
-    static const std::vector<std::string> paths {"/etc/passwd", "/etc/group"};
+    static const std::vector<std::string> paths {"/etc/passwd", "/etc/group", "/etc/shadow"};
     return paths;
 }
 
 /// Their file names, for the kernel's name filter.
 inline const std::vector<std::string>& accountFileNames()
 {
-    static const std::vector<std::string> names {"passwd", "group"};
+    static const std::vector<std::string> names {"passwd", "group", "shadow"};
     return names;
 }
 

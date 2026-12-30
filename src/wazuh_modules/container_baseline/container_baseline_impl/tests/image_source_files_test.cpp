@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <set>
 #include <string>
 
 using wazuh::container_baseline::ImageSourceFiles;
@@ -24,6 +25,26 @@ TEST(ImageSourceFiles, TheRpmWriteAheadLogsAreListedAsWal)
     EXPECT_EQ(wal, 2u);
 }
 
+TEST(ImageSourceFiles, EveryRpmDatabaseIsListedInBothFolders)
+{
+    std::size_t count = 0;
+    const auto* files = ImageSourceFiles(count);
+    std::set<std::string> listed;
+
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        listed.insert(files[i].path);
+    }
+
+    for (const std::string folder : {"/var/lib/rpm/", "/usr/lib/sysimage/rpm/"})
+    {
+        for (const std::string name : {"rpmdb.sqlite", "Packages.db", "Packages"})
+        {
+            EXPECT_EQ(listed.count(folder + name), 1u) << folder << name;
+        }
+    }
+}
+
 TEST(ImageSourceFiles, EachFileFeedsOneCachedPart)
 {
     using wazuh::container_baseline::IMAGE_SOURCE_OS;
@@ -39,7 +60,7 @@ TEST(ImageSourceFiles, EachFileFeedsOneCachedPart)
         const std::string path {files[i].path};
         unsigned expected = IMAGE_SOURCE_PACKAGES;
 
-        if (path == "/etc/passwd" || path == "/etc/group")
+        if (path == "/etc/passwd" || path == "/etc/group" || path == "/etc/shadow")
         {
             expected = IMAGE_SOURCE_USERS;
         }

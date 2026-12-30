@@ -176,10 +176,9 @@ disabled, there is no container inventory.
 
 Container rows use the same names and formats as the host's, but hold less:
 ports have no queue sizes, the operating system has no hostname and only the
-release of the kernel, users have no password or login data, network protocols
-are only the IPv4 default routes and do not tell whether DHCP is used, and
-packages are only those of the image's package manager, not Python or Node.js
-ones.
+release of the kernel, users have no login data, network protocols are only the
+IPv4 default routes and do not tell whether DHCP is used, and packages are only
+those of the image's package manager, not Python or Node.js ones.
 
 A container's operating system is read from its own `/etc/os-release`, or from
 `/usr/lib/os-release` when the first is missing or has none of the values read,
@@ -196,6 +195,12 @@ A container's users and groups are read from its own `/etc/passwd` and
 include those whose primary group it is, and a user's groups start with its
 primary group. Accounts from a directory service (LDAP, SSSD) configured inside
 the container are not included.
+
+The password status, hash algorithm, dates and day limits of a user are read
+from the container's `/etc/shadow`; the hash itself is never stored or sent. A
+user without an entry there, or a container without that file, has an empty
+status, algorithm and expiration date, and 0 in the other fields, as on the
+host.
 
 A container's ports are its listening sockets: TCP sockets in the listening
 state, and UDP sockets that are bound but not connected, on a port below the
@@ -263,8 +268,8 @@ container are re-read without waiting for the `interval`. Only the tables a chan
 
 Installing, upgrading or removing a package needs `<packages>`, and re-reads that
 container's packages and services. A package manager locks its
-database while it writes it (dpkg and apt, apk, and rpm with dnf, yum and
-microdnf), and the container is refreshed as soon as the process that took the
+database while it writes it (dpkg and apt, apk, and rpm with dnf, yum,
+microdnf and zypper), and the container is refreshed as soon as the process that took the
 lock exits: for apt, `apt-get` itself rather than the `dpkg` runs it starts.
 Each transaction is read once it is complete and its changes are
 reported right away, and a process that keeps a lock open holds back no other
@@ -275,11 +280,12 @@ refresh. The new inventory state reaches the indexer on the next
 synchronization cycle.
 
 Adding, changing or removing a user or group needs `<users>` or `<groups>`
-(either one watches both files). Any write, truncation, rename or removal of
-`/etc/passwd` or `/etc/group` re-reads that container's users and groups about
-2 seconds later, which covers tools that replace the file (`useradd`,
-`groupadd`, `usermod`, `userdel`, `adduser`, `vipw`), edits in place
-(`echo ... >> /etc/passwd`) and the users a package's install scripts add.
+(either one watches all the files). Any write, truncation, rename or removal of
+`/etc/passwd`, `/etc/group` or `/etc/shadow` re-reads that container's users and
+groups about 2 seconds later, which covers tools that replace the file
+(`useradd`, `groupadd`, `usermod`, `userdel`, `adduser`, `passwd`, `chpasswd`,
+`vipw`), edits in place (`echo ... >> /etc/passwd`) and the users a package's
+install scripts add.
 Further changes that complete within those seconds are read by the same
 refresh. Read-only lookups (`id`, `getent`, logins) cause no refresh. A write
 that does not replace the file and completes after the refresh has run, such as
@@ -347,9 +353,9 @@ starts in a cgroup of its own, such as a systemd unit, is watched once the
 Container Instances module reports that cgroup; what it changes before then is
 read at the `interval`.
 
-A container's files are read up to a size: 4 MiB for `/etc/passwd` and
-`/etc/group`, 64 KiB for `os-release`, 1 MiB for a systemd unit or a file under
-`/var/lib/dpkg/status.d`, 32 MiB for the dpkg and apk databases and 512 MiB for
+A container's files are read up to a size: 4 MiB for `/etc/passwd`,
+`/etc/group` and `/etc/shadow`, 64 KiB for `os-release`, 1 MiB for a systemd
+unit or a file under `/var/lib/dpkg/status.d`, 32 MiB for the dpkg and apk databases and 512 MiB for
 an rpm database with its write-ahead log. A file over its limit, or one that is
 not a regular file, such as a named pipe or a device, is treated as if the
 container did not have it. These limits apply too:
@@ -395,8 +401,8 @@ Images without a package manager, which list their packages under
 `/var/lib/dpkg/status.d`, are inventoried but not watched: nothing inside such a
 container can change that list. Debian 9 and older images, whose apt and dpkg
 take no frontend lock (`/var/lib/dpkg/lock-frontend`), have their packages
-re-read at the `interval` only. An image whose `/etc/passwd` or `/etc/group` is
-a symbolic link is not watched for user and group changes.
+re-read at the `interval` only. An image whose `/etc/passwd`, `/etc/group` or
+`/etc/shadow` is a symbolic link is not watched for changes to that file.
 
 Lock use, file changes, listening sockets and processes are detected with eBPF
 and are Linux only. When the eBPF engine cannot be used, this is logged once and

@@ -1,6 +1,7 @@
 #include "baseline_rows.hpp"
 
 #include <json.hpp>
+#include <timeHelper.h>
 
 namespace wazuh::container_baseline {
 
@@ -515,6 +516,16 @@ std::string BuildUserDbsyncRow(const UserBaselineRow& row)
     data["user_shell"]           = row.shell;
     data["user_is_hidden"]       = 0;
     data["user_is_remote"]       = 0;
+
+    const PasswordFields& password = row.password;
+    data["user_password_status"]                         = password.status;
+    data["user_password_hash_algorithm"]                 = password.hash_algorithm;
+    data["user_password_last_change"]                    = password.last_change;
+    data["user_password_expiration_date"]                = password.expiration > 0 ? Utils::rawTimestampToISO8601(static_cast<uint32_t>(password.expiration)) : std::string{};
+    data["user_password_min_days_between_changes"]       = password.min_days;
+    data["user_password_max_days_between_changes"]       = password.max_days;
+    data["user_password_warning_days_before_expiration"] = password.warning_days;
+    data["user_password_inactive_days"]                  = password.inactive_days;
     return DumpRow(data);
 }
 

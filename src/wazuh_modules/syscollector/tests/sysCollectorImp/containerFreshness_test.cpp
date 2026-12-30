@@ -371,6 +371,7 @@ TEST(ContainerFreshnessAccountPathTest, OtherFilesNamedLikeOneDoNot)
     EXPECT_FALSE(isAccountFilePath("/usr/bin/passwd"));
     EXPECT_FALSE(isAccountFilePath("/etc/passwd+")) << "shadow-utils' and busybox's new copy";
     EXPECT_FALSE(isAccountFilePath("/etc/group-")) << "the backup";
+    EXPECT_FALSE(isAccountFilePath("/etc/nshadow")) << "PAM's new copy";
     EXPECT_FALSE(isAccountFilePath("/var/lib/docker/overlay2/abc/diff/etc/passwd"));
 }
 

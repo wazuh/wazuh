@@ -14,6 +14,7 @@
 
 #include <sqlite3.h>
 #include <stdlib.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <chrono>
@@ -38,6 +39,7 @@ constexpr auto kApkInstalledPath = "/lib/apk/db/installed";
 // follows that link; the second covers an image that ships only the sysimage
 // location. First hit wins so a symlinked layout is never scanned twice.
 constexpr const char* kRpmSqliteProbes[] = {"/var/lib/rpm/rpmdb.sqlite", "/usr/lib/sysimage/rpm/rpmdb.sqlite"};
+constexpr const char* kRpmNdbProbes[]    = {"/var/lib/rpm/Packages.db", "/usr/lib/sysimage/rpm/Packages.db"};
 constexpr const char* kRpmBdbProbes[]    = {"/var/lib/rpm/Packages", "/usr/lib/sysimage/rpm/Packages"};
 
 constexpr std::chrono::seconds kSqliteTimeLimit{30};
@@ -85,8 +87,8 @@ bool Usable(FileState state, const std::string& path)
 /// private temp dir and opened there. That also solves two problems a direct
 /// open would have anyway: no lock/journal side-files ever touch the
 /// container's rootfs (which may be a read-only layer), and a pending -wal
-/// left by rpm can be applied, since the copy is ours to write. Berkeley DB
-/// reads a copy too, so the container cannot change it once it is checked.
+/// left by rpm can be applied, since the copy is ours to write. The other
+/// formats read a copy too, so the container cannot change it once it is checked.
 class TempDbCopy final
 {
     public:
@@ -361,6 +363,121 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
         bool                                        m_synthetic_first_row{true};
 };
 
+/// Serves the records of an NDB Packages.db through the same interface. The file
+/// is in blocks of 16 bytes: a table of slots, whose first two are the file
+/// header, and then the records they point to. Makes the checks rpm makes, and
+/// verifies each checksum: BerkeleyRpmDBReader skips a record it cannot parse,
+/// so a damaged one would look like a removed package.
+class NdbRpmDbWrapper final : public IBerkeleyDbWrapper
+{
+    public:
+        NdbRpmDbWrapper(const std::string& rootfs, const std::string& db_path)
+            : m_temp_copy{rootfs, db_path}
+            , m_file{m_temp_copy.path(), std::ios::binary}
+        {
+            constexpr std::uint64_t kSlotsPerPage = 256;
+
+            const std::uint64_t size = std::filesystem::file_size(m_temp_copy.path());
+            char                block[kBlockSize];
+
+            Read(block, sizeof(block));
+            const std::uint64_t slots = Word(block + 12) * kSlotsPerPage;
+            Check(HasMagic(block, "RpmP") && Word(block + 4) == 0 && size % kBlockSize == 0);
+            Check(slots != 0 && slots <= size / kBlockSize);
+            Read(block, sizeof(block)); // the rest of the file header.
+
+            for (std::uint64_t i = 2; i < slots; ++i) {
+                Read(block, sizeof(block));
+                Check(HasMagic(block, "Slot"));
+
+                const Slot slot{Word(block + 4), Word(block + 8), Word(block + 12)};
+                if (slot.offset == 0) continue; // a free slot.
+
+                Check(slot.package != 0 && slot.count != 0 && slot.offset >= slots);
+                Check(slot.offset + slot.count <= size / kBlockSize);
+
+                if (m_slots.size() == MAX_TABLE_ROWS) throw OverLimit{"Too many packages in the rpmdb"};
+                m_slots.push_back(slot);
+            }
+        }
+
+        int32_t getRow(DBT& key, DBT& data) override
+        {
+            std::memset(&key, 0, sizeof(DBT));
+            std::memset(&data, 0, sizeof(DBT));
+
+            // For the first row the reader skips, as in SqliteRpmDbWrapper.
+            if (m_synthetic_first_row) {
+                m_synthetic_first_row = false;
+                return 0;
+            }
+
+            if (m_next == m_slots.size()) return DB_NOTFOUND;
+            const Slot& slot = m_slots[m_next++];
+
+            char head[kBlockSize];
+            m_file.seekg(static_cast<std::streamoff>(slot.offset * kBlockSize));
+            Read(head, sizeof(head));
+
+            const std::uint64_t length = Word(head + 12);
+            Check(HasMagic(head, "BlbS") && Word(head + 4) == slot.package);
+            Check(slot.count == (kBlockSize + length + kTailSize + kBlockSize - 1) / kBlockSize);
+            if (length > MAX_RPM_HEADER_BYTES) throw OverLimit{"Too large a record in the rpmdb"};
+
+            m_record.resize((slot.count - 1) * kBlockSize);
+            Read(m_record.data(), m_record.size());
+
+            const char* tail = m_record.data() + m_record.size() - kTailSize;
+            Check(Word(tail + 4) == length && HasMagic(tail + 8, "BlbE"));
+
+            const uLong checksum = adler32(adler32(1, Bytes(head), sizeof(head)), Bytes(m_record.data()), static_cast<uInt>(m_record.size() - kTailSize));
+            Check(Word(tail) == checksum);
+
+            data.data = m_record.data();
+            data.size = static_cast<u_int32_t>(length);
+            return 0;
+        }
+
+    private:
+        static constexpr std::uint64_t kBlockSize = 16;
+        static constexpr std::uint64_t kTailSize  = 12;
+
+        /// 64 bits, so that adding or multiplying the file's values cannot overflow.
+        struct Slot
+        {
+            std::uint64_t package;
+            std::uint64_t offset; ///< In blocks, as is the count.
+            std::uint64_t count;
+        };
+
+        /// Little-endian whatever the host.
+        [[nodiscard]] static std::uint64_t Word(const char* bytes)
+        {
+            std::uint64_t value = 0;
+            for (int i = 3; i >= 0; --i) value = value << 8 | static_cast<uint8_t>(bytes[i]);
+            return value;
+        }
+
+        [[nodiscard]] static const Bytef* Bytes(const char* bytes) { return reinterpret_cast<const Bytef*>(bytes); }
+
+        [[nodiscard]] static bool HasMagic(const char* bytes, const char* magic) { return std::memcmp(bytes, magic, 4) == 0; }
+
+        /// Also what a copy taken while rpm was writing can fail.
+        static void Check(bool valid)
+        {
+            if (!valid) throw std::runtime_error{"Inconsistent rpm Packages.db database"};
+        }
+
+        void Read(char* buffer, std::size_t size) { Check(static_cast<bool>(m_file.read(buffer, static_cast<std::streamsize>(size)))); }
+
+        TempDbCopy        m_temp_copy;
+        std::ifstream     m_file;
+        std::vector<Slot> m_slots;
+        std::size_t       m_next{0};
+        std::vector<char> m_record;
+        bool              m_synthetic_first_row{true};
+};
+
 [[nodiscard]] std::string JsonField(const nlohmann::json& j, const char* key)
 {
     const auto it = j.find(key);
@@ -578,9 +695,11 @@ std::vector<PackageDbFormat> DetectPackageDbs(const std::string& rootfs)
 
     if (!FirstExisting(rootfs, kRpmSqliteProbes).empty()) {
         found.push_back(PackageDbFormat::RpmSqlite);
+    } else if (!FirstExisting(rootfs, kRpmNdbProbes).empty()) {
+        found.push_back(PackageDbFormat::RpmNdb);
     } else if (!FirstExisting(rootfs, kRpmBdbProbes).empty()) {
-        // rpm ≥ 4.16 may leave a stale BDB Packages file next to rpmdb.sqlite;
-        // BDB is only the truth when no sqlite db exists.
+        // A database converted to another format may leave a stale BDB Packages
+        // file; BDB is only the truth when no other rpm db exists.
         found.push_back(PackageDbFormat::RpmBdb);
     }
 
@@ -605,6 +724,9 @@ std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs,
                     break;
                 case PackageDbFormat::RpmSqlite:
                     ScanRpm(std::make_unique<SqliteRpmDbWrapper>(rootfs, FirstExisting(rootfs, kRpmSqliteProbes)), out);
+                    break;
+                case PackageDbFormat::RpmNdb:
+                    ScanRpm(std::make_unique<NdbRpmDbWrapper>(rootfs, FirstExisting(rootfs, kRpmNdbProbes)), out);
                     break;
                 case PackageDbFormat::RpmBdb:
                     ScanRpmBdb(rootfs, out);

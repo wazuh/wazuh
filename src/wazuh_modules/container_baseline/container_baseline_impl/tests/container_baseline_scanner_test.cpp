@@ -549,7 +549,10 @@ TEST(BaselineOrchestrator, AMaskWalksOnlyItsTables)
         }
     }
 
-    EXPECT_GT(users, 0U) << "the accounts mask still reads /etc/passwd";
+    // Only root can read the /etc/shadow of the machine running the test.
+    const auto* accounts = rec.statusFor("c1");
+    ASSERT_NE(accounts, nullptr);
+    EXPECT_TRUE(users > 0U || accounts->unreadable_tables == SCAN_ACCOUNTS) << "the accounts mask still reads the account files";
 }
 
 TEST(BaselineOrchestrator, DeadPidsInTheSnapshotDoNotBlockAScannableContainer)

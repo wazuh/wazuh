@@ -8,6 +8,7 @@ namespace {
 constexpr ImageSourceFile kImageSourceFiles[] = {
     {"/etc/passwd", IMAGE_SOURCE_USERS, ImageSourceKind::File},
     {"/etc/group", IMAGE_SOURCE_USERS, ImageSourceKind::File},
+    {"/etc/shadow", IMAGE_SOURCE_USERS, ImageSourceKind::File},
     {"/etc/os-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
     {"/usr/lib/os-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
     {"/etc/centos-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
@@ -17,6 +18,8 @@ constexpr ImageSourceFile kImageSourceFiles[] = {
     {"/lib/apk/db/installed", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/var/lib/rpm/rpmdb.sqlite", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/usr/lib/sysimage/rpm/rpmdb.sqlite", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
+    {"/var/lib/rpm/Packages.db", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
+    {"/usr/lib/sysimage/rpm/Packages.db", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/var/lib/rpm/Packages", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/usr/lib/sysimage/rpm/Packages", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     // The package scanner applies a non-empty WAL to its copy of the database.

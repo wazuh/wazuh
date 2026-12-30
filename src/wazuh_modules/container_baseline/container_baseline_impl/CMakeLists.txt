@@ -26,12 +26,13 @@ include_directories(
   # M4 package scanning reuses sysinfo's header-only parse helpers (parseDpkg,
   # parseRpm, BerkeleyRpmDBReader) without linking libsysinfo — see
   # package_scanner.cpp. They need the vendored libdb, linked below, and
-  # sqlite3, which comes from wazuhext.
+  # sqlite3 and zlib, which come from wazuhext.
   ${SRC_FOLDER}/data_provider/src
   ${SRC_FOLDER}/data_provider/src/packages
   ${SRC_FOLDER}/shared_modules/utils
   ${SRC_FOLDER}/external/libdb/build_unix
   ${SRC_FOLDER}/external/sqlite
+  ${SRC_FOLDER}/external/zlib
 )
 
 link_directories(${SRC_FOLDER}/external/openssl/)

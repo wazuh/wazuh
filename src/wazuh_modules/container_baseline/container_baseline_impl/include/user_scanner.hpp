@@ -10,6 +10,20 @@
 
 namespace wazuh::container_baseline {
 
+/// @brief What is reported from an account's /etc/shadow entry, never the hash.
+/// The defaults are what the host reports for an account that has none.
+struct PasswordFields
+{
+    std::string status;
+    std::string hash_algorithm;
+    int64_t     last_change{0}; ///< Epoch seconds.
+    int64_t     expiration{0};  ///< Epoch seconds; none when not positive.
+    int64_t     min_days{0};
+    int64_t     max_days{0};
+    int64_t     warning_days{0};
+    int64_t     inactive_days{0};
+};
+
 /// @brief One user account read from a container's own /etc/passwd.
 ///
 /// The UID/GID here are the file's *content* — the container's logical view —
@@ -33,6 +47,7 @@ struct UserBaselineRow : ContainerScoped
     std::string home;
     std::string shell;
     std::vector<std::string> groups; ///< Filled by ResolveAccountMemberships().
+    PasswordFields password;         ///< Filled by ReadPasswordFields().
 };
 
 /// @brief One group read from a container's own /etc/group. Same userns
@@ -69,6 +84,16 @@ struct GroupBaselineRow : ContainerScoped
 /// @brief Read /etc/group. Same absent-file semantics.
 [[nodiscard]] std::vector<GroupBaselineRow> ScanContainerGroups(const std::string& rootfs, ReadProblems& problems);
 
+/// @brief Parse one shadow(5) line as glibc does: an empty day count is -1, and
+/// the fields after the maximum age may be missing.
+/// @return false for comments, blank lines and entries most builds of glibc reject.
+[[nodiscard]] bool ParseShadowLine(const std::string& line, std::string& name, PasswordFields& fields);
+
+/// @brief Fill the password fields of `users` from the container's /etc/shadow.
+/// It takes no lock, which would create a file inside the container. Separate
+/// from ScanContainerUsers(), which the FIM walk also calls for owner names.
+void ReadPasswordFields(const std::string& rootfs, std::vector<UserBaselineRow>& users, ReadProblems& problems);
+
 /// @brief Give the rows the membership syscollector reports for the host,
 /// which reads it through NSS and cannot be pointed at a container's files:
 /// - one group per gid: the first entry names it and later ones are dropped;
@@ -80,5 +105,10 @@ struct GroupBaselineRow : ContainerScoped
 /// @return false when the users' groups are past MAX_USER_GROUPS_BYTES in
 ///         total, and every user's list was left empty instead.
 bool ResolveAccountMemberships(std::vector<UserBaselineRow>& users, std::vector<GroupBaselineRow>& groups);
+
+/// @brief Everything reported of a container's users and groups. None of them
+/// when one of the files could not be read.
+void ScanContainerAccounts(const std::string& rootfs, std::vector<UserBaselineRow>& users,
+                           std::vector<GroupBaselineRow>& groups, ReadProblems& problems);
 
 } // namespace wazuh::container_baseline

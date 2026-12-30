@@ -573,17 +573,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         if (reads(SCAN_ACCOUNTS)) {
             const auto accounts = FindOrScanImagePart(imageContent, imageDigest, ImagePart::accounts, rootfs,
                                                       [&rootfs](ImageContentCache::Entry& entry) {
-                                                          entry.users  = ScanContainerUsers(rootfs, entry.problems);
-                                                          entry.groups = ScanContainerGroups(rootfs, entry.problems);
-
-                                                          // Either file alone would give wrong memberships.
-                                                          if (entry.problems.failed) {
-                                                              entry.users.clear();
-                                                              entry.groups.clear();
-                                                          }
-                                                          if (!ResolveAccountMemberships(entry.users, entry.groups)) {
-                                                              entry.problems.refused = true;
-                                                          }
+                                                          ScanContainerAccounts(rootfs, entry.users, entry.groups, entry.problems);
                                                       });
             noteProblems(SCAN_ACCOUNTS, accounts->problems);
 

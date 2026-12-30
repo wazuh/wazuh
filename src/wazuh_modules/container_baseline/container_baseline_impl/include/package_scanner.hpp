@@ -39,12 +39,14 @@ enum class PackageDbFormat
     DpkgStatusD, ///< /var/lib/dpkg/status.d/<pkg>       (distroless: one status block per file)
     Apk,         ///< /lib/apk/db/installed              (Alpine)
     RpmSqlite,   ///< /var/lib/rpm/rpmdb.sqlite          (RHEL 9+, Fedora 37+)
+    RpmNdb,      ///< /var/lib/rpm/Packages.db, NDB      (openSUSE, SLES)
     RpmBdb,      ///< /var/lib/rpm/Packages, BerkeleyDB  (RHEL 7/8, CentOS)
 };
 
 /// @brief Probe `rootfs` (a "/proc/<pid>/root"-style prefix) for known package
-/// databases. Order is fixed: dpkg, apk, rpm-sqlite, rpm-bdb; rpm-bdb is only
-/// reported when no rpmdb.sqlite exists (rpm ≥ 4.16 leaves both, sqlite wins).
+/// databases. Order is fixed: dpkg, apk, rpm. Of the rpm formats only the first
+/// found is reported, in the order sqlite, ndb, bdb: a converted database can
+/// leave its old BDB file behind.
 /// A database that exists but cannot be used still counts, so an older one
 /// next to it is not read in its place.
 [[nodiscard]] std::vector<PackageDbFormat> DetectPackageDbs(const std::string& rootfs);
@@ -62,12 +64,13 @@ enum class PackageDbFormat
 ///                 status-file path — but linking it drags the python-package
 ///                 walker and FileSystemWrapper along, so only the parser
 ///                 header is included and the 20-line block loop is local).
-///   - rpm (both backends): BerkeleyRpmDBReader reused verbatim — its blob
+///   - rpm (all backends): BerkeleyRpmDBReader reused verbatim — its blob
 ///                 parser is backend-agnostic behind IBerkeleyDbWrapper, so the
 ///                 BDB backend uses sysinfo's BerkeleyDbWrapper (vendored
 ///                 libdb, already on the shipped stack — contra the options
-///                 matrix, which assumed no BDB parser existed) and the sqlite
-///                 backend a local SqliteRpmDbWrapper over vendored sqlite3.
+///                 matrix, which assumed no BDB parser existed), the sqlite
+///                 backend a local SqliteRpmDbWrapper over vendored sqlite3
+///                 and the NDB backend a local NdbRpmDbWrapper.
 ///   - apk:        local parser (no apk support exists anywhere in sysinfo).
 /// More than MAX_TABLE_ROWS packages are reported as none, and so is an rpm
 /// database that returns more than one of the largest size can hold.
