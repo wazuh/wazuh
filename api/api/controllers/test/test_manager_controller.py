@@ -434,6 +434,7 @@ async def test_update_configuration(mock_exc, mock_dapi, mock_remove, mock_dfunc
         "force_query,dapi_call_count,update_check", ([True, 2, True], [True, 1, False], [False, 1, True])
 )
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["manager_controller"], indirect=True)
 @patch('api.controllers.manager_controller.configuration.update_check_is_enabled')
 @patch('api.controllers.manager_controller.DistributedAPI.distribute_function', return_value=AsyncMock())
 @patch('api.controllers.manager_controller.DistributedAPI.__init__', return_value=None)
@@ -446,6 +447,7 @@ async def test_check_available_version(
     force_query,
     dapi_call_count,
     update_check,
+    mock_request,
 ):
     """Verify 'check_available_version' endpoint is working as expected."""
     cti_context = {UPDATE_INFORMATION_KEY: {"foo": 1}, INSTALLATION_UID_KEY: "1234"}
@@ -462,6 +464,7 @@ async def test_check_available_version(
                 request_type='local_master',
                 is_async=True,
                 logger=ANY,
+                rbac_permissions=mock_request.context['token_info']['rbac_policies']
             )
             mock_exc.assert_any_call(mock_dfunc.return_value)
 
@@ -472,6 +475,7 @@ async def test_check_available_version(
             request_type='local_master',
             is_async=False,
             logger=ANY,
+            rbac_permissions=mock_request.context['token_info']['rbac_policies']
         )
         mock_exc.assert_called_with(mock_dfunc.return_value)
     assert isinstance(result, ConnexionResponse)

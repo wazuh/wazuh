@@ -13871,6 +13871,8 @@ paths:
       summary: "Check available updates"
       description: "Return if there is any available update"
       operationId: api.controllers.manager_controller.check_available_version
+      x-rbac-actions:
+        - $ref: '#/x-rbac-catalog/actions/manager:read'
       parameters:
         - $ref: '#/components/parameters/pretty'
         - $ref: '#/components/parameters/force_query'
@@ -13924,6 +13926,8 @@ paths:
           $ref: '#/components/responses/ResponseError'
         '401':
           $ref: '#/components/responses/UnauthorizedResponse'
+        '403':
+          $ref: '#/components/responses/PermissionDeniedResponse'
         '404':
           $ref: '#/components/responses/ResourceNotFoundResponse'
         '405':
