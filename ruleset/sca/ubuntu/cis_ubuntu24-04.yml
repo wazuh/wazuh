@@ -12092,7 +12092,8 @@ checks:
     condition: all
     rules:
       - 'f:/etc/login.defs -> n:^PASS_MIN_DAYS\s*\t*(\d+) compare > 0'
-      - 'f:/etc/shadow -> n:.*:\$.*:.*:(\d+):.*:.*:.*:.*: compare > 0'
+      - 'not f:/etc/shadow -> n:^[\w@-]+:\$[^:]+:[^:]*:(\d+): compare < 1'
+      - 'not f:/etc/shadow -> r:^[\w@-]+:\$[^:]+:[^:]*::'
 
   # 5.4.1.3 Ensure password expiration warning days is configured. (Automated)
   - id: 35696
@@ -12146,7 +12147,8 @@ checks:
     condition: all
     rules:
       - 'f:/etc/login.defs -> n:^PASS_WARN_AGE\s*\t*(\d+) compare >= 7'
-      - 'f:/etc/shadow -> n:.*:\$.*:.*:.*:.*:(\d+):.*:.*: compare >= 7'
+      - 'not f:/etc/shadow -> n:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*:(\d+): compare < 7'
+      - 'not f:/etc/shadow -> r:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*::'
 
   # 5.4.1.4 Ensure strong password hashing algorithm is configured. (Automated)
   - id: 35697
@@ -12295,7 +12297,8 @@ checks:
     condition: all
     rules:
       - 'c:useradd -D -> n:^INACTIVE\s*\t*=\s*\t*(\d+) compare <= 45'
-      - 'f:/etc/shadow -> n:.*:\$.*:.*:.*:.*:.*:(\d+):.*: compare <= 45'
+      - 'not f:/etc/shadow -> n:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*:[^:]*:(\d+): compare > 45'
+      - 'not f:/etc/shadow -> r:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*:[^:]*::'
 
   # 5.4.1.6 Ensure all users last password change date is in the past. (Automated) - Not Implemented
 

@@ -8939,8 +8939,8 @@ checks:
     condition: all
     rules:
       - 'f:/etc/login.defs -> n:^\s*PASS_WARN_AGE\s*\t*(\d+) compare >= 7'
-      - 'f:/etc/shadow -> n:^[\w@-]+:\S*:\S*:\S*:\S*:(\d+):\S*:\S*:\S* compare >= 7'
-      - 'not f:/etc/shadow -> r:^[\w@-]+:\S*:\S*:\S*:\S*::\S*:\S*:\S*'
+      - 'not f:/etc/shadow -> n:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*:(\d+): compare < 7'
+      - 'not f:/etc/shadow -> r:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*::'
 
   # 5.6.1.4 Ensure inactive password lock is 30 days or less. (Automated)
   - id: 40153
@@ -9007,8 +9007,8 @@ checks:
     condition: all
     rules:
       - 'c:useradd -D -> n:^\s*INACTIVE\s*=\s*\t*(\d+) compare <= 30'
-      - 'f:/etc/shadow -> !r:^[\w@-]+:!|^[\w@-]+:[*!+-]: && n:^[\w@-]+:\S*:\S*:\S*:\S*:\S*:(\d+):\S*:\S* compare <= 30'
-      - 'not f:/etc/shadow -> !r:^[\w@-]+:!|^[\w@-]+:[*!+-]: && r:^[\w@-]+:\S*:\S*:\S*:\S*:\S*::\S*:\S*'
+      - 'not f:/etc/shadow -> n:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*:[^:]*:(\d+): compare > 30'
+      - 'not f:/etc/shadow -> r:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*:[^:]*::'
 
   # 5.6.1.5 Ensure all users last password change date is in the past. (Automated) - Not Implemented
   # 5.6.2 Ensure system accounts are secured. (Automated) - Not Implemented
