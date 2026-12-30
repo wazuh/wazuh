@@ -14,6 +14,13 @@
 
 #ifndef WIN32
 
+#ifdef WAZUH_UNIT_TESTING
+// Remove STATIC qualifier from tests
+#define STATIC
+#else
+#define STATIC static
+#endif
+
 #undef minfo
 #undef mwarn
 #undef merror
@@ -31,7 +38,14 @@ static void wm_download_destroy(wm_download_t * data);  // Destroy data
 cJSON *wm_download_dump();     // Read config
 
 // Dispatch request. Write the output into the same input buffer.
-static void wm_download_dispatch(char * buffer);
+STATIC void wm_download_dispatch(char * buffer);
+
+// Return 1 if path is a bare file name inside one of the allowed directories
+STATIC int wm_download_allowed_path(const char * path);
+
+// Directories the callers download into: remoted shared files and WPK files.
+// To allow a new directory, add it before NULL; each entry must end in '/'.
+static const char * const WM_DOWNLOAD_ALLOWED_DIRS[] = { DOWNLOAD_DIR "/", UPGRADE_DIR "/", NULL };
 
 const wm_context WM_DOWNLOAD_CONTEXT = {
     .name = "download",
@@ -227,6 +241,12 @@ unsc:
         goto end;
     }
 
+    if (!wm_download_allowed_path(jpath)) {
+        mdebug1("Path not allowed: '%s'", buffer_cpy);
+        snprintf(buffer, OS_MAXSTR, "err invalid file path");
+        goto end;
+    }
+
     // Run download
     mdebug1("Downloading '%s' to '%s'", url, jpath);
 
@@ -256,6 +276,18 @@ end:
     os_free(unsc_header);
     os_free(unsc_data);
     os_free(buffer_cpy);
+}
+
+int wm_download_allowed_path(const char * path) {
+    for (int i = 0; WM_DOWNLOAD_ALLOWED_DIRS[i]; i++) {
+        const size_t dir_len = strlen(WM_DOWNLOAD_ALLOWED_DIRS[i]);
+
+        if (strncmp(path, WM_DOWNLOAD_ALLOWED_DIRS[i], dir_len) == 0 && w_is_bare_filename(path + dir_len)) {
+            return 1;
+        }
+    }
+
+    return 0;
 }
 
 // Destroy data

@@ -538,6 +538,18 @@ FILE * w_fopen_nofollow(const char * basedir, const char * filename, const char 
 
 
 /**
+ * @brief Same as w_fopen_nofollow(), with the permissions given to a file it creates (0640 there).
+ *
+ * @param basedir Base directory holding the file. Not created by this function.
+ * @param filename Bare file name inside @p basedir.
+ * @param mode Open mode, as in w_fopen_nofollow().
+ * @param perms Permissions of a newly created file, masked by the process umask. Ignored on Windows.
+ * @return File pointer on success, NULL on error (sets errno).
+ */
+FILE * w_fopen_nofollow_ex(const char * basedir, const char * filename, const char * mode, mode_t perms);
+
+
+/**
  * @brief Open a compressed file inside a base directory for reading, without following symlinks.
  *
  * Read-side counterpart of w_fopen_nofollow(): intended for directories that may contain files planted
