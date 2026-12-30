@@ -1,9 +1,10 @@
 #include "interface_scanner.hpp"
 
+#include "network/networkLinuxWrapper.h"
+
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <linux/if_link.h>
-#include <linux/if_packet.h>
 #include <net/if.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -36,17 +37,21 @@ std::string AddressToString(const struct sockaddr* sa)
     return buf;
 }
 
-int64_t QueryMtu(const char* if_name)
+/// The MTU and type, which getifaddrs() gives only for some interfaces.
+void QueryLink(InterfaceBaselineRow& row)
 {
     const int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (sock < 0) return 0;
+    if (sock < 0) return;
 
     struct ifreq req;
     memset(&req, 0, sizeof(req));
-    strncpy(req.ifr_name, if_name, IFNAMSIZ - 1);
-    const int64_t mtu = (ioctl(sock, SIOCGIFMTU, &req) == 0) ? req.ifr_mtu : 0;
+    strncpy(req.ifr_name, row.name.c_str(), IFNAMSIZ - 1);
+    if (ioctl(sock, SIOCGIFMTU, &req) == 0) row.mtu = req.ifr_mtu;
+    if (ioctl(sock, SIOCGIFHWADDR, &req) == 0)
+    {
+        row.type = Utils::NetworkHelper::getNetworkTypeStringCode(req.ifr_hwaddr.sa_family, NETWORK_INTERFACE_TYPE);
+    }
     close(sock);
-    return mtu;
 }
 
 /// Walk the *calling thread's* current netns with getifaddrs(). Runs either
@@ -63,23 +68,25 @@ InterfaceScan CollectCurrentNetns()
     for (const auto* ifa = ifap; ifa; ifa = ifa->ifa_next)
     {
         if (!ifa->ifa_name) continue;
-        const std::string name = ifa->ifa_name;
+        // An IPv4 entry carries its address label, "eth0:1", instead of the name.
+        const std::string label = ifa->ifa_name;
+        const std::string name  = label.substr(0, label.find(':'));
 
         auto& row = ifaces[name];
         if (row.name.empty())
         {
             row.name  = name;
             row.state = FlagsToState(ifa->ifa_flags);
-            row.type  = (ifa->ifa_flags & IFF_LOOPBACK) ? "loopback" : "ethernet";
-            row.mtu   = QueryMtu(ifa->ifa_name);
+            QueryLink(row);
         }
 
-        const int family = ifa->ifa_addr ? ifa->ifa_addr->sa_family : AF_UNSPEC;
+        // A link without a hardware address, such as a tun device, has no address here.
+        const int family = ifa->ifa_addr ? ifa->ifa_addr->sa_family : AF_PACKET;
 
         if (family == AF_PACKET)
         {
             const auto* ll = reinterpret_cast<const struct sockaddr_ll*>(ifa->ifa_addr);
-            if (ll->sll_halen > 0) row.mac = FormatMac(ll->sll_addr, ll->sll_halen);
+            if (ll && ll->sll_halen > 0) row.mac = FormatMac(ll->sll_addr, ll->sll_halen);
 
             if (const auto* stats = static_cast<const struct rtnl_link_stats*>(ifa->ifa_data))
             {
@@ -100,7 +107,8 @@ InterfaceScan CollectCurrentNetns()
             addr.protocol       = (family == AF_INET) ? "ipv4" : "ipv6";
             addr.address        = AddressToString(ifa->ifa_addr);
             addr.netmask        = AddressToString(ifa->ifa_netmask);
-            if (ifa->ifa_flags & IFF_BROADCAST) addr.broadcast = AddressToString(ifa->ifa_broadaddr);
+            addr.broadcast      = AddressToString(ifa->ifa_broadaddr);
+            if (addr.broadcast.empty()) addr.broadcast = Utils::NetworkHelper::getBroadcast(addr.address, addr.netmask);
             if (!addr.address.empty()) out.addresses.push_back(std::move(addr));
         }
     }
@@ -115,7 +123,7 @@ InterfaceScan CollectCurrentNetns()
 
 std::string FlagsToState(unsigned int flags)
 {
-    return (flags & IFF_UP) ? "up" : "down";
+    return (flags & IFF_UP) && (flags & IFF_RUNNING) ? "up" : "down";
 }
 
 std::string FormatMac(const unsigned char* bytes, size_t len)

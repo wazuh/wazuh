@@ -3,8 +3,10 @@
 #include "container_file.hpp"
 
 #include <algorithm>
-#include <charconv>
+#include <cstdint>
+#include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -14,12 +16,13 @@ namespace wazuh::container_baseline {
 
 namespace {
 
-std::vector<std::string_view> SplitFields(std::string_view line, char sep)
+/// Splits into at most `max` fields; the last one keeps any further separators.
+std::vector<std::string_view> SplitFields(std::string_view line, char sep, size_t max = std::string_view::npos)
 {
     std::vector<std::string_view> out;
     size_t start = 0;
     while (true) {
-        const auto pos = line.find(sep, start);
+        const auto pos = out.size() + 1 < max ? line.find(sep, start) : std::string_view::npos;
         if (pos == std::string_view::npos) {
             out.push_back(line.substr(start));
             return out;
@@ -29,11 +32,22 @@ std::vector<std::string_view> SplitFields(std::string_view line, char sep)
     }
 }
 
+[[nodiscard]] std::string_view SkipSpaces(std::string_view text)
+{
+    const size_t start = text.find_first_not_of(" \t\n\v\f\r");
+    return start == std::string_view::npos ? std::string_view{} : text.substr(start);
+}
+
+/// glibc also uses strtoul, and most builds of it cap what does not fit an id.
 [[nodiscard]] bool ParseId(std::string_view field, int64_t& out)
 {
-    const auto* end = field.data() + field.size();
-    const auto [ptr, ec] = std::from_chars(field.data(), end, out);
-    return ec == std::errc{} && ptr == end;
+    const std::string text{field};
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(text.c_str(), &end, 10);
+    if (end == text.c_str() || end != text.c_str() + text.size()) return false;
+
+    out = std::min<unsigned long>(value, std::numeric_limits<uint32_t>::max());
+    return true;
 }
 
 [[nodiscard]] bool IsSkippable(std::string_view line)
@@ -45,10 +59,12 @@ std::vector<std::string_view> SplitFields(std::string_view line, char sep)
 
 bool ParsePasswdLine(std::string_view line, UserBaselineRow& row)
 {
+    line = SkipSpaces(line.substr(0, line.find('\0')));
     if (IsSkippable(line)) return false;
 
-    const auto fields = SplitFields(line, ':');
-    if (fields.size() != 7) return false;
+    std::vector<std::string_view> fields = SplitFields(line, ':', 7);
+    if (fields.size() < 4) return false;
+    fields.resize(7);
 
     int64_t uid = 0;
     int64_t gid = 0;
@@ -66,10 +82,12 @@ bool ParsePasswdLine(std::string_view line, UserBaselineRow& row)
 
 bool ParseGroupLine(std::string_view line, GroupBaselineRow& row)
 {
+    line = SkipSpaces(line.substr(0, line.find('\0')));
     if (IsSkippable(line)) return false;
 
-    const auto fields = SplitFields(line, ':');
-    if (fields.size() != 4) return false;
+    std::vector<std::string_view> fields = SplitFields(line, ':', 4);
+    if (fields.size() < 3) return false;
+    fields.resize(4);
 
     int64_t gid = 0;
     if (!ParseId(fields[2], gid)) return false;
@@ -78,10 +96,9 @@ bool ParseGroupLine(std::string_view line, GroupBaselineRow& row)
     row.name = std::string{fields[0]};
     row.gid  = gid;
     row.members.clear();
-    if (!fields[3].empty()) {
-        for (const auto member : SplitFields(fields[3], ',')) {
-            if (!member.empty()) row.members.emplace_back(member);
-        }
+    for (const std::string_view field : SplitFields(fields[3], ',')) {
+        const std::string_view member = SkipSpaces(field);
+        if (!member.empty()) row.members.emplace_back(member);
     }
     return true;
 }

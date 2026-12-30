@@ -19,8 +19,8 @@ struct InterfaceBaselineRow : ContainerScoped
     std::string name;
     std::string mac;   ///< Empty for interfaces without link-layer address.
     int64_t     mtu{0};
-    std::string state; ///< "up" / "down" (IFF_UP).
-    std::string type;  ///< "loopback" / "ethernet".
+    std::string state; ///< "up" when enabled and with a carrier, else "down".
+    std::string type;  ///< The host's names ("ethernet", "loopback"), empty for a type without one.
     uint64_t    rx_bytes{0};
     uint64_t    rx_packets{0};
     uint64_t    rx_errors{0};
@@ -39,7 +39,7 @@ struct NetworkAddressBaselineRow : ContainerScoped
     std::string protocol; ///< "ipv4" / "ipv6".
     std::string address;
     std::string netmask;
-    std::string broadcast; ///< Empty when the interface has none (lo, v6).
+    std::string broadcast; ///< Filled as on the host: "127.0.0.1" on lo, empty on v6.
 };
 
 struct InterfaceScan

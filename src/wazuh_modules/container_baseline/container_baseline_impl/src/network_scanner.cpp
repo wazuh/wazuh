@@ -158,7 +158,7 @@ void SetReportAllContainerSockets(bool all)
 bool IsListeningRow(const PortBaselineRow& row, int64_t ephemeral_low)
 {
     if (IsUdp(row)) return IsUnconnectedUdp(row) && row.source_port < ephemeral_low;
-    return row.interface_state == "listen";
+    return row.interface_state == "listening";
 }
 
 bool IsKeptWithAllSockets(const PortBaselineRow& row)
@@ -242,9 +242,9 @@ std::string TcpStateToString(const std::string& hex_state)
         case 0x07: return "close";
         case 0x08: return "close_wait";
         case 0x09: return "last_ack";
-        case 0x0A: return "listen";
+        case 0x0A: return "listening";
         case 0x0B: return "closing";
-        default:   return "unknown";
+        default:   return {};
     }
 }
 
@@ -292,7 +292,11 @@ std::vector<PortBaselineRow> ScanContainerNetwork(const std::string&        cont
     }
 
     DropDuplicateKeys(rows);
-    for (auto& row : rows) row.container_id = container_id;
+    for (auto& row : rows) {
+        row.container_id = container_id;
+        // Only the rules above need a UDP socket's state; host rows have none.
+        if (IsUdp(row)) row.interface_state.clear();
+    }
     return rows;
 }
 

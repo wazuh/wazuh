@@ -108,13 +108,13 @@ TEST(DecodeHexAddress, WrongLengthIpv4Fails)
 TEST(TcpStateToString, KnownStates)
 {
     EXPECT_EQ(TcpStateToString("01"), "established");
-    EXPECT_EQ(TcpStateToString("0A"), "listen");
+    EXPECT_EQ(TcpStateToString("0A"), "listening");
     EXPECT_EQ(TcpStateToString("06"), "time_wait");
 }
 
-TEST(TcpStateToString, UnknownStateFallsBack)
+TEST(TcpStateToString, UnknownStateIsEmpty)
 {
-    EXPECT_EQ(TcpStateToString("FF"), "unknown");
+    EXPECT_EQ(TcpStateToString("FF"), "");
 }
 
 TEST(ScanContainerNetwork, EmptyContainerIdReturnsEmpty)
@@ -145,8 +145,8 @@ TEST(ScanContainerNetwork, HostNetworkCollapseReturnsEmpty)
 
 TEST(IsListeningRow, KeepsOnlyListeningTcp)
 {
-    EXPECT_TRUE(IsListeningRow(Row("tcp", "listen", 80), 32768));
-    EXPECT_TRUE(IsListeningRow(Row("tcp6", "listen", 50000), 32768));
+    EXPECT_TRUE(IsListeningRow(Row("tcp", "listening", 80), 32768));
+    EXPECT_TRUE(IsListeningRow(Row("tcp6", "listening", 50000), 32768));
     EXPECT_FALSE(IsListeningRow(Row("tcp", "established", 80), 32768));
     EXPECT_FALSE(IsListeningRow(Row("tcp", "time_wait", 80), 32768));
 }
@@ -162,7 +162,7 @@ TEST(IsListeningRow, KeepsUnconnectedUdpBelowTheEphemeralRange)
 
 TEST(IsKeptWithAllSockets, KeepsEverySocketButTimeWait)
 {
-    for (const char* state : {"listen", "established", "syn_sent", "syn_recv", "fin_wait1", "fin_wait2",
+    for (const char* state : {"listening", "established", "syn_sent", "syn_recv", "fin_wait1", "fin_wait2",
                               "close", "close_wait", "last_ack", "closing"}) {
         EXPECT_TRUE(IsKeptWithAllSockets(Row("tcp", state, 80))) << state;
     }
@@ -183,7 +183,7 @@ TEST(DropDuplicateKeys, KeepsTheFirstRowOfEachKey)
     PortBaselineRow pending2 = pending1;
     pending2.destination_ip  = "10.0.0.8";
 
-    PortBaselineRow listener = Row("tcp", "listen", 8080);
+    PortBaselineRow listener = Row("tcp", "listening", 8080);
     listener.source_ip       = "10.0.0.2";
     listener.file_inode      = 1234;
 
@@ -230,7 +230,7 @@ TEST(ScanContainerNetwork, ReportsListenersButNotConnections)
     EXPECT_FALSE(HasPort(rows, "tcp", client.port));
     EXPECT_TRUE(std::all_of(rows.begin(), rows.end(), [](const PortBaselineRow& row)
     {
-        return row.interface_state == "listen" || row.interface_state == "close";
+        return row.interface_state == (row.network_transport.rfind("udp", 0) == 0 ? "" : "listening");
     }));
 }
 
@@ -261,5 +261,9 @@ TEST(ScanContainerNetwork, PortsAllAddsConnectionsAndUdp)
     SetReportAllContainerSockets(false);
 
     EXPECT_TRUE(HasPort(all, "udp", ephemeralUdp.port));
+    EXPECT_TRUE(std::all_of(all.begin(), all.end(), [](const PortBaselineRow& row)
+    {
+        return row.network_transport.rfind("udp", 0) != 0 || row.interface_state.empty();
+    }));
     EXPECT_TRUE(HasPort(all, "tcp", client.port));
 }

@@ -274,7 +274,7 @@ std::pair<std::string, std::string> BuildOsJson(const OsBaselineRow& row)
 {
     nlohmann::json data;
     // schema: wazuh-states-inventory-system nests the OS under host.os (no top-level
-    // "os", and no "family" slot — ID_LIKE is dropped). Kernel release -> host.os.kernel.release.
+    // "os"). Kernel release -> host.os.kernel.release.
     nlohmann::json os;
     os["name"]     = row.name;
     os["full"]     = row.full;
@@ -476,7 +476,7 @@ std::string BuildPortDbsyncRow(const PortBaselineRow& row)
     data["destination_port"]  = row.destination_port;
     data["file_inode"]        = static_cast<int64_t>(row.file_inode);
     data["interface_state"]   = row.interface_state;
-    data["process_pid"]       = row.process_pid;
+    data["process_pid"]       = row.process_pid > 0 ? row.process_pid : -1; // -1 marks no known owner.
     data["process_name"]      = row.process_name;
     return DumpRow(data);
 }
@@ -542,6 +542,8 @@ std::string BuildPackageDbsyncRow(const PackageBaselineRow& row)
     data["category"]     = row.category;
     data["source"]       = row.source;
     data["type"]         = row.format;
+    data["priority"]     = row.priority;
+    data["multiarch"]    = row.multiarch;
     data["path"]         = ""; // PK member — must be present, container packages carry no path.
     return DumpRow(data);
 }
@@ -552,10 +554,15 @@ std::string BuildOsDbsyncRow(const OsBaselineRow& row)
     data["os_name"]           = row.name;
     data["os_full"]           = row.full;
     data["os_version"]        = row.version;
+    data["os_major"]          = row.major;
+    data["os_minor"]          = row.minor;
+    data["os_patch"]          = row.patch;
+    data["os_build"]          = row.build;
     data["os_codename"]       = row.codename;
     data["os_platform"]       = row.platform;
     data["os_type"]           = "linux";
     data["os_kernel_release"] = row.kernel;
+    data["architecture"]      = row.architecture;
     return DumpRow(data);
 }
 

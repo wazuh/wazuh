@@ -10,6 +10,7 @@ constexpr ImageSourceFile kImageSourceFiles[] = {
     {"/etc/group", IMAGE_SOURCE_USERS, ImageSourceKind::File},
     {"/etc/os-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
     {"/usr/lib/os-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
+    {"/etc/centos-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
     {"/var/lib/dpkg/status", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     // Distroless dpkg: one status-format file per package, read when status is absent.
     {"/var/lib/dpkg/status.d", IMAGE_SOURCE_PACKAGES, ImageSourceKind::Directory},

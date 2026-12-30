@@ -5,15 +5,19 @@
 
 #include <gtest/gtest.h>
 
+#include <fstream>
+
 using wazuh::container_baseline::ContainerScope;
 using wazuh::container_baseline::FlagsToState;
 using wazuh::container_baseline::FormatMac;
 using wazuh::container_baseline::ScanContainerInterfaces;
 using wazuh::container_baseline::ScopeKind;
 
-TEST(FlagsToState, UpFlagMeansUp)
+TEST(FlagsToState, UpNeedsACarrier)
 {
-    EXPECT_EQ(FlagsToState(IFF_UP), "up");
+    EXPECT_EQ(FlagsToState(IFF_UP), "down");
+    EXPECT_EQ(FlagsToState(IFF_RUNNING), "down");
+    EXPECT_EQ(FlagsToState(IFF_UP | IFF_RUNNING), "up");
     EXPECT_EQ(FlagsToState(IFF_UP | IFF_RUNNING | IFF_LOOPBACK), "up");
 }
 
@@ -61,6 +65,17 @@ TEST(ScanContainerInterfaces, SelfScanFindsLoopback)
     }
     EXPECT_TRUE(lo_iface);
 
+    // The host takes the type from here: 1 is an Ethernet link.
+    for (const auto& iface : scan.interfaces)
+    {
+        std::ifstream file("/sys/class/net/" + iface.name + "/type");
+        int type = 0;
+        if (file >> type)
+        {
+            EXPECT_EQ(iface.type == "ethernet", type == 1) << iface.name;
+        }
+    }
+
     bool lo_addr = false;
     for (const auto& addr : scan.addresses)
     {
@@ -69,6 +84,7 @@ TEST(ScanContainerInterfaces, SelfScanFindsLoopback)
             lo_addr = true;
             EXPECT_EQ(addr.protocol, "ipv4");
             EXPECT_EQ(addr.netmask, "255.0.0.0");
+            EXPECT_EQ(addr.broadcast, "127.0.0.1");
         }
     }
     EXPECT_TRUE(lo_addr);

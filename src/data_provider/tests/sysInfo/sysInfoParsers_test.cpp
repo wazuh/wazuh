@@ -1257,3 +1257,124 @@ TEST_F(SysInfoParsersTest, SetOsFullKeepsAnExistingValue)
     setOsFull(output);
     EXPECT_EQ("Ubuntu 22.04", output["os_full"]);
 }
+
+TEST(UnixOsParserLineTest, ParsesBareValue)
+{
+    std::string key;
+    std::string value;
+    ASSERT_TRUE(UnixOsParser::parseLine("ID=debian", key, value));
+    EXPECT_EQ(key, "ID");
+    EXPECT_EQ(value, "debian");
+}
+
+TEST(UnixOsParserLineTest, ParsesDoubleQuotedValue)
+{
+    std::string key;
+    std::string value;
+    ASSERT_TRUE(UnixOsParser::parseLine("PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"", key, value));
+    EXPECT_EQ(key, "PRETTY_NAME");
+    EXPECT_EQ(value, "Debian GNU/Linux 12 (bookworm)");
+}
+
+TEST(UnixOsParserLineTest, ParsesSingleQuotedValue)
+{
+    std::string key;
+    std::string value;
+    ASSERT_TRUE(UnixOsParser::parseLine("NAME='Alpine Linux'", key, value));
+    EXPECT_EQ(value, "Alpine Linux");
+}
+
+TEST(UnixOsParserLineTest, UnescapesDoubleQuotedValue)
+{
+    std::string key;
+    std::string value;
+    ASSERT_TRUE(UnixOsParser::parseLine("NAME=\"a \\\"b\\\" \\\\c\"", key, value));
+    EXPECT_EQ(value, "a \"b\" \\c");
+}
+
+TEST(UnixOsParserLineTest, ParsesEmptyValue)
+{
+    std::string key;
+    std::string value;
+    ASSERT_TRUE(UnixOsParser::parseLine("VERSION_ID=", key, value));
+    EXPECT_EQ(key, "VERSION_ID");
+    EXPECT_TRUE(value.empty());
+}
+
+TEST(UnixOsParserLineTest, SkipsLeadingWhitespace)
+{
+    std::string key;
+    std::string value;
+    ASSERT_TRUE(UnixOsParser::parseLine("  ID=alpine", key, value));
+    EXPECT_EQ(value, "alpine");
+}
+
+TEST(UnixOsParserLineTest, RejectsBlankLine)
+{
+    std::string key;
+    std::string value;
+    EXPECT_FALSE(UnixOsParser::parseLine("", key, value));
+    EXPECT_FALSE(UnixOsParser::parseLine("   ", key, value));
+}
+
+TEST(UnixOsParserLineTest, RejectsComment)
+{
+    std::string key;
+    std::string value;
+    EXPECT_FALSE(UnixOsParser::parseLine("# comment", key, value));
+}
+
+TEST(UnixOsParserLineTest, RejectsLineWithoutEquals)
+{
+    std::string key;
+    std::string value;
+    EXPECT_FALSE(UnixOsParser::parseLine("NOEQUALS", key, value));
+    EXPECT_FALSE(UnixOsParser::parseLine("=value", key, value));
+}
+
+TEST(UnixOsParserLineTest, TrimsBlanksAroundTheValue)
+{
+    std::string key;
+    std::string value;
+    ASSERT_TRUE(UnixOsParser::parseLine("VERSION=\"9.4 (Plow)\" \t\r", key, value));
+    EXPECT_EQ(value, "9.4 (Plow)");
+}
+
+TEST(UnixOsParserLineTest, SingleQuotedVersionIsSplitAndTheLastRepeatedKeyWins)
+{
+    std::istringstream file {"NAME='My OS'\nVERSION='1.2'\nVERSION='3.4 (x)'\n"};
+    nlohmann::json output;
+    ASSERT_TRUE(UnixOsParser().parseFile(file, output));
+    EXPECT_EQ("My OS", output.at("os_name"));
+    EXPECT_EQ("3.4 (x)", output.at("os_version"));
+    EXPECT_EQ("3", output.at("os_major"));
+    EXPECT_EQ("4", output.at("os_minor"));
+}
+
+TEST(UnixOsParserLineTest, OverlongVersionIsNotSplit)
+{
+    std::istringstream file {"NAME=x\nVERSION_ID=" + std::string(60000, '1') + "\n"};
+    nlohmann::json output;
+    ASSERT_TRUE(UnixOsParser().parseFile(file, output));
+    EXPECT_FALSE(output.contains("os_major"));
+}
+
+TEST(UnixOsParserLineTest, ToleratesTrailingTextAndUnbalancedQuotes)
+{
+    const std::vector<std::pair<std::string, std::string>> CASES
+    {
+        {"VERSION=\"9.4\" # note", "9.4"},
+        {"VERSION='9.4' # note", "9.4"},
+        {"VERSION=\"9.4", "9.4"},
+        {"VERSION=9.4\"", "9.4"},
+        {"VERSION=\"a\\b \\$c\"", "a\\b $c"}
+    };
+
+    for (const auto& testCase : CASES)
+    {
+        std::string key;
+        std::string value;
+        ASSERT_TRUE(UnixOsParser::parseLine(testCase.first, key, value));
+        EXPECT_EQ(value, testCase.second) << testCase.first;
+    }
+}

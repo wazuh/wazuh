@@ -1,5 +1,6 @@
 #include "process_scanner.hpp"
 
+#include "processes/processArgs.h"
 #include "timeHelper.h"
 
 #include <time.h>
@@ -11,6 +12,7 @@
 #endif
 
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -89,6 +91,7 @@ ProcStat ReadProcStat(pid_t pid)
     return out;
 }
 
+/// argv[0], which can be empty, and the arguments that are not.
 std::vector<std::string> ReadCmdline(pid_t pid)
 {
     std::vector<std::string> args;
@@ -97,7 +100,7 @@ std::vector<std::string> ReadCmdline(pid_t pid)
 
     // Not a stream iterator, which throws when the process exits after the open.
     for (std::string arg; std::getline(f, arg, '\0');) {
-        if (!arg.empty()) args.push_back(arg);
+        if (args.empty() || !arg.empty()) args.push_back(arg);
     }
     return args;
 }
@@ -116,22 +119,6 @@ int64_t BootTimeEpochSeconds()
         }
     }
     return 0;
-}
-
-std::string ProcessStateToString(char state)
-{
-    switch (state) {
-        case 'R': return "running";
-        case 'S': return "sleeping";
-        case 'D': return "disk_sleep";
-        case 'Z': return "zombie";
-        case 'T': return "stopped";
-        case 't': return "tracing_stop";
-        case 'X':
-        case 'x': return "dead";
-        case 'I': return "idle";
-        default:  return "unknown";
-    }
 }
 
 } // namespace
@@ -168,24 +155,25 @@ std::vector<ProcessBaselineRow> ScanContainerProcesses(const std::string&       
 
         ProcessBaselineRow row;
         row.pid         = std::to_string(pid);
-        row.name        = stat.comm;
-        row.state       = ProcessStateToString(stat.state);
+        row.state       = std::string(1, stat.state);
         row.parent_pid  = stat.ppid;
         row.utime       = stat.utime;
         row.stime       = stat.stime;
 
-        const auto argv = ReadCmdline(pid);
-        row.args_count  = static_cast<int64_t>(argv.size());
-        if (!argv.empty()) {
-            row.command_line = argv[0];
-            for (size_t i = 1; i < argv.size(); ++i) {
-                if (i > 1) row.args += ' ';
-                row.args += argv[i];
-            }
-        } else {
-            // No cmdline (kernel thread or zero-page process) — fall back to comm.
-            row.command_line = stat.comm;
+        std::vector<std::string> args = ReadCmdline(pid);
+        std::string executable;
+        if (!args.empty()) {
+            executable = std::move(args.front());
+            args.erase(args.begin());
         }
+
+        // As on the host: comm is cut at 15 characters, so it only names a
+        // process without a command line.
+        row.name         = std::filesystem::path(executable).filename().string();
+        if (row.name.empty()) row.name = stat.comm;
+        row.command_line = ProcessArgs::commandLine(executable, args);
+        row.args         = ProcessArgs::encode(args);
+        row.args_count   = static_cast<int64_t>(args.size());
 
         if (clk_tck > 0 && boot_epoch > 0) {
             // Schema expects process.start as ISO8601 (or an epoch number, but this

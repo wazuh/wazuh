@@ -27,6 +27,8 @@ struct PackageBaselineRow : ContainerScoped
     std::string category;
     std::string source;
     std::string format;
+    std::string priority;  ///< dpkg only.
+    std::string multiarch; ///< dpkg only.
 };
 
 /// @brief Which package database(s) a rootfs carries. A normal image has

@@ -180,6 +180,7 @@ extern "C" int cbaseline_run_fim_dbsync_container(const char*                con
 }
 
 extern "C" int cbaseline_run_syscollector_dbsync(const char*                connector_socket_path,
+                                                  unsigned int               classes,
                                                   cb_dbsync_row_sink_t       sink,
                                                   cb_container_context_sink_t context_sink,
                                                   cb_container_status_sink_t status_sink,
@@ -190,7 +191,8 @@ extern "C" int cbaseline_run_syscollector_dbsync(const char*                conn
     return RunSyscollectorDbsyncBaseline(connector_socket_path,
                                          MakeRowSink(sink, user_data),
                                          MakeStatusSink(status_sink, user_data),
-                                         MakeContextSink(context_sink, user_data));
+                                         MakeContextSink(context_sink, user_data),
+                                         classes);
 }
 
 extern "C" int cbaseline_run_syscollector_dbsync_for(const char*                connector_socket_path,

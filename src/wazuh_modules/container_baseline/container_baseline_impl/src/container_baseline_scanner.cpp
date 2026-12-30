@@ -750,13 +750,14 @@ int RunFimDbsyncBaselineForContainer(const std::string&                connector
 int RunSyscollectorDbsyncBaseline(const std::string&         connector_socket_path,
                                   const DbsyncRowSink&       sink,
                                   const ContainerStatusSink& status_sink,
-                                  const ContainerContextSink& context_sink)
+                                  const ContainerContextSink& context_sink,
+                                  unsigned                    classes)
 {
     const auto pids = PidIndex::Build();
 
     return RunSyscollectorDbsyncBaselineFrom(
         [&connector_socket_path]() { return DiscoverContainers(connector_socket_path); },
-        pids, sink, status_sink, context_sink);
+        pids, sink, status_sink, context_sink, [classes](const std::string&) { return classes; });
 }
 
 int RunSyscollectorDbsyncBaselineForContainers(const std::string&                     connector_socket_path,

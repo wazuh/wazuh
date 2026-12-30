@@ -32,6 +32,7 @@
 
 #define SYSCOLLECTOR_FRIEND_TEST_DECLARATIONS                                                                          \
     friend class SyscollectorIdentityTest;                                                                             \
+    friend class SyscollectorContainerCollectorsTest;                                                                  \
     FRIEND_TEST(SyscollectorImpTest, AdmissionRetractsAndRestoresRetainedRows);                                        \
     FRIEND_TEST(SyscollectorImpTest, StartupLimitsLeaveWithheldRowsUntilAdmissionIsKnown);                             \
     FRIEND_TEST(SyscollectorImpTest, AnUnheardContainerVerdictFiltersSyncAndContextRows);                              \

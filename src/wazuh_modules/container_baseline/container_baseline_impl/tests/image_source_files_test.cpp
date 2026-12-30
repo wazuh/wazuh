@@ -32,6 +32,7 @@ TEST(ImageSourceFiles, EachFileFeedsOneCachedPart)
 
     std::size_t count = 0;
     const auto* files = ImageSourceFiles(count);
+    std::size_t os = 0;
 
     for (std::size_t i = 0; i < count; ++i)
     {
@@ -42,11 +43,14 @@ TEST(ImageSourceFiles, EachFileFeedsOneCachedPart)
         {
             expected = IMAGE_SOURCE_USERS;
         }
-        else if (path == "/etc/os-release" || path == "/usr/lib/os-release")
+        else if (path == "/etc/os-release" || path == "/usr/lib/os-release" || path == "/etc/centos-release")
         {
             expected = IMAGE_SOURCE_OS;
         }
 
         EXPECT_EQ(files[i].classes, expected) << path;
+        os += expected == IMAGE_SOURCE_OS ? 1 : 0;
     }
+
+    EXPECT_EQ(os, 3u);
 }

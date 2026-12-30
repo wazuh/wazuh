@@ -73,7 +73,14 @@ static void findMajorMinorVersionInString(const std::string& in,
     static const std::regex MAJOR_VERSION_PATTERN{"^([0-9]+)\\.*"};
     static const std::regex MINOR_VERSION_PATTERN{"^[0-9]+\\.([0-9]+)\\.*"};
     static const std::regex PATCH_VERSION_PATTERN{"^[0-9]+\\.[0-9]+\\.([0-9]+)\\.*"};
+    // std::regex recurses once per character: a long enough value overflows the stack.
+    constexpr size_t MAX_VERSION_LENGTH {256};
     std::string version;
+
+    if (in.size() > MAX_VERSION_LENGTH)
+    {
+        return;
+    }
 
     if (Utils::findRegexInString(in, version, MAJOR_VERSION_PATTERN, 1))
     {
@@ -123,9 +130,51 @@ static bool findVersionInStream(std::istream& in,
     return ret;
 }
 
+bool UnixOsParser::parseLine(const std::string& line, std::string& key, std::string& value)
+{
+    static const std::string BLANKS{" \t\r"};
+    static const std::string ESCAPABLE{"\"\\$`"};
+    const std::string entry {Utils::trim(line, BLANKS)};
+    const size_t separator {entry.find('=')};
+
+    if (separator == std::string::npos || separator == 0 || entry.front() == '#')
+    {
+        return false;
+    }
+
+    key = Utils::trim(entry.substr(0, separator), BLANKS);
+    value = Utils::trim(entry.substr(separator + 1), BLANKS);
+
+    const char quote {value.empty() ? '\0' : value.front()};
+
+    if (quote == '"' || quote == '\'')
+    {
+        std::string unquoted;
+
+        for (size_t i = 1; i < value.size(); ++i)
+        {
+            if (value[i] == quote)
+            {
+                // Anything after the closing quote, such as a comment, is ignored.
+                value = Utils::trim(unquoted, BLANKS);
+                return true;
+            }
+
+            if (quote == '"' && value[i] == '\\' && i + 1 < value.size() && ESCAPABLE.find(value[i + 1]) != std::string::npos)
+            {
+                ++i;
+            }
+
+            unquoted.push_back(value[i]);
+        }
+    }
+
+    value = Utils::trim(value, BLANKS + '"');
+    return true;
+}
+
 bool UnixOsParser::parseFile(std::istream& in, nlohmann::json& output)
 {
-    constexpr auto SEPARATOR{'='};
     static const std::vector<std::pair<std::string, std::string>> KEY_MAPPING
     {
         {"NAME",             "os_name"},
@@ -136,7 +185,30 @@ bool UnixOsParser::parseFile(std::istream& in, nlohmann::json& output)
         {"VERSION_CODENAME", "os_codename"},
         {"RHEL_VERSION",     "rhel_version"}
     };
-    const auto ret {parseUnixFile(KEY_MAPPING, SEPARATOR, in, output)};
+    std::map<std::string, std::string> fields;
+    std::string line;
+    std::string key;
+    std::string value;
+    bool ret {false};
+
+    while (std::getline(in, line))
+    {
+        if (parseLine(line, key, value))
+        {
+            fields[key] = value;
+        }
+    }
+
+    for (const auto& mapping : KEY_MAPPING)
+    {
+        const auto field {fields.find(mapping.first)};
+
+        if (field != fields.end() && !output.contains(mapping.second))
+        {
+            output[mapping.second] = field->second;
+            ret = true;
+        }
+    }
 
     if (ret)
     {
