@@ -197,3 +197,75 @@ def test_filter_and_sort_bucket_files_without_valid_date(only_logs_after):
     else:
         assert filtered_sorted_files == expected + [file['Key'] for file in invalid_files]
 
+
+@pytest.mark.parametrize('log_key, expected_date', [
+    ('AWSLogs/123456789012/Config/eu-west-1/2026/12/19/ConfigSnapshot/example.json.gz', 20261219),
+    ('AWSLogs/123456789012/Config/eu-west-1/2026/1/6/ConfigHistory/123456789012_Config_eu-west-1_'
+     'ConfigHistory_20260106T020500Z.json.gz', 20260106),
+    ('custom/2025/01/01/AWSLogs/123456789012/Config/eu-west-1/2026/12/19/ConfigSnapshot/example.json.gz', 20261219),
+])
+def test_aws_config_bucket_get_creation_date(log_key, expected_date):
+    """Test 'get_creation_date' reads the date from the key folder for AWS Config, including unpadded dates."""
+    instance = utils.get_mocked_bucket(class_=config.AWSConfigBucket)
+    assert instance.get_creation_date({'Key': log_key}) == expected_date
+
+
+def _prepare_config_database(bucket, custom_database):
+    bucket.db_connector = custom_database
+    bucket.db_cursor = custom_database.cursor()
+    custom_database.execute(bucket.sql_create_table.format(table_name=bucket.db_table_name))
+
+
+def test_aws_config_bucket_db_maintenance_keeps_newest_by_created_date(custom_database):
+    """Test 'db_maintenance' keeps the newest AWS Config records by created_date, so an unpadded date path such as
+    12/19 is not removed ahead of 12/5."""
+    bucket = utils.get_mocked_bucket(class_=config.AWSConfigBucket, bucket=utils.TEST_BUCKET)
+    _prepare_config_database(bucket, custom_database)
+    bucket.retain_db_records = 500
+    parameters = {
+        'bucket_path': bucket.bucket_path,
+        'aws_account_id': utils.TEST_ACCOUNT_ID,
+        'aws_region': utils.TEST_REGION,
+    }
+    prefix = f'{bucket.get_full_prefix(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)}2026/'
+    insert = bucket.sql_mark_complete.format(table_name=bucket.db_table_name)
+    for number in range(500):
+        custom_database.execute(insert, {
+            **parameters,
+            'log_key': f'{prefix}12/5/ConfigHistory/example-{number:04d}.json.gz',
+            'created_date': 20261205,
+        })
+    snapshot_key = f'{prefix}12/19/ConfigSnapshot/example.json.gz'
+    custom_database.execute(insert, {**parameters, 'log_key': snapshot_key, 'created_date': 20261219})
+
+    bucket.db_maintenance(aws_account_id=utils.TEST_ACCOUNT_ID, aws_region=utils.TEST_REGION)
+
+    remaining = {row[0] for row in custom_database.execute('SELECT log_key FROM config')}
+    assert snapshot_key in remaining
+    assert len(remaining) == 500
+
+
+def test_aws_config_bucket_db_maintenance_orders_dates_before_keys(custom_database):
+    """Test 'db_maintenance' orders AWS Config records by date before log_key when timestamps differ."""
+    bucket = utils.get_mocked_bucket(class_=config.AWSConfigBucket, bucket=utils.TEST_BUCKET)
+    _prepare_config_database(bucket, custom_database)
+    bucket.retain_db_records = 2
+    parameters = {
+        'bucket_path': bucket.bucket_path,
+        'aws_account_id': utils.TEST_ACCOUNT_ID,
+        'aws_region': utils.TEST_REGION,
+    }
+    prefix = f'{bucket.get_full_prefix(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)}2026/'
+    insert = bucket.sql_mark_complete.format(table_name=bucket.db_table_name)
+    keys = [
+        (f'{prefix}12/10/ConfigHistory/newer.json.gz', 20261210),
+        (f'{prefix}12/9/ConfigHistory/older-a.json.gz', 20261209),
+        (f'{prefix}12/9/ConfigHistory/older-b.json.gz', 20261209),
+    ]
+    for log_key, created_date in keys:
+        custom_database.execute(insert, {**parameters, 'log_key': log_key, 'created_date': created_date})
+
+    bucket.db_maintenance(aws_account_id=utils.TEST_ACCOUNT_ID, aws_region=utils.TEST_REGION)
+
+    remaining = {row[0] for row in custom_database.execute('SELECT log_key FROM config')}
+    assert remaining == {keys[0][0], keys[2][0]}
