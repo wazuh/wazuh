@@ -11,7 +11,7 @@
   metadata:
     resource_type: finding
     service_type: inspector
-    aws_profile: default
+    aws_profile: inspector_tests
     only_logs_after: 2025-SEP-15
     discard_field: status
     discard_regex: ACTIVE
