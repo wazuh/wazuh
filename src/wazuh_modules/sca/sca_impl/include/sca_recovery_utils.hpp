@@ -13,6 +13,7 @@
 #include <dbsync.hpp>
 #include <idbsync.hpp>
 #include <json.hpp>
+#include <sca_check_normalizer.hpp>
 #include <sca_field_decoder.hpp>
 #include <sca_reason_sanitizer.hpp>
 #include <string>
@@ -37,6 +38,8 @@ namespace sca
         /// @param check Check JSON object (modified in place)
         inline void normalizeCheckForStateful(nlohmann::json& check)
         {
+            sca::RemoveEmptyMetadata(check);
+
             if (check.contains("refs") && check["refs"].is_string())
             {
                 check["references"] = stringToJsonArray(check["refs"].get<std::string>());
@@ -55,17 +58,7 @@ namespace sca
                 }
             }
 
-            if (check.contains("mitre") && check["mitre"].is_string())
-            {
-                try
-                {
-                    check["mitre"] = nlohmann::json::parse(check["mitre"].get<std::string>());
-                }
-                catch (const nlohmann::json::parse_error&)
-                {
-                    check.erase("mitre");
-                }
-            }
+            sca::NormalizeMitre(check);
 
             if (check.contains("rules") && check["rules"].is_string())
             {

@@ -1,6 +1,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <dbsync.hpp>
+#include <sca_checksum.hpp>
 #include <sca_policy.hpp>
 #include <sca_policy_loader.hpp>
 #include <sca_policy_loader_mock.hpp>
@@ -664,4 +666,134 @@ TEST_F(ScaPolicyLoaderTest, UpdateCheckResult_ValidCheck)
     {
         nullLoader.UpdateCheckResult(check);
     });
+}
+
+TEST_F(ScaPolicyLoaderTest, NormalizeDataWithChecksum_AbsentMetadataIsSentEmpty)
+{
+    ScaPolicyLoaderMock policyLoader;
+    const nlohmann::json check = {{"id", "check1"}, {"policy_id", "policy1"}, {"name", "Check"}, {"mitre", ""}, {"references", nullptr}};
+
+    const auto result = policyLoader.NormalizeDataWithChecksum(nlohmann::json::array({check}), SCA_CHECK_TABLE_NAME);
+
+    for (const auto* column : {"description", "rationale", "remediation", "refs", "compliance", "mitre"})
+    {
+        ASSERT_TRUE(result[0].contains(column)) << column;
+        EXPECT_EQ(result[0][column], "") << column;
+    }
+
+    // Same checksum as a row without those columns, so an upgrade does not change the stored checks.
+    EXPECT_EQ(result[0]["checksum"], sca::calculateChecksum({{"id", "check1"}, {"policy_id", "policy1"}, {"name", "Check"}}));
+}
+
+// Against a real database: what is stored for a column that the new row does not carry depends on DBSync.
+TEST_F(ScaPolicyLoaderTest, MetadataRemovedFromACheckIsCleared)
+{
+    const auto dbSync = std::make_shared<DBSync>(
+                            HostType::AGENT, DbEngineType::SQLITE3, ":memory:",
+                            "CREATE TABLE sca_policy (id TEXT PRIMARY KEY, name TEXT, file TEXT, description TEXT, refs TEXT);"
+                            "CREATE TABLE sca_check (checksum TEXT NOT NULL, id TEXT PRIMARY KEY, policy_id TEXT, name TEXT, "
+                            "description TEXT, rationale TEXT, remediation TEXT, refs TEXT, result TEXT DEFAULT 'Not run', "
+                            "reason TEXT, condition TEXT, compliance TEXT, mitre TEXT, rules TEXT, "
+                            "regex_type TEXT DEFAULT 'pcre2', version INTEGER NOT NULL DEFAULT 1, sync INTEGER NOT NULL DEFAULT 0);");
+    const SCAPolicyLoader loader({}, mockFileSystem, dbSync);
+
+    size_t changedChecks = 0;
+    const auto load = [&](const nlohmann::json & check)
+    {
+        loader.SyncPoliciesAndReportDelta({{"policies", {{{"id", "policy1"}}}}, {"checks", {check}}},
+                                          [&changedChecks](auto, auto checks)
+        {
+            changedChecks = checks.size();
+        });
+    };
+    const auto stored = [&dbSync]()
+    {
+        nlohmann::json row;
+        dbSync->selectRows(SelectQuery::builder().table("sca_check").columnList({"compliance", "mitre", "checksum"}).build().query(),
+                           [&row](ReturnTypeCallback type, const nlohmann::json & data)
+        {
+            if (type == SELECTED)
+            {
+                row = data;
+            }
+        });
+        return row;
+    };
+
+    const nlohmann::json bare = {{"id", "check1"}, {"policy_id", "policy1"}, {"name", "Check"}, {"condition", "all"}};
+    auto full = bare;
+    full["compliance"] = {{"pci_dss", {"2.2"}}};
+    full["mitre"] = {{"tactic", {{"id", {"TA0005"}}}}};
+
+    load(full);
+    EXPECT_EQ(changedChecks, 1u);
+    const auto before = stored();
+    EXPECT_EQ(before["compliance"], full["compliance"].dump());
+    EXPECT_EQ(before["mitre"], full["mitre"].dump());
+
+    load(bare);
+    EXPECT_EQ(changedChecks, 1u);
+    const auto after = stored();
+    EXPECT_EQ(after["compliance"], "");
+    EXPECT_EQ(after["mitre"], "");
+    EXPECT_NE(after["checksum"], before["checksum"]);
+
+    // Keys left without a value in the policy file are the same as absent ones.
+    auto valueless = bare;
+    valueless["compliance"] = nullptr;
+    valueless["mitre"] = ""; // What the YAML reader gives for "mitre:"
+    load(valueless);
+    EXPECT_EQ(changedChecks, 0u);
+
+    // The empty columns are not reported as a change at every scan.
+    load(bare);
+    EXPECT_EQ(changedChecks, 0u);
+}
+
+TEST_F(ScaPolicyLoaderTest, RuleErrorIsLoggedAsAnErrorOnlyWhenItIsNew)
+{
+    EXPECT_CALL(*mockFileSystem, exists(::testing::_)).WillRepeatedly(::testing::Return(true));
+
+    int errors = 0;
+    LoggingHelper::setLogCallback([&errors](const modules_log_level_t level, const char* log)
+    {
+        errors += level == LOG_ERROR && std::string(log).find("Failed to parse rule of check 'check1'") == 0;
+    });
+
+    std::string rule = "x:/bad";
+    const auto yamlToJson = [&rule](const std::string&) -> nlohmann::json
+    {
+        return {{"policy", {{"id", "policy1"}}},
+            {"checks", {{{"id", "check1"}, {"name", "Check"}, {"condition", "all"}, {"rules", {rule}}}}}};
+    };
+
+    RuleErrorsByFile ruleErrors;
+    std::vector<sca::PolicyData> policies {{"policy.yml", true, false}};
+    // A new loader at every scan, as the module does.
+    const auto scan = [&]()
+    {
+        errors = 0;
+        const SCAPolicyLoader loader(policies, mockFileSystem, nullptr);
+        loader.LoadPolicies(30, false, [](auto, auto) {}, yamlToJson, &ruleErrors);
+        return errors;
+    };
+
+    EXPECT_EQ(scan(), 1);
+    EXPECT_EQ(scan(), 0);
+
+    rule = "y:/other";
+    EXPECT_EQ(scan(), 1);
+
+    // The same file configured twice is skipped the second time, which must not forget its errors.
+    policies.push_back(policies.front());
+    EXPECT_EQ(scan(), 0);
+    EXPECT_EQ(scan(), 0);
+
+    // Fixed and broken again: it is a new error.
+    rule = "f:/etc/hostname";
+    EXPECT_EQ(scan(), 0);
+    rule = "y:/other";
+    EXPECT_EQ(scan(), 1);
+
+    LoggingHelper::setLogCallback([](const modules_log_level_t, const char*) {});
 }

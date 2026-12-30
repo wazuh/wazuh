@@ -322,7 +322,8 @@ void SecurityConfigurationAssessment::Run()
                     firstSyncCompleted);
                 eventHandler.ReportPoliciesDelta(policyData, checksData);
             },
-            m_yamlToJsonFunc
+            m_yamlToJsonFunc,
+            &m_loggedRuleErrors
         );
         // *INDENT-ON*
 
@@ -1578,6 +1579,8 @@ SnapshotSyncResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(
             return {std::move(dataCleanResult), false};
         }
 
+        std::vector<nlohmann::json> rejectedChecks;
+
         for (const auto& check : checks)
         {
             if (!check.contains("id") || !check.contains("version") || !check.contains("policy_id"))
@@ -1637,6 +1640,7 @@ SnapshotSyncResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(
                         LoggingHelper::getInstance().log(LOG_ERROR, "Raw event that failed validation: " + payload);
                         LoggingHelper::getInstance().log(LOG_DEBUG, "Skipping invalid SCA snapshot event for check " + checkId);
                         shouldPersist = false;
+                        rejectedChecks.push_back(check);
                     }
                 }
                 else
@@ -1666,6 +1670,14 @@ SnapshotSyncResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(
 
                 LoggingHelper::getInstance().log(LOG_DEBUG_VERBOSE, "Stateful event queued: " + payload);
             }
+        }
+
+        if (!rejectedChecks.empty())
+        {
+            // The index does not hold them, so keeping them in the table checksum would fail every integrity
+            // check from now on. The next scan stores them again and validates them as new checks.
+            const SCAEventHandler eventHandler(m_dBSync, m_pushStatelessMessage, m_pushStatefulMessage, m_syncManager);
+            eventHandler.DiscardRejectedChecks(std::move(rejectedChecks));
         }
 
         LoggingHelper::getInstance().log(LOG_DEBUG, "Triggering full synchronization for SCA " + syncReason);

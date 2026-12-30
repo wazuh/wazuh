@@ -1,3 +1,4 @@
+#include <sca_check_normalizer.hpp>
 #include <sca_checksum.hpp>
 #include <sca_event_handler.hpp>
 #include <sca_field_decoder.hpp>
@@ -8,8 +9,6 @@
 #include <hashHelper.h>
 #include <stringHelper.h>
 #include <timeHelper.h>
-
-#include <array>
 
 #include "logging_helper.hpp"
 #include "agent_sync_protocol.hpp"
@@ -167,6 +166,20 @@ void SCAEventHandler::ReportPoliciesDelta(
     {
         m_syncManager->applyDeferredUpdates();
         m_syncManager->clearBatchAllowedIds();
+    }
+}
+
+void SCAEventHandler::DiscardRejectedChecks(std::vector<nlohmann::json> rejectedChecks) const
+{
+    for (auto& check : rejectedChecks)
+    {
+        HandleFailedChecks({std::move(check)});
+
+        if (m_syncManager)
+        {
+            // Stores the sync flag of the check promoted to its place, so the next one does not promote it again.
+            m_syncManager->applyDeferredUpdates();
+        }
     }
 }
 
@@ -828,6 +841,8 @@ nlohmann::json SCAEventHandler::StringToJsonArray(const std::string& input) cons
 
 void SCAEventHandler::NormalizeCheck(nlohmann::json& check) const
 {
+    sca::RemoveEmptyMetadata(check);
+
     if (!check.contains("name") && check.contains("title") && check["title"].is_string())
     {
         check["name"] = check["title"];
@@ -856,59 +871,7 @@ void SCAEventHandler::NormalizeCheck(nlohmann::json& check) const
         }
     }
 
-    if (check.contains("mitre") && check["mitre"].is_string())
-    {
-        try
-        {
-            check["mitre"] = nlohmann::json::parse(check["mitre"].get<std::string>());
-        }
-        catch (const nlohmann::json::parse_error&)
-        {
-            check.erase("mitre");
-        }
-    }
-
-    if (check.contains("mitre") && check["mitre"].is_object())
-    {
-        static const std::array<const char*, 3> MITRE_FIELDS = {"tactic", "technique", "subtechnique"};
-        static const std::array<const char*, 2> MITRE_SUBFIELDS = {"id", "name"};
-
-        for (const auto* field : MITRE_FIELDS)
-        {
-            if (!check["mitre"].contains(field))
-            {
-                continue;
-            }
-
-            auto& mitreField = check["mitre"][field];
-
-            // Each tactic/technique/subtechnique is an object holding "id" and "name" lists.
-            if (!mitreField.is_object())
-            {
-                check["mitre"].erase(field);
-                continue;
-            }
-
-            for (const auto* subfield : MITRE_SUBFIELDS)
-            {
-                if (mitreField.contains(subfield) && !mitreField[subfield].is_array())
-                {
-                    // Keep schema alignment by dropping invalid mitre subfield types.
-                    mitreField.erase(subfield);
-                }
-            }
-
-            if (mitreField.empty())
-            {
-                check["mitre"].erase(field);
-            }
-        }
-
-        if (check["mitre"].empty())
-        {
-            check.erase("mitre");
-        }
-    }
+    sca::NormalizeMitre(check);
 
     if (check.contains("rules") && check["rules"].is_string())
     {

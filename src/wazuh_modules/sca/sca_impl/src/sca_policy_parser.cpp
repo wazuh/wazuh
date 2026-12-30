@@ -17,43 +17,6 @@
 
 namespace
 {
-    /// Builds the evaluator of one rule of a check or of the policy requirements, and the rule's text as it is
-    /// stored. A rule that cannot be evaluated is kept, as a rule that is never resolved: leaving it out would
-    /// evaluate its condition over the other rules only, and could pass a check that was never fully evaluated.
-    std::unique_ptr<IRuleEvaluator> BuildRuleEvaluator(const nlohmann::json& rule,
-                                                       std::string& ruleText,
-                                                       const int commandsTimeout,
-                                                       const bool commandsEnabled,
-                                                       const std::string& owner,
-                                                       const std::filesystem::path& filename)
-    {
-        std::unique_ptr<IRuleEvaluator> evaluator;
-
-        if (rule.is_string())
-        {
-            ruleText = rule.get<std::string>();
-            evaluator = RuleEvaluatorFactory::CreateEvaluator(ruleText, commandsTimeout, commandsEnabled);
-        }
-        else
-        {
-            ruleText = rule.dump();
-            PolicyEvaluationContext ctx;
-            ctx.rule = ruleText;
-            ctx.source = ruleText;
-            evaluator = std::make_unique<UnresolvableRuleEvaluator>(std::move(ctx), "Rule " + ruleText + " is not a string");
-        }
-
-        if (dynamic_cast<const UnresolvableRuleEvaluator*>(evaluator.get()) != nullptr)
-        {
-            LoggingHelper::getInstance().log(LOG_ERROR,
-                                             "Failed to parse rule of " + owner + " in policy file '" + filename.string() +
-                                             "': " + evaluator->GetUnresolvedReason() +
-                                             ". It is kept, and reported as not evaluable.");
-        }
-
-        return evaluator;
-    }
-
     void ValidateConditionString(const std::string& value)
     {
         if (!(value == "any" || value == "none" || value == "all"))
@@ -105,8 +68,10 @@ namespace
     }
 } // namespace
 
-PolicyParser::PolicyParser(const std::filesystem::path& filename, const int commandsTimeout, const bool commandsEnabled, YamlToJsonFunc yamlToJsonFunc)
-    : m_filename(filename)
+PolicyParser::PolicyParser(const std::filesystem::path& filename, const int commandsTimeout, const bool commandsEnabled, YamlToJsonFunc yamlToJsonFunc,
+                           std::unordered_set<std::string> knownRuleErrors)
+    : m_knownRuleErrors(std::move(knownRuleErrors))
+    , m_filename(filename)
     , m_commandsTimeout(commandsTimeout)
     , m_commandsEnabled(commandsEnabled)
     , m_yamlToJsonFunc(std::move(yamlToJsonFunc))
@@ -142,6 +107,41 @@ PolicyParser::PolicyParser(const std::filesystem::path& filename, const int comm
         LoggingHelper::getInstance().log(LOG_ERROR, std::string("Error parsing YAML file: ") + e.what());
         m_jsonDocument = nlohmann::json{};
     }
+}
+
+/// Builds the evaluator of one rule of a check or of the policy requirements, and the rule's text as it is
+/// stored. A rule that cannot be evaluated is kept, as a rule that is never resolved: leaving it out would
+/// evaluate its condition over the other rules only, and could pass a check that was never fully evaluated.
+std::unique_ptr<IRuleEvaluator> PolicyParser::BuildRule(const nlohmann::json& rule, std::string& ruleText, const std::string& owner)
+{
+    std::unique_ptr<IRuleEvaluator> evaluator;
+
+    if (rule.is_string())
+    {
+        ruleText = rule.get<std::string>();
+        evaluator = RuleEvaluatorFactory::CreateEvaluator(ruleText, m_commandsTimeout, m_commandsEnabled);
+    }
+    else
+    {
+        ruleText = rule.dump();
+        PolicyEvaluationContext ctx;
+        ctx.rule = ruleText;
+        ctx.source = ruleText;
+        evaluator = std::make_unique<UnresolvableRuleEvaluator>(std::move(ctx), "Rule " + ruleText + " is not a string");
+    }
+
+    if (dynamic_cast<const UnresolvableRuleEvaluator*>(evaluator.get()) != nullptr)
+    {
+        const std::string error = "Failed to parse rule of " + owner + " in policy file '" + m_filename.string() +
+                                  "': " + evaluator->GetUnresolvedReason() +
+                                  ". It is kept, and reported as not evaluable.";
+
+        // The policies are parsed again at every scan
+        LoggingHelper::getInstance().log(m_knownRuleErrors.count(error) != 0 ? LOG_DEBUG : LOG_ERROR, error);
+        m_ruleErrors.insert(error);
+    }
+
+    return evaluator;
 }
 
 std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAndChecks)
@@ -237,8 +237,7 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
                 for (const auto& rule : requirementsNode["rules"])
                 {
                     std::string ruleText;
-                    requirements.rules.push_back(BuildRuleEvaluator(
-                                                     rule, ruleText, m_commandsTimeout, m_commandsEnabled, "the requirements", m_filename));
+                    requirements.rules.push_back(BuildRule(rule, ruleText, "the requirements"));
                     requirementsOutput["rules"].push_back(ruleText);
                 }
             }
@@ -342,8 +341,7 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
                     for (const auto& rule : checkNode["rules"])
                     {
                         std::string ruleText;
-                        check.rules.push_back(BuildRuleEvaluator(
-                                                  rule, ruleText, m_commandsTimeout, m_commandsEnabled, "check '" + checkId + "'", m_filename));
+                        check.rules.push_back(BuildRule(rule, ruleText, "check '" + checkId + "'"));
                         checkOutput["rules"].push_back(ruleText);
                     }
                 }
