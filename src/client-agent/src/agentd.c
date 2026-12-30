@@ -122,6 +122,20 @@ static void publish_pid_files(uid_t uid, gid_t gid)
     }
 }
 
+static void stop_started_daemons(void)
+{
+    if (!pid_files_published) {
+        return;
+    }
+
+    signal(SIGTERM, SIG_IGN);
+    setenv("WAZUH_CONTROL_SKIP_SYSTEMD", "1", 1);
+
+    if (!wpopenl("bin/wazuh-control", 0, "bin/wazuh-control", "stop", NULL)) {
+        merror("Could not stop the agent daemons already started: %s (%d)", strerror(errno), errno);
+    }
+}
+
 /* Well under wazuh-control's 40 s start budget (MAX_ITERATION), which also covers wazuh-execd,
  * started first, and its one-second polling. */
 #define PID_PUBLISH_DELAY_S 25
@@ -247,6 +261,7 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
     w_mutex_unlock(&pid_publish_lock);
 
     if (token_bootstrap_result == W_TOKEN_BOOTSTRAP_PERMANENT) {
+        stop_started_daemons();
         merror_exit("Enrollment-token bootstrap failed: %s", w_agent_token_bootstrap_failure());
     }
 
@@ -268,6 +283,7 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
      * that did not deliver one still ends the start with (4118) instead of an agent that can never
      * connect. */
     if (!anchor_before && !w_agent_validate_ssl_ca(agt)) {
+        stop_started_daemons();
         mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
     }
 
