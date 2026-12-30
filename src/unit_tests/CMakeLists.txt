@@ -274,7 +274,7 @@ add_custom_target(
   # Capturing lcov counters and generating report
   COMMAND
     ${LCOV_PATH} -q --gcov-tool ${GCOV_PATH} --directory ${SRC_FOLDER} --capture
-    --rc branch_coverage=1 --ignore-errors mismatch,mismatch --output-file
+    --rc branch_coverage=1 --ignore-errors mismatch,mismatch,negative,negative --output-file
     coverage.info
   # Add baseline counters
   COMMAND
