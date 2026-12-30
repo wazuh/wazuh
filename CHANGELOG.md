@@ -40,6 +40,12 @@ All notable changes to this project will be documented in this file.
 - Reworked the install folder setup of the Windows agent installer, which no longer accepts a drive root. ([#43163](https://github.com/wazuh/wazuh/pull/43163))
 - Fixed the Windows rootcheck scan reporting garbled paths for NTFS alternate data streams with names longer than 123 characters. ([#42889](https://github.com/wazuh/wazuh/pull/42889))
 
+### Agent
+
+#### Fixed
+
+- Fixed the Windows agent service staying stopped after some MSI upgrades. ([#42402](https://github.com/wazuh/wazuh/pull/42402))
+
 ## [v4.10.6]
 
 ### Manager
