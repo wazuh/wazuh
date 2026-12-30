@@ -675,7 +675,9 @@ TEST_F(ScaPolicyLoaderTest, NormalizeDataWithChecksum_AbsentMetadataIsSentEmpty)
 
     const auto result = policyLoader.NormalizeDataWithChecksum(nlohmann::json::array({check}), SCA_CHECK_TABLE_NAME);
 
-    for (const auto* column : {"description", "rationale", "remediation", "refs", "compliance", "mitre"})
+    for (const auto* column :
+            {"description", "rationale", "remediation", "refs", "compliance", "mitre"
+            })
     {
         ASSERT_TRUE(result[0].contains(column)) << column;
         EXPECT_EQ(result[0][column], "") << column;
@@ -701,7 +703,7 @@ TEST_F(ScaPolicyLoaderTest, MetadataRemovedFromACheckIsCleared)
     const auto load = [&](const nlohmann::json & check)
     {
         loader.SyncPoliciesAndReportDelta({{"policies", {{{"id", "policy1"}}}}, {"checks", {check}}},
-                                          [&changedChecks](auto, auto checks)
+        [&changedChecks](auto, auto checks)
         {
             changedChecks = checks.size();
         });

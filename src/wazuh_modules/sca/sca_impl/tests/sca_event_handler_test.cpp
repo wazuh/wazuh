@@ -3058,10 +3058,13 @@ TEST_F(SCAEventHandlerTest, DiscardRejectedChecks_StoresTheSyncFlagOfThePromoted
 
     insert("sca_policy", {{"id", "policy1"}, {"name", "Policy"}});
 
-    for (const auto* id : {"valid", "rejected1", "rejected2", "spare1", "spare2", "spare3"})
+    for (const auto* id :
+            {"valid", "rejected1", "rejected2", "spare1", "spare2", "spare3"
+            })
     {
         insert("sca_check", {{"id", id}, {"policy_id", "policy1"}, {"name", "Check"}, {"checksum", id}, {"result", "passed"},
-            {"condition", "all"}, {"compliance", std::string(id) == "spare1" ? R"({"pci_dss":{"not":"a list"}})" : ""}});
+            {"condition", "all"}, {"compliance", std::string(id) == "spare1" ? R"({"pci_dss":{"not":"a list"}})" : ""}
+        });
     }
 
     const auto syncManager = std::make_shared<SCASyncManager>(database);

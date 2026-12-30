@@ -929,7 +929,8 @@ TEST_F(SCAIdentityTest, RecoveryRemovesTheChecksTheSchemaRejects)
     const auto insertCheck = [&insert](const std::string & id, const std::string & compliance)
     {
         insert("sca_check", {{"id", id}, {"policy_id", "policy1"}, {"name", "Check"}, {"checksum", id}, {"result", "passed"},
-            {"condition", "all"}, {"compliance", compliance}, {"sync", 1}});
+            {"condition", "all"}, {"compliance", compliance}, {"sync", 1}
+        });
     };
 
     insert("sca_metadata", {{"key", "last_integrity_check"}, {"value", 1}});

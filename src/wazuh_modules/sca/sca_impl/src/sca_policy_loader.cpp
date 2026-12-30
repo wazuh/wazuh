@@ -358,7 +358,9 @@ nlohmann::json SCAPolicyLoader::NormalizeDataWithChecksum(nlohmann::json data, c
         // A key left without a value in the policy file ("mitre:") is read as an empty string, and counts as absent.
         for (auto& entry : data)
         {
-            for (const auto* key : {"description", "rationale", "remediation", "references", "compliance", "mitre"})
+            for (const auto* key :
+                    {"description", "rationale", "remediation", "references", "compliance", "mitre"
+                    })
             {
                 if (entry.contains(key) && (entry[key].is_null() || entry[key] == ""))
                 {
