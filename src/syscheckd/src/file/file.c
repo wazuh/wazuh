@@ -221,7 +221,7 @@ STATIC void handle_orphaned_delete(const char* path,
 
     // Validate and persist the orphaned delete event
     // Note: For orphaned deletes, we don't mark for deletion from DBSync since the item is already deleted
-    char item_desc[PATH_MAX + 32];
+    char item_desc[FIM_PATH_MAX + 32];
     snprintf(item_desc, sizeof(item_desc), "file %s", path);
 
     cJSON* sync_json = cJSON_GetObjectItem(result_json, "sync");
@@ -260,6 +260,10 @@ STATIC void transaction_callback(ReturnTypeCallback resultType,
     int sync_flag = 1;
 
     callback_ctx *txn_context = (callback_ctx *) user_data;
+
+    if (resultType == MAX_ROWS) {
+        __atomic_store_n(&txn_context->max_rows_hit, true, __ATOMIC_RELAXED);
+    }
 
     // In case of deletions, entry is NULL, so we need to get the path from the json event
     if (txn_context->entry == NULL) {
@@ -507,7 +511,7 @@ STATIC void transaction_callback(ReturnTypeCallback resultType,
 
     // Validate and persist the event
     // For INSERT/MODIFY operations that fail validation, mark for deletion from DBSync
-    char item_desc[PATH_MAX + 32];
+    char item_desc[FIM_PATH_MAX + 32];
     snprintf(item_desc, sizeof(item_desc), "file %s", path);
 
     char* path_copy = (resultType == INSERTED || resultType == MODIFIED) ? strdup(path) : NULL;
@@ -573,7 +577,6 @@ directory_t *fim_configuration_directory(const char *key, bool notify_not_found,
     OSListNode *node_it;
     int top = 0;
     int match = 0;
-    char *pathname = NULL;
 
     if (!key || *key == '\0') {
         return NULL;
@@ -584,16 +587,7 @@ directory_t *fim_configuration_directory(const char *key, bool notify_not_found,
         return NULL;
     }
 
-#ifdef WIN32
-     pathname = auto_to_ansi(key);
-     if (!pathname) {
-         return NULL;
-     }
- #else
-     os_strdup(key, pathname);
- #endif
-
-    trail_path_separator(full_path, pathname, sizeof(full_path));
+    trail_path_separator(full_path, key, sizeof(full_path));
 
     OSList_foreach(node_it, (OSList *)directories_list) {
         dir_it = node_it->data;
@@ -614,7 +608,6 @@ directory_t *fim_configuration_directory(const char *key, bool notify_not_found,
         mdebug2(FIM_CONFIGURATION_NOTFOUND, "file", key);
     }
 
-    os_free(pathname);
     return dir;
 }
 
@@ -988,13 +981,26 @@ static int fim_directory_skip(const char *dir, int link) {
  *
  * @param dir Path of the directory.
  * @param dir_id Identity of the directory when its listing was checked.
- * @return true if it does, false otherwise (the directory, or one above it, was moved or replaced).
+ * @return true if it does, false otherwise (the directory, or one above it, was moved or replaced, or it could not
+ *         be checked).
  */
 static bool fim_directory_unchanged(const char *dir, const w_win_file_id_t *dir_id) {
     w_win_file_id_t now;
 
+    if (w_win_dir_id(dir, &now) < 0) {
+        // Gone, or replaced by a file. Any other error is warned about as before the listing: the entries not
+        // checked yet are reported as deleted.
+        if (errno == ENOENT || errno == ENOTDIR) {
+            mdebug1(FIM_DIR_CHANGED, dir);
+        } else {
+            mwarn(FIM_WARN_DIR_NOT_CHECKED, dir, errno, strerror(errno));
+        }
+
+        return false;
+    }
+
     // A link set at the path is another object, and a directory turned into one in place gains the reparse point.
-    if (w_win_dir_id(dir, &now) == 0 && now.volume == dir_id->volume && now.index_high == dir_id->index_high &&
+    if (now.volume == dir_id->volume && now.index_high == dir_id->index_high &&
         now.index_low == dir_id->index_low && now.reparse == dir_id->reparse) {
         return true;
     }
@@ -1002,6 +1008,9 @@ static bool fim_directory_unchanged(const char *dir, const w_win_file_id_t *dir_
     mdebug1(FIM_DIR_CHANGED, dir);
     return false;
 }
+
+static pthread_mutex_t fim_event_warn_mutex = PTHREAD_MUTEX_INITIALIZER;
+static time_t fim_event_warn_last = 0;
 
 /**
  * @brief Logs that an event path could not be checked for links.
@@ -1011,9 +1020,6 @@ static bool fim_directory_unchanged(const char *dir, const w_win_file_id_t *dir_
  *
  * @param path Path of the event.
  */
-static pthread_mutex_t fim_event_warn_mutex = PTHREAD_MUTEX_INITIALIZER;
-static time_t fim_event_warn_last = 0;
-
 static void fim_warn_event_not_checked(const char *path) {
     const int error = errno;
     const time_t now = time(NULL);
@@ -1049,7 +1055,7 @@ static void fim_warn_event_not_checked(const char *path) {
  */
 static bool fim_path_through_link(const char *path, event_data_t *evt_data, const directory_t *configuration) {
     const int result = w_win_path_has_link(path, strlen(configuration->path));
-    char pattern[PATH_MAX];
+    char pattern[FIM_PATH_MAX + 3];
 
     if (result < 0) {
         fim_warn_event_not_checked(path);
@@ -1229,7 +1235,7 @@ static void fim_process_dir_entry(const char *dir,
         return;
     }
 
-    strncpy(f_name, dir, PATH_MAX);
+    strncpy(f_name, dir, FIM_PATH_MAX);
     path_size = strlen(dir);
     s_name = f_name + path_size;
 
@@ -1240,14 +1246,16 @@ static void fim_process_dir_entry(const char *dir,
     path_size = strlen(f_name);
 
 #ifdef WIN32
-    // PATH_MAX is 260 on Windows; reserve one char for the null terminator.
-    if (path_size + strlen(name) >= PATH_MAX) {
-        mwarn(FIM_ERROR_PATH_TOO_LONG, f_name, name, PATH_MAX);
+    // MAX_PATH counts UTF-16 units, not UTF-8 bytes; reserve one for the null terminator.
+    int wide_len = MultiByteToWideChar(CP_UTF8, 0, f_name, -1, NULL, 0) + MultiByteToWideChar(CP_UTF8, 0, name, -1, NULL, 0) - 2;
+
+    if (wide_len >= MAX_PATH || path_size + strlen(name) >= FIM_PATH_MAX) {
+        mwarn(FIM_ERROR_PATH_TOO_LONG, f_name, name, MAX_PATH);
         return;
     }
 #endif
 
-    snprintf(s_name, PATH_MAX + 2 - path_size, "%s", name);
+    snprintf(s_name, FIM_PATH_MAX + 2 - path_size, "%s", name);
 
     // A link could lead outside the monitored directory.
     if (is_link) {
@@ -1270,7 +1278,7 @@ int fim_directory(const char *dir,
         return OS_INVALID;
     }
 
-    os_calloc(PATH_MAX + 2, sizeof(char), f_name);
+    os_calloc(FIM_PATH_MAX + 2, sizeof(char), f_name);
 
 #ifdef WIN32
     // opendir()/readdir() drop names with characters outside the process ANSI
@@ -1576,8 +1584,8 @@ void fim_handle_delete_by_path(const char *path,
 
     if (fallback_cb == true) {
         // File not found in DB: fall back to the prefix pattern <path><sep>%
-        char pattern[PATH_MAX] = {0};
-        snprintf(pattern, PATH_MAX, "%s%c%%", path, PATH_SEP);
+        char pattern[FIM_PATH_MAX + 3] = {0};
+        snprintf(pattern, sizeof(pattern), "%s%c%%", path, PATH_SEP);
 
         cb.callback = fim_db_remove_entry;
         fim_db_file_pattern_search(pattern, cb);
@@ -1652,9 +1660,9 @@ STATIC void reconcile_failed_paths_with_pending_sync(OSList *failed_paths, OSLis
     free(nodes_to_remove);
 }
 
-void fim_file_scan() {
+bool fim_file_scan() {
     if (fim_shutdown_process_on()) {
-        return;
+        return false;
     }
 
     OSListNode *node_it;
@@ -1664,7 +1672,7 @@ void fim_file_scan() {
     // but we have data in the database, we need to send DataClean for files index
     if (syscheck.directories == NULL || OSList_GetFirstNode(syscheck.directories) == NULL) {
         if (fim_shutdown_process_on()) {
-            return;
+            return false;
         }
 
         int files_count = fim_db_get_count_file_entry();
@@ -1702,24 +1710,25 @@ void fim_file_scan() {
                 mdebug1("Sync protocol not initialized, cannot send DataClean notification for files.");
             }
         }
-        return;
+        return false;
     }
 
     OSList* failed_paths = OSList_Create();
     if (!failed_paths) {
         merror("Failed to create failed_paths list for schema validation cleanup");
-        return;
+        return false;
     }
     OSList_SetFreeDataPointer(failed_paths, (void (*)(void *))free);
 
     event_data_t evt_data = { .report_event = true, .mode = FIM_SCHEDULED, .w_evt = NULL };
+    bool files_refused = false;
 
     // Initialize pending sync updates list for sync flag updates after transaction commit
     OSList *pending_sync_updates = OSList_Create();
     if (!pending_sync_updates) {
         merror("Failed to create pending sync updates list");
         OSList_Destroy(failed_paths);
-        return;
+        return false;
     }
     OSList_SetFreeDataPointer(pending_sync_updates, free_pending_sync_item);
 
@@ -1741,7 +1750,7 @@ void fim_file_scan() {
         w_mutex_unlock(&syscheck.fim_scan_mutex);
         OSList_Destroy(failed_paths);
         OSList_Destroy(pending_sync_updates);
-        return;
+        return false;
     }
 
     TXN_HANDLE db_transaction_handle = fim_db_transaction_start(FIMDB_FILE_TXN_TABLE, transaction_callback, &txn_ctx);
@@ -1750,7 +1759,7 @@ void fim_file_scan() {
         w_mutex_unlock(&syscheck.fim_scan_mutex);
         OSList_Destroy(failed_paths);
         OSList_Destroy(pending_sync_updates);
-        return;
+        return false;
     }
 
     w_rwlock_rdlock(&syscheck.directories_lock);
@@ -1793,6 +1802,9 @@ void fim_file_scan() {
     } else {
         fim_db_transaction_deleted_rows(db_transaction_handle, transaction_callback, &txn_ctx);
 
+        // Read once deleted_rows has drained the pending row callbacks
+        files_refused = __atomic_load_n(&txn_ctx.max_rows_hit, __ATOMIC_RELAXED);
+
         // #38608: see reconcile_failed_paths_with_pending_sync()'s doc comment for why this
         // has to run before either list is consumed below.
         reconcile_failed_paths_with_pending_sync(failed_paths, pending_sync_updates);
@@ -1812,4 +1824,6 @@ void fim_file_scan() {
 
     // Cleanup pending sync updates list
     OSList_Destroy(pending_sync_updates);
+
+    return files_refused;
 }

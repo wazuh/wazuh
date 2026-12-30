@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <functional>
+#include <string>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -8,6 +11,7 @@
 #include <builder/mockValidator.hpp>
 #include <cmstore/detail.hpp>
 #include <cmstore/mockcmstore.hpp>
+#include <kvdbstore/mockKvdbManager.hpp>
 
 #include <cmcrud/cmcrudservice.hpp>
 #include <cmcrud/mockcmcrud.hpp>
@@ -29,8 +33,9 @@ using cm::store::MockICMstoreNS;
 using cm::store::MockICMStoreNSReader;
 using cm::store::NamespaceId;
 using cm::store::ResourceType;
+using kvdbstore::mocks::MockIKVDBManager;
 
-// Common base: store + validator + service
+// Common base: store + validator + KVDB manager + service
 class CrudServiceBase : public ::testing::Test
 {
 protected:
@@ -38,15 +43,38 @@ protected:
     {
         store = std::make_shared<NiceMock<MockICMstore>>();
         validator = std::make_shared<NiceMock<MockValidator>>();
-        service = std::make_unique<CrudService>(store, validator);
+        kvdbManager = std::make_shared<NiceMock<MockIKVDBManager>>();
+        service = std::make_unique<CrudService>(store, validator, kvdbManager);
     }
 
     void TearDown() override {}
 
+    // To be called before the invalidations a test expects: any other one fails it
+    void expectNoOtherInvalidation()
+    {
+        EXPECT_CALL(*kvdbManager, invalidate(_, _)).Times(0);
+        EXPECT_CALL(*kvdbManager, invalidateNamespace(_)).Times(0);
+    }
+
     std::shared_ptr<NiceMock<MockICMstore>> store;
     std::shared_ptr<NiceMock<MockValidator>> validator;
+    std::shared_ptr<NiceMock<MockIKVDBManager>> kvdbManager;
     std::unique_ptr<CrudService> service;
 };
+
+// The call must throw a runtime_error whose message carries `expected`
+void expectRuntimeErrorWith(const std::function<void()>& call, const std::string& expected)
+{
+    try
+    {
+        call();
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_THAT(std::string {e.what()}, HasSubstr(expected));
+    }
+}
 
 // Constructor tests
 class CrudServiceCtorTest : public ::testing::Test
@@ -127,6 +155,8 @@ static constexpr const char* kIntegrationJson = R"({
   "kvdbs": []
 })";
 
+static constexpr const char* kKVDBUuid = "82e215c4-988a-4f64-8d15-b98b2fc03a4f";
+static constexpr const char* kKVDBName = "windows_kerberos_status_code_to_code_name";
 static constexpr const char* kKVDBJson = R"({
   "id": "82e215c4-988a-4f64-8d15-b98b2fc03a4f",
   "date": "2025-10-06T13:32:19Z",
@@ -229,16 +259,27 @@ TEST_F(CrudServiceCtorTest, Construction_NullStoreThrows)
 {
     std::shared_ptr<cm::store::ICMStore> nullStore;
     auto validator = std::make_shared<NiceMock<MockValidator>>();
+    auto kvdbManager = std::make_shared<NiceMock<MockIKVDBManager>>();
 
-    EXPECT_THROW(CrudService service(nullStore, validator), std::invalid_argument);
+    EXPECT_THROW(CrudService service(nullStore, validator, kvdbManager), std::invalid_argument);
 }
 
 TEST_F(CrudServiceCtorTest, Construction_NullValidatorThrows)
 {
     auto store = std::make_shared<NiceMock<MockICMstore>>();
     std::shared_ptr<builder::IValidator> nullValidator;
+    auto kvdbManager = std::make_shared<NiceMock<MockIKVDBManager>>();
 
-    EXPECT_THROW(CrudService service(store, nullValidator), std::invalid_argument);
+    EXPECT_THROW(CrudService service(store, nullValidator, kvdbManager), std::invalid_argument);
+}
+
+TEST_F(CrudServiceCtorTest, Construction_NullKvdbManagerThrows)
+{
+    auto store = std::make_shared<NiceMock<MockICMstore>>();
+    auto validator = std::make_shared<NiceMock<MockValidator>>();
+    std::shared_ptr<kvdbstore::IKVDBManager> nullKvdbManager;
+
+    EXPECT_THROW(CrudService service(store, validator, nullKvdbManager), std::invalid_argument);
 }
 
 // ---------------------------------------------------------------------
@@ -301,6 +342,43 @@ TEST_F(CrudServiceNamespaceTest, DeleteNamespace_Success)
 
     EXPECT_CALL(*store, deleteNamespace(Truly([&nsId](const NamespaceId& id) { return id.toStr() == nsId.toStr(); })))
         .Times(1);
+
+    EXPECT_NO_THROW(service->deleteNamespace(nsId));
+}
+
+// The loaded KVDBs of a namespace go once the store no longer has it
+TEST_F(CrudServiceNamespaceTest, DeleteNamespace_ForgetsLoadedKvdbs)
+{
+    const NamespaceId nsId {"dev"};
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*store, deleteNamespace(nsId)).Times(1);
+    EXPECT_CALL(*kvdbManager, invalidateNamespace(nsId)).Times(1);
+
+    EXPECT_NO_THROW(service->deleteNamespace(nsId));
+}
+
+// A delete that fails may have removed part of the namespace already
+TEST_F(CrudServiceNamespaceTest, DeleteNamespace_StoreFailureForgetsLoadedKvdbsToo)
+{
+    const NamespaceId nsId {"dev"};
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*store, deleteNamespace(nsId)).Times(1).WillOnce(Throw(std::runtime_error {"low-level error"}));
+    EXPECT_CALL(*kvdbManager, invalidateNamespace(nsId)).Times(1);
+
+    expectRuntimeErrorWith([&]() { service->deleteNamespace(nsId); }, "low-level error");
+}
+
+// The store no longer has the namespace when the manager is gone, so the delete is still a success
+TEST_F(CrudServiceNamespaceTest, DeleteNamespace_SucceedsWhenTheKvdbManagerIsGone)
+{
+    const NamespaceId nsId {"dev"};
+
+    EXPECT_CALL(*store, deleteNamespace(nsId)).Times(1);
+    kvdbManager.reset();
 
     EXPECT_NO_THROW(service->deleteNamespace(nsId));
 }
@@ -705,7 +783,7 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_CreateWhenUUIDDoesNot
     EXPECT_CALL(*nsPtr, assetExistsByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8")).Times(1).WillOnce(Return(false));
 
     EXPECT_CALL(*nsPtr, createResource("windows", ResourceType::INTEGRATION, _)).Times(1);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
 }
@@ -727,7 +805,7 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UpdateWhenUUIDExists)
         .Times(1)
         .WillOnce(Return(std::make_tuple("windows", ResourceType::INTEGRATION)));
 
-    EXPECT_CALL(*nsPtr, updateResourceByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8", _)).Times(1);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8", "windows", _)).Times(1);
     EXPECT_CALL(*nsPtr, createResource("windows", ResourceType::INTEGRATION, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
@@ -758,7 +836,31 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_AcceptsJsonPayloadAnd
                                               && getStringOrEmpty(content, "/metadata/title") == "windows";
                                    })))
         .Times(1);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
+}
+
+// The title in the payload is the name the store keeps, even when it differs from the stored one
+TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UpdatePassesNewTitle)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*nsPtr, getNamespaceId()).WillByDefault(testing::ReturnRef(nsId));
+    EXPECT_CALL(*store, getNS(Truly([&nsId](const NamespaceId& id) { return id.toStr() == nsId.toStr(); })))
+        .Times(1)
+        .WillOnce(Return(nsPtr));
+
+    EXPECT_CALL(*validator, softIntegrationValidate(_, _)).Times(1).WillOnce(Return(base::noError()));
+
+    EXPECT_CALL(*nsPtr, assetExistsByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8")).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8"))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("windows_old", ResourceType::INTEGRATION)));
+
+    EXPECT_CALL(*nsPtr, updateResourceByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8", "windows", _)).Times(1);
+    EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
 }
@@ -780,11 +882,84 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UUIDOfAnotherTypeIsRe
         .Times(1)
         .WillOnce(Return(std::make_tuple("some_kvdb", ResourceType::KVDB)));
 
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
     EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
 
     EXPECT_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)),
                  std::runtime_error);
+}
+
+// The store updates by UUID whatever resource owns it. When the UUID went from an integration to a KVDB between the
+// lookup and the update, the store reports that it updated a KVDB, and its loaded copy must go.
+TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UpdateTheStoreAppliedToAKvdbForgetsIt)
+{
+    const NamespaceId nsId {"dev"};
+    const std::string uuid {"5c1df6b6-1458-4b2e-9001-96f67a8b12c8"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*nsPtr, getNamespaceId()).WillByDefault(testing::ReturnRef(nsId));
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*validator, softIntegrationValidate(_, _)).WillByDefault(Return(base::noError()));
+    ON_CALL(*nsPtr, assetExistsByUUID(uuid)).WillByDefault(Return(true));
+    ON_CALL(*nsPtr, resolveNameFromUUID(uuid))
+        .WillByDefault(Return(std::make_tuple("windows", ResourceType::INTEGRATION)));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(uuid, "windows", _))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("codes", ResourceType::KVDB)));
+    EXPECT_CALL(*kvdbManager, invalidate(nsId, "codes")).Times(1);
+    EXPECT_CALL(*kvdbManager, invalidate(nsId, "windows")).Times(1);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
+}
+
+TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UpdateOfAnIntegrationKeepsLoadedKvdbs)
+{
+    const NamespaceId nsId {"dev"};
+    const std::string uuid {"5c1df6b6-1458-4b2e-9001-96f67a8b12c8"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*nsPtr, getNamespaceId()).WillByDefault(testing::ReturnRef(nsId));
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*validator, softIntegrationValidate(_, _)).WillByDefault(Return(base::noError()));
+    ON_CALL(*nsPtr, assetExistsByUUID(uuid)).WillByDefault(Return(true));
+    ON_CALL(*nsPtr, resolveNameFromUUID(uuid))
+        .WillByDefault(Return(std::make_tuple("windows", ResourceType::INTEGRATION)));
+
+    expectNoOtherInvalidation();
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(uuid, "windows", _))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("windows", ResourceType::INTEGRATION)));
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
+}
+
+// A failed update by UUID may have been applied in part, to a resource only the store can name
+TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_FailedUpdateForgetsTheWholeNamespace)
+{
+    const NamespaceId nsId {"dev"};
+    const std::string uuid {"5c1df6b6-1458-4b2e-9001-96f67a8b12c8"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*nsPtr, getNamespaceId()).WillByDefault(testing::ReturnRef(nsId));
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*validator, softIntegrationValidate(_, _)).WillByDefault(Return(base::noError()));
+    ON_CALL(*nsPtr, assetExistsByUUID(uuid)).WillByDefault(Return(true));
+    ON_CALL(*nsPtr, resolveNameFromUUID(uuid))
+        .WillByDefault(Return(std::make_tuple("windows", ResourceType::INTEGRATION)));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(uuid, "windows", _))
+        .Times(1)
+        .WillOnce(Throw(std::runtime_error {"Failed to dump cache to disk"}));
+    EXPECT_CALL(*kvdbManager, invalidateNamespace(nsId)).Times(1);
+
+    expectRuntimeErrorWith(
+        [&]() { service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)); },
+        "Failed to dump cache to disk");
 }
 
 // ---------------------------------------------------------------------
@@ -803,7 +978,7 @@ TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_CreateWhenUUIDDoesNotExist)
     EXPECT_CALL(*nsPtr, assetExistsByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f")).Times(1).WillOnce(Return(false));
 
     EXPECT_CALL(*nsPtr, createResource("windows_kerberos_status_code_to_code_name", ResourceType::KVDB, _)).Times(1);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
 }
@@ -822,8 +997,175 @@ TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_UpdateWhenUUIDExists)
         .Times(1)
         .WillOnce(Return(std::make_tuple("windows_kerberos_status_code_to_code_name", ResourceType::KVDB)));
 
-    EXPECT_CALL(*nsPtr, updateResourceByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f", _)).Times(1);
+    EXPECT_CALL(
+        *nsPtr,
+        updateResourceByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f", "windows_kerberos_status_code_to_code_name", _))
+        .Times(1);
     EXPECT_CALL(*nsPtr, createResource("windows_kerberos_status_code_to_code_name", ResourceType::KVDB, _)).Times(0);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
+}
+
+// The title in the payload is the name the store keeps, even when it differs from the stored one
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_UpdatePassesNewTitle)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    EXPECT_CALL(*store, getNS(Truly([&nsId](const NamespaceId& id) { return id.toStr() == nsId.toStr(); })))
+        .Times(1)
+        .WillOnce(Return(nsPtr));
+
+    EXPECT_CALL(*nsPtr, assetExistsByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f")).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f"))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("kerberos_codes_old", ResourceType::KVDB)));
+
+    EXPECT_CALL(
+        *nsPtr,
+        updateResourceByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f", "windows_kerberos_status_code_to_code_name", _))
+        .Times(1);
+    EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
+}
+
+// A KVDB that was deleted may have left a loaded copy under the name a new one takes
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_CreateForgetsLoadedCopy)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*nsPtr, assetExistsByUUID(_)).WillByDefault(Return(false));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, createResource(kKVDBName, ResourceType::KVDB, _)).Times(1);
+    EXPECT_CALL(*kvdbManager, invalidate(nsId, kKVDBName)).Times(1);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
+}
+
+// The loaded copy goes after the store has the new content, never before
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_UpdateForgetsLoadedCopyAfterTheStoreChanged)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*nsPtr, assetExistsByUUID(kKVDBUuid)).WillByDefault(Return(true));
+    ON_CALL(*nsPtr, resolveNameFromUUID(kKVDBUuid))
+        .WillByDefault(Return(std::make_tuple(kKVDBName, ResourceType::KVDB)));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(kKVDBUuid, kKVDBName, _))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple(kKVDBName, ResourceType::KVDB)));
+    EXPECT_CALL(*kvdbManager, invalidate(nsId, kKVDBName)).Times(1);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
+}
+
+// A rename leaves two names to refresh: the old one no longer exists, the new one has the content
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_RenameForgetsBothNames)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*nsPtr, assetExistsByUUID(kKVDBUuid)).WillByDefault(Return(true));
+    ON_CALL(*nsPtr, resolveNameFromUUID(kKVDBUuid))
+        .WillByDefault(Return(std::make_tuple("kerberos_codes_old", ResourceType::KVDB)));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(kKVDBUuid, kKVDBName, _))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("kerberos_codes_old", ResourceType::KVDB)));
+    EXPECT_CALL(*kvdbManager, invalidate(nsId, "kerberos_codes_old")).Times(1);
+    EXPECT_CALL(*kvdbManager, invalidate(nsId, kKVDBName)).Times(1);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
+}
+
+// Another request renamed the KVDB between the lookup and the update. The name to refresh is the one the store
+// reports, resolved under the lock of the update; the name the lookup saw was refreshed by the request that renamed it.
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_ForgetsTheNameTheStoreReportsNotTheOneLookedUp)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*nsPtr, assetExistsByUUID(kKVDBUuid)).WillByDefault(Return(true));
+    ON_CALL(*nsPtr, resolveNameFromUUID(kKVDBUuid))
+        .WillByDefault(Return(std::make_tuple("kerberos_codes_old", ResourceType::KVDB)));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(kKVDBUuid, kKVDBName, _))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("kerberos_codes_renamed", ResourceType::KVDB)));
+    EXPECT_CALL(*kvdbManager, invalidate(nsId, "kerberos_codes_renamed")).Times(1);
+    EXPECT_CALL(*kvdbManager, invalidate(nsId, kKVDBName)).Times(1);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
+}
+
+// The store writes the KVDB file before its index: an update that fails on the index has replaced the content, and a
+// failed rename can leave either name. Only the store knows which, so every loaded KVDB of the namespace goes.
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_FailedUpdateForgetsTheWholeNamespace)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*nsPtr, assetExistsByUUID(kKVDBUuid)).WillByDefault(Return(true));
+    ON_CALL(*nsPtr, resolveNameFromUUID(kKVDBUuid))
+        .WillByDefault(Return(std::make_tuple(kKVDBName, ResourceType::KVDB)));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(kKVDBUuid, kKVDBName, _))
+        .Times(1)
+        .WillOnce(Throw(std::runtime_error {"Failed to dump cache to disk"}));
+    EXPECT_CALL(*kvdbManager, invalidateNamespace(nsId)).Times(1);
+
+    expectRuntimeErrorWith([&]() { service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)); },
+                           "Failed to dump cache to disk");
+}
+
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_FailedCreateForgetsTheWholeNamespace)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*nsPtr, assetExistsByUUID(_)).WillByDefault(Return(false));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, createResource(kKVDBName, ResourceType::KVDB, _))
+        .Times(1)
+        .WillOnce(Throw(std::runtime_error {"Failed to dump cache to disk"}));
+    EXPECT_CALL(*kvdbManager, invalidateNamespace(nsId)).Times(1);
+
+    expectRuntimeErrorWith([&]() { service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)); },
+                           "Failed to dump cache to disk");
+}
+
+// The store is already updated when the manager is gone, so the upsert is still a success
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_SucceedsWhenTheKvdbManagerIsGone)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    ON_CALL(*nsPtr, assetExistsByUUID(_)).WillByDefault(Return(false));
+    EXPECT_CALL(*nsPtr, createResource(_, ResourceType::KVDB, _)).Times(1);
+
+    kvdbManager.reset();
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
 }
@@ -838,15 +1180,18 @@ TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_UUIDOfAnotherTypeIsRejected)
         .Times(1)
         .WillOnce(Return(nsPtr));
 
-    EXPECT_CALL(*nsPtr, assetExistsByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f")).Times(1).WillOnce(Return(true));
-    EXPECT_CALL(*nsPtr, resolveNameFromUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f"))
+    EXPECT_CALL(*nsPtr, assetExistsByUUID(kKVDBUuid)).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID(kKVDBUuid))
         .Times(1)
         .WillOnce(Return(std::make_tuple("decoder/syslog/0", ResourceType::DECODER)));
 
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
     EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
+    // Nothing was written, so nothing loaded is dropped
+    expectNoOtherInvalidation();
 
-    EXPECT_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)), std::runtime_error);
+    expectRuntimeErrorWith([&]() { service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)); },
+                           std::string {"UUID '"} + kKVDBUuid + "' already belongs to decoder 'decoder/syslog/0'");
 }
 
 // ---------------------------------------------------------------------
@@ -909,6 +1254,80 @@ TEST_F(CrudServiceDeleteResourceTest, DeleteResourceByUUID_Success)
     EXPECT_CALL(*nsPtr, deleteResourceByUUID(uuid)).Times(1);
 
     EXPECT_NO_THROW(service->deleteResourceByUUID(nsId, uuid));
+}
+
+// A deleted KVDB must stop resolving for the next build, and its name may be reused. The name comes from the store,
+// which resolves it under the lock of the delete: no lookup is made before the call.
+TEST_F(CrudServiceDeleteResourceTest, DeleteResourceByUUID_KVDBForgetsLoadedCopy)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID(_)).Times(0);
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, deleteResourceByUUID(kKVDBUuid))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("codes", ResourceType::KVDB)));
+    EXPECT_CALL(*kvdbManager, invalidate(nsId, "codes")).Times(1);
+
+    EXPECT_NO_THROW(service->deleteResourceByUUID(nsId, kKVDBUuid));
+}
+
+TEST_F(CrudServiceDeleteResourceTest, DeleteResourceByUUID_OtherTypeKeepsLoadedKvdbs)
+{
+    const NamespaceId nsId {"dev"};
+    const std::string uuid {"3f086ce2-32a4-42b0-be7e-40dcfb9c6160"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+
+    expectNoOtherInvalidation();
+    EXPECT_CALL(*nsPtr, deleteResourceByUUID(uuid))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("decoder/syslog/0", ResourceType::DECODER)));
+
+    EXPECT_NO_THROW(service->deleteResourceByUUID(nsId, uuid));
+}
+
+// The store removes the resource file before its index: a delete that fails on the index has removed the content, of
+// a resource only the store can name
+TEST_F(CrudServiceDeleteResourceTest, DeleteResourceByUUID_FailedDeleteForgetsTheWholeNamespace)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, deleteResourceByUUID(kKVDBUuid))
+        .Times(1)
+        .WillOnce(Throw(std::runtime_error {"Failed to dump cache to disk"}));
+    EXPECT_CALL(*kvdbManager, invalidateNamespace(nsId)).Times(1);
+
+    expectRuntimeErrorWith([&]() { service->deleteResourceByUUID(nsId, kKVDBUuid); }, "Failed to dump cache to disk");
+}
+
+// The store refuses an unknown UUID with the same exception type as a failed write, so it is treated as one
+TEST_F(CrudServiceDeleteResourceTest, DeleteResourceByUUID_UnknownUUIDIsWrapped)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+    const std::string storeError = std::string {"Resource with UUID '"} + kKVDBUuid + "' does not exist";
+
+    ON_CALL(*store, getNS(_)).WillByDefault(Return(nsPtr));
+
+    expectNoOtherInvalidation();
+    ::testing::InSequence seq;
+    EXPECT_CALL(*nsPtr, deleteResourceByUUID(kKVDBUuid)).Times(1).WillOnce(Throw(std::runtime_error {storeError}));
+    EXPECT_CALL(*kvdbManager, invalidateNamespace(nsId)).Times(1);
+
+    expectRuntimeErrorWith([&]() { service->deleteResourceByUUID(nsId, kKVDBUuid); },
+                           std::string {"Failed to delete resource with UUID '"} + kKVDBUuid
+                               + "' in namespace 'dev': " + storeError);
 }
 
 // ---------------------------------------------------------------------
@@ -2087,6 +2506,49 @@ TEST_F(CrudServiceImportNsFromDocTest, ImportsOutput)
     EXPECT_NO_THROW(service->importNamespace(nsId, kImportDocWithOutput, "", /*force=*/true));
 }
 
+// A forced import reads the assets as the synchronization does (a key the type does not take is dropped);
+// without force it is refused
+
+TEST_F(CrudServiceImportNsFromDocTest, UnsupportedAssetKeyIsDroppedOnlyWhenForced)
+{
+    constexpr const char* kDoc = R"({
+      "policy": {
+        "enabled": true,
+        "root_decoder": "decoder/wazuh-core-message/0",
+        "integrations": [],
+        "filters": [],
+        "enrichments": [],
+        "index_unclassified_events": false,
+        "index_discarded_events": false
+      },
+      "resources": {
+        "outputs": [
+          {
+            "name": "output/indexer/0",
+            "id": "b1111111-1111-4111-a111-111111111111",
+            "enabled": true,
+            "normalize": [{"map": [{"event.kind": "event"}]}]
+          }
+        ]
+      }
+    })";
+
+    ON_CALL(*nsPtr, getPolicy()).WillByDefault(Return(makeReturnPolicy()));
+    EXPECT_CALL(*nsPtr, createResource("output/indexer/0", ResourceType::OUTPUT, _)).Times(1);
+
+    EXPECT_NO_THROW(service->importNamespace(nsId, kDoc, "", /*force=*/true));
+
+    try
+    {
+        service->importNamespace(nsId, kDoc, "", /*force=*/false);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_THAT(std::string {e.what()}, HasSubstr("Output document has the unsupported key 'normalize'"));
+    }
+}
+
 // Import integration resource
 
 TEST_F(CrudServiceImportNsFromDocTest, ImportsIntegration)
@@ -2386,7 +2848,12 @@ TEST_F(CrudServiceImportNsFromDocTest, RollbackOnFailureAfterNamespaceCreate)
 
     EXPECT_CALL(*store, createNamespace(_)).Times(1).WillOnce(Return(nsPtr));
 
-    EXPECT_CALL(*store, deleteNamespace(_)).Times(1);
+    // The rollback removes the namespace and then drops what a build may have loaded from it meanwhile
+    {
+        ::testing::InSequence seq;
+        EXPECT_CALL(*store, deleteNamespace(nsId)).Times(1);
+        EXPECT_CALL(*kvdbManager, invalidateNamespace(nsId)).Times(1);
+    }
 
     try
     {
@@ -2408,7 +2875,11 @@ TEST_F(CrudServiceImportNsFromDocTest, RollbackDeleteFails_OriginalErrorSurfaced
     EXPECT_CALL(*store, createNamespace(_)).Times(1).WillOnce(Return(nsPtr));
 
     // Rollback delete also throws — the original error must still propagate.
-    EXPECT_CALL(*store, deleteNamespace(_)).Times(1).WillOnce(Throw(std::runtime_error {"delete also failed"}));
+    {
+        ::testing::InSequence seq;
+        EXPECT_CALL(*store, deleteNamespace(_)).Times(1).WillOnce(Throw(std::runtime_error {"delete also failed"}));
+        EXPECT_CALL(*kvdbManager, invalidateNamespace(nsId)).Times(1);
+    }
 
     try
     {

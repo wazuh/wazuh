@@ -80,11 +80,27 @@ namespace remoted::endpoints::scanvd
 
     } // namespace
 
-    remoted::endpoints::AuthenticatedHandler makeHandler(ScanVdHandler& handler)
+    remoted::endpoints::AuthenticatedHandler makeHandler(ScanVdHandler& handler, remoted::scanvd::ScanVdMetrics metrics)
     {
-        return [&handler](std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
-                          std::shared_ptr<remoted::http::IHttpResponder> responder)
+        return [&handler, metrics](std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
+                                   std::shared_ptr<remoted::http::IHttpResponder> responder) mutable
         {
+            // A request refused below never reaches the handler, which counts the ones that do: it
+            // is counted here, so requests.total covers every authenticated request.
+            const auto refuse = [&metrics, &responder](const char* error, bool invalidAgent = false)
+            {
+                remoted::scanvd::incRequests(metrics);
+                if (invalidAgent)
+                {
+                    remoted::scanvd::incInvalidAgent(metrics);
+                }
+                else
+                {
+                    remoted::scanvd::incInvalidRequest(metrics);
+                }
+                responder->send(errorJson(400, error));
+            };
+
             const auto body = authReq->payload.bytes();
             if (body.empty() || body.size() > kMaxScanVdBodySize)
             {
@@ -97,7 +113,7 @@ namespace remoted::endpoints::scanvd
                                throttle.total,
                                throttle.period().c_str());
                 }
-                responder->send(errorJson(400, "invalid_body"));
+                refuse("invalid_body");
                 return;
             }
 
@@ -117,7 +133,7 @@ namespace remoted::endpoints::scanvd
                                throttle.total,
                                throttle.period().c_str());
                 }
-                responder->send(errorJson(400, "invalid_json"));
+                refuse("invalid_json");
                 return;
             }
 
@@ -131,26 +147,26 @@ namespace remoted::endpoints::scanvd
                                throttle.total,
                                throttle.period().c_str());
                 }
-                responder->send(errorJson(400, "invalid_agent_id"));
+                refuse("invalid_agent_id", true);
                 return;
             }
 
             if (!json.contains("type") || !json["type"].is_string())
             {
-                responder->send(errorJson(400, "missing_type"));
+                refuse("missing_type");
                 return;
             }
 
             const std::string type = json["type"].get<std::string>();
             if (type != "feed_update")
             {
-                responder->send(errorJson(400, "invalid_type"));
+                refuse("invalid_type");
                 return;
             }
 
             if (!json.contains("feed_offset") || !json["feed_offset"].is_number_unsigned())
             {
-                responder->send(errorJson(400, "missing_feed_offset"));
+                refuse("missing_feed_offset");
                 return;
             }
 

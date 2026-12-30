@@ -16,7 +16,7 @@ The `build.py` script compiles, tests and validates the **agent** C++ modules an
 
 The modules it accepts are `MODULE_LIST` in `ci/utils.py`: `wazuh_modules/syscollector`, `shared_modules/dbsync`, `shared_modules/sync_protocol`, `shared_modules/agent_metadata`, `shared_modules/schema_validator`, `shared_modules/file_helper`, `data_provider`, `syscheckd`, `wazuh_modules/sca`, `wazuh_modules/agent_info` and `client-agent/https_client`. Below, `<module>` is one of them. The manager's modules are tested with `ctest` labels instead; see `docs/dev/test-execution.md`.
 
-> **Warning:** `-r`, `-d` and `--scanbuild` run `make clean`, which removes the whole `build/` tree under `src/`, a manager build included.
+> **Warning:** `-r`, `-d` and `--scanbuild` run `make clean`, which removes the whole `build/` tree under `src/`, a manager build included. `-r` and `-d` then leave that tree configured with `DEBUG=1` (and, after the address sanitizer checks, as an agent tree with `FSANITIZE=1`), and those flags stay cached: run `make clean-internals` before the next manager build.
 
 ## Dependencies
 The tool needs these programs:

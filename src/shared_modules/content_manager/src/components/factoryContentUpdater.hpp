@@ -80,7 +80,8 @@ public:
         else
         {
             strategy = "hash";
-            config.fetchTemplate.sort = PitSession::docSort();
+            config.fetchTemplate.sort =
+                ContentHashDetector::hashSort(std::get<content_manager::HashDetection>(spec.detection).tiebreakField);
             detector = std::make_unique<ContentHashDetector>(
                 hashConfig(std::get<content_manager::HashDetection>(spec.detection), spec.source.query));
         }
@@ -101,12 +102,10 @@ private:
     /**
      * @brief The cursor field, with an `unmapped_type`, then `_id`.
      *
-     * OpenSearch requires a sort field to be mapped in **at least one** index of the search, not in
-     * every one, so a consumer index lacking the cursor field is harmless on its own (verified by
-     * `testtool/integration/query_contract_test.py`). What is not harmless is a **cold start**: a
-     * fresh install's data index holds no documents yet, so the field is unmapped across every index
-     * of the search — consumer index or not — and OpenSearch rejects it. The `unmapped_type` makes a
-     * new topic's first full load work.
+     * The consumer index of the PIT does not map the cursor field, and a shard of an index that does not map a
+     * sort field fails ("No mapping found"). With `allow_partial_search_results=false`, which every search of the
+     * indexer client sends, that fails the whole search; on a **cold start** the data index has no mapping either.
+     * The `unmapped_type` covers both (verified by `testtool/integration/query_contract_test.py`, gates 1a and 1b).
      *
      * A document without the cursor field sorts **first** (`missing`). A resumed download is a `range` over the
      * cursor, which never returns such a document, so it must be delivered before any resume point exists: its page
@@ -137,6 +136,7 @@ private:
         config.hashPointers = hash.tokenPointers;
         config.metadataPointers = hash.metadata;
         config.dataQuery = sourceQuery.value_or(nlohmann::json {{"match_all", nlohmann::json::object()}});
+        config.probeSort = ContentHashDetector::hashSort(hash.tiebreakField);
         return config;
     }
 };

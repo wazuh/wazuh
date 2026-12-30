@@ -21,6 +21,28 @@ static void process_option(char ***syscheck_option, xml_node *node);
 /* Set check_all options in a directory/file */
 static void fim_set_check_all(int *opt);
 
+#ifdef WIN32
+// ExpandEnvironmentStringsA replaces characters outside the ANSI code page; FIM paths are UTF-8.
+static char *expand_env_utf8(const char *input) {
+    char *output = NULL;
+    wchar_t *winput = auto_to_wide(input);
+    DWORD size = winput ? ExpandEnvironmentStringsW(winput, NULL, 0) : 0;
+
+    if (size > 0) {
+        wchar_t *woutput;
+        os_calloc(size, sizeof(wchar_t), woutput);
+        DWORD len = ExpandEnvironmentStringsW(winput, woutput, size);
+        if (len > 0 && len <= size) {
+            output = wide_to_utf8(woutput);
+        }
+        os_free(woutput);
+    }
+
+    os_free(winput);
+    return output;
+}
+#endif
+
 directory_t *fim_create_directory(const char *path,
                                   int options,
                                   const char *filerestrict,
@@ -693,11 +715,10 @@ int read_reg(syscheck_config *syscheck, const char *entries, char **attributes, 
             continue;
         }
 
-        /* Remove spaces at the end */
-        tmp_entry = entry[i] + strlen(entry[i]) - 1;
-        while(*tmp_entry == ' ') {
-            *tmp_entry = '\0';
-            tmp_entry--;
+        /* Remove spaces at the end, stopping at the start of the entry */
+        size_t len = strlen(entry[i]);
+        while (len > 0 && entry[i][len - 1] == ' ') {
+            entry[i][--len] = '\0';
         }
 
         /* Remove spaces at the beginning */
@@ -755,7 +776,7 @@ char *format_path(char *dir) {
     }
 
 #ifdef WIN32
-    char buffer[PATH_MAX];
+    wchar_t buffer[MAX_PATH];
 
     /* Change forward slashes to backslashes on entry */
     tmp_str = strchr(dir, '/');
@@ -769,10 +790,14 @@ char *format_path(char *dir) {
         wm_strcat(&dir, "\\", '\0');
     }
 
-    if (!GetFullPathName(dir, PATH_MAX, buffer, NULL)) {
+    // FIM paths are UTF-8 internally.
+    wchar_t *wdir = auto_to_wide(dir);
+    DWORD len = wdir ? GetFullPathNameW(wdir, MAX_PATH, buffer, NULL) : 0;
+    os_free(wdir);
+
+    if (len == 0 || len >= MAX_PATH || (clean_path = wide_to_utf8(buffer)) == NULL) {
         return NULL;
     }
-    os_strdup(buffer, clean_path);
     str_lowercase(clean_path);
 #else
     os_strdup(dir, clean_path);
@@ -1089,7 +1114,7 @@ static int read_attr(syscheck_config *syscheck, const char *dirs, char **g_attrs
                 mwarn("Invalid recursion level value: %d. Setting default (%d).", recursion_limit, syscheck->max_depth);
                 recursion_limit = syscheck->max_depth;
             } else if (recursion_limit > MAX_DEPTH_ALLOWED) {
-                mwarn("Recursion level '%d' exceeding limit. Setting %d.", recursion_limit, MAX_DEPTH_ALLOWED);
+                mwarn("Recursion level '%d' exceeding limit. Setting %d.", recursion_limit, syscheck->max_depth);
                 recursion_limit = syscheck->max_depth;
             }
         }
@@ -1221,6 +1246,7 @@ static int read_attr(syscheck_config *syscheck, const char *dirs, char **g_attrs
 
             clean_path = format_path(env_variable[i]);
             if (clean_path == NULL) {
+                mwarn(FIM_WARN_FORMAT_PATH, env_variable[i]);
                 continue;
             }
 
@@ -1437,12 +1463,10 @@ void parse_diff(const OS_XML *xml, syscheck_config * syscheck, XML_NODE node) {
         if (strcmp(node[i]->element,xml_nodiff) == 0) {
 #ifdef WIN32
             /* For Windows, we attempt to expand environment variables */
-            char *new_nodiff = NULL;
-            os_calloc(2048, sizeof(char), new_nodiff);
+            char *new_nodiff = expand_env_utf8(node[i]->content);
 
-            if (!ExpandEnvironmentStrings(node[i]->content, new_nodiff, 2047)){
+            if (new_nodiff == NULL) {
                 merror("Could not expand the environment variable %s (%ld)", node[i]->content, GetLastError());
-                free(new_nodiff);
                 continue;
             }
 
@@ -2315,6 +2339,10 @@ int Test_Syscheck(const char * path){
         return OS_INVALID;
     }
 
+    // Default recursion level, as wazuh-syscheckd reads it. It only names the depth in a warning,
+    // so an invalid value must not stop wazuh-agentd or verify-agent-conf
+    test_syscheck.max_depth = getDefine_Int_noexit("syscheck", "default_max_depth", 1, MAX_DEPTH_ALLOWED, 256);
+
     if (ReadConfig(CAGENT_CONFIG | CSYSCHECK, path, &test_syscheck, NULL) < 0) {
 		merror(RCONFIG_ERROR,"Syscheck", path);
 		fail = 1;
@@ -2461,15 +2489,9 @@ static char **get_paths_from_env_variable (char *environment_variable) {
 
 #ifdef WIN32
     static const char *DELIM = ";";
-    DWORD env_var_size = ExpandEnvironmentStrings(environment_variable, NULL, 0);
-    if (env_var_size <= 0) {
+    expandedpath = expand_env_utf8(environment_variable);
+    if (expandedpath == NULL) {
         merror(FIM_ERROR_EXPAND_ENV_VAR, environment_variable, GetLastError());
-        goto end;
-    }
-    os_calloc(env_var_size, sizeof(char), expandedpath);
-    if(!ExpandEnvironmentStrings(environment_variable, expandedpath, env_var_size)){
-        merror(FIM_ERROR_EXPAND_ENV_VAR, environment_variable, GetLastError());
-        os_free(expandedpath);
         goto end;
     }
     str_lowercase(expandedpath);

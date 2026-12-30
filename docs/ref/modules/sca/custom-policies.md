@@ -373,6 +373,15 @@ c:stat -L /etc/passwd -> r:(?-i)Access:\s*\(0644
 
 - `d:/path/to/directory`
 - `d:/path/to/directory -> file_name`
+- `d:/path/to/directory -> r:REGEX`
+- `d:/path/to/directory -> file_name -> CONTENT`
+- `d:/path/to/directory -> r:REGEX -> CONTENT`
+
+Without `->` the rule checks that the directory exists. With `->` the directory and its subdirectories are
+searched for a file whose name equals `file_name` (case-sensitive) or matches `r:REGEX`; symbolic links are
+skipped. With a second `->`, the content of each matching file is checked as in a file rule, and the rule is
+found as soon as one file matches (`d:/etc/audit/rules.d -> r:.+\.rules$ -> r:^-w && r:/etc/passwd`). A
+directory that does not exist makes a rule with `->` invalid, not "not found".
 
 ### Processes
 
@@ -428,7 +437,17 @@ policy, command rules run only when [`sca.remote_commands`](configuration.md#sca
 ### Registry (Windows)
 
 - `r:path/to/key`
+- `r:path/to/key -> name` or `r:path/to/key -> r:REGEX`
 - `r:path/to/key -> value -> content`
+
+The first form checks that the key exists; the second, that the key has a subkey or a value whose name
+equals `name` or matches `r:REGEX`; the third compares the data of value `value` with `content`, a plain
+value or a pattern (see [Patterns](#patterns)). A key that does not exist makes the second and third forms
+invalid, and so does a missing `value` in the third. The key is looked up in the 64-bit registry view and then in the 32-bit one, and the rule is
+found if either view matches. Registry rules are only parsed on Windows.
+
+On Windows, environment variables written as `%NAME%` (for example `%SystemRoot%`) are expanded in every
+rule before it is parsed.
 
 ---
 

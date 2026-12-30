@@ -12,6 +12,7 @@
 #define SCANVD_ENDPOINT_HPP
 
 #include "authGateway.hpp"
+#include "scanvd/scanVdMetrics.hpp"
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -48,7 +49,15 @@ namespace remoted::endpoints::scanvd
         virtual void handleVdScan(uint32_t agentId, uint64_t requestedOffset, ScanVdCallback callback) = 0;
     };
 
-    remoted::endpoints::AuthenticatedHandler makeHandler(ScanVdHandler& handler);
+    /**
+     * @brief Builds the `POST /scan/vd` handler.
+     *
+     * @param handler Receives the requests that pass the body checks; it counts those itself.
+     * @param metrics Counts the requests refused here, which never reach @p handler. A copy is kept;
+     *                the default counts nothing.
+     */
+    remoted::endpoints::AuthenticatedHandler makeHandler(ScanVdHandler& handler,
+                                                         remoted::scanvd::ScanVdMetrics metrics = {});
 
 } // namespace remoted::endpoints::scanvd
 

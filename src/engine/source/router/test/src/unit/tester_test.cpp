@@ -39,9 +39,10 @@ public:
 
     void addEntryCallers(const std::unordered_set<base::Name>& fakeAssets, const std::string& hash)
     {
-        EXPECT_CALL(*m_mockBuilder, buildPolicy(testing::_, testing::_)).WillOnce(::testing::Return(m_mockPolicy));
+        // The tester builds in test mode, which is what gives its controllers the traceables it subscribes to
+        EXPECT_CALL(*m_mockBuilder, buildPolicy(testing::_, true)).WillOnce(::testing::Return(m_mockPolicy));
         EXPECT_CALL(*m_mockPolicy, assets()).WillRepeatedly(::testing::ReturnRefOfCopy(fakeAssets));
-        EXPECT_CALL(*m_mockControllerMaker, create(testing::_, testing::_, testing::_))
+        EXPECT_CALL(*m_mockControllerMaker, create(testing::_, ::testing::Not(::testing::IsEmpty()), testing::_))
             .WillOnce(::testing::Return(m_mockController));
 
         EXPECT_CALL(*m_mockPolicy, expression()).WillOnce(::testing::ReturnRefOfCopy(base::Expression {}));
@@ -58,9 +59,10 @@ public:
 
     void rebuildEntryCallersSuccess(const std::unordered_set<base::Name>& fakeAssets, const std::string& hash)
     {
-        EXPECT_CALL(*m_mockBuilder, buildPolicy(testing::_, testing::_)).WillOnce(::testing::Return(m_mockPolicy));
+        // The tester builds in test mode, which is what gives its controllers the traceables it subscribes to
+        EXPECT_CALL(*m_mockBuilder, buildPolicy(testing::_, true)).WillOnce(::testing::Return(m_mockPolicy));
         EXPECT_CALL(*m_mockPolicy, assets()).WillRepeatedly(::testing::ReturnRefOfCopy(fakeAssets));
-        EXPECT_CALL(*m_mockControllerMaker, create(testing::_, testing::_, testing::_))
+        EXPECT_CALL(*m_mockControllerMaker, create(testing::_, ::testing::Not(::testing::IsEmpty()), testing::_))
             .WillOnce(::testing::Return(m_mockController));
 
         EXPECT_CALL(*m_mockPolicy, expression()).WillOnce(::testing::ReturnRefOfCopy(base::Expression {}));

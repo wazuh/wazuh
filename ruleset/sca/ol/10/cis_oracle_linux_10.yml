@@ -8644,11 +8644,11 @@ checks:
           - "T1499.002"
         name:
           - "Service Exhaustion Flood"
-    condition: any
+    condition: all
     rules:
       - 'c:sshd -T -C user=root -> n:^\s*MaxSessions\s+(\d+) compare <= 10'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*MaxSessions\s+(\d+) compare >= 10'
-      - 'not d:/etc/ssh/sshd_config.d -> r:.*\.conf -> n:^\s*MaxSessions\s+(\d+) compare >= 10'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*MaxSessions\s+(\d+) compare > 10'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*MaxSessions\s+(\d+) compare > 10'
 
   # 5.2.19 Ensure SSH LoginGraceTime is set to one minute or less. (Automated)
   - id: 38647
@@ -10404,7 +10404,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:stat -Lc "%n %a %u/%U %g/%G" /etc/shadow- ->  r:\s0 0/root 0/root'
+      - 'c:stat -Lc "%n %a %u/%U %g/%G" /etc/shadow- -> r:\s0 0/root 0/root'
 
   # 6.1.7 Ensure permissions on /etc/gshadow are configured. (Automated)
   - id: 38674
@@ -10467,7 +10467,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:stat -Lc "%n %a %u/%U %g/%G" /etc/gshadow ->  r:\s0 0/root 0/root'
+      - 'c:stat -Lc "%n %a %u/%U %g/%G" /etc/gshadow -> r:\s0 0/root 0/root'
 
   # 6.1.8 Ensure permissions on /etc/gshadow- are configured. (Automated)
   - id: 38675
@@ -10530,7 +10530,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:stat -Lc "%n %a %u/%U %g/%G" /etc/gshadow- ->  r:\s0 0/root 0/root'
+      - 'c:stat -Lc "%n %a %u/%U %g/%G" /etc/gshadow- -> r:\s0 0/root 0/root'
 
   # 6.1.9 Ensure no world writable files exist. (Automated) - Not Implemented
   # 6.1.10 Ensure no unowned files or directories exist. (Automated) - Not Implemented

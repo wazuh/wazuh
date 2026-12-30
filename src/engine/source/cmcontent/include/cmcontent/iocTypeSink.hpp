@@ -50,6 +50,19 @@ public:
      */
     void abort(content_manager::AbortReason reason, const std::string& detail) noexcept override;
 
+    /// True when the last session found no hash for the type in the source (a NoChange session with no remote token).
+    bool sourceMissing() const noexcept { return m_sourceMissing; }
+
+    /// True after a commit promoted the staging database in this cycle, even one that held no document.
+    bool promotedThisCycle() const noexcept { return m_promoted; }
+
+    /// Forget what the previous cycle observed. Called before each run: a cycle can end without opening a session.
+    void resetCycleFlags() noexcept
+    {
+        m_sourceMissing = false;
+        m_promoted = false;
+    }
+
 private:
     /// Drops the staging database, if one is open. Never throws.
     void discardStaging() noexcept;
@@ -64,6 +77,8 @@ private:
 
     std::string m_stagingDbName; ///< Empty when no session is open.
     std::size_t m_storedCount {0};
+    bool m_sourceMissing {false}; ///< See sourceMissing().
+    bool m_promoted {false};      ///< See promotedThisCycle().
 };
 
 } // namespace cmcontent

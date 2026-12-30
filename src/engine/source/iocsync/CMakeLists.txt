@@ -50,6 +50,7 @@ target_link_libraries(iocsync_utest
         store::mocks
         iockvdb::mocks
         cmcontent::mocks
+        base::test
 )
 target_include_directories(iocsync_utest PRIVATE ${SRC_DIR})
 gtest_discover_tests(iocsync_utest)

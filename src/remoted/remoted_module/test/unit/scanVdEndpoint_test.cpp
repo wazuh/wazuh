@@ -22,6 +22,10 @@
 #include <json.hpp>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include <wazuh_metrics/manager.hpp>
 
 using namespace remoted::endpoints::scanvd;
 using remoted::auth::AuthenticatedRequest;
@@ -337,4 +341,51 @@ TEST_F(ScanVdEndpointTest, AllResponsesAreApplicationJson)
         std::find_if(headers.begin(), headers.end(), [](const auto& header) { return header.first == "Content-Type"; });
     ASSERT_NE(it, headers.end());
     EXPECT_EQ(it->second, "application/json");
+}
+
+// -----------------------------------------------------------------------------
+// Metrics: a request refused by the endpoint's own checks never reaches the handler,
+// so the endpoint counts it -- requests.total plus the cause.
+// -----------------------------------------------------------------------------
+
+TEST(ScanVdEndpointMetricsTest, RequestsRefusedByTheEndpointAreCounted)
+{
+    namespace scanvd = remoted::scanvd;
+
+    wazuh::metrics::Manager manager;
+    FakeScanVdHandler handler;
+    auto endpointHandler = makeHandler(handler, scanvd::makeScanVdMetrics(manager));
+
+    const auto value = [&manager](const char* name)
+    {
+        return static_cast<uint64_t>(manager.get(name)->value());
+    };
+    const auto dispatch = [&endpointHandler](const std::string& agentId, const std::string& body)
+    {
+        CapturingResponder responder;
+        endpointHandler(makeRequest(agentId, body), std::shared_ptr<IHttpResponder>(&responder, [](auto*) {}));
+        EXPECT_TRUE(responder.done());
+        return responder.captured().status;
+    };
+
+    const std::vector<std::string> refusedBodies {
+        "", "not json", R"({"feed_offset":1})", R"({"type":"other","feed_offset":1})", R"({"type":"feed_update"})"};
+    for (const auto& body : refusedBodies)
+    {
+        EXPECT_EQ(dispatch("001", body), 400) << body;
+    }
+    EXPECT_EQ(value(scanvd::METRIC_REQUESTS_TOTAL), refusedBodies.size());
+    EXPECT_EQ(value(scanvd::METRIC_INVALID_REQUEST), refusedBodies.size());
+    EXPECT_EQ(value(scanvd::METRIC_INVALID_AGENT), 0U);
+
+    EXPECT_EQ(dispatch("abc", feedUpdateBody(1)), 400);
+    EXPECT_EQ(value(scanvd::METRIC_REQUESTS_TOTAL), refusedBodies.size() + 1);
+    EXPECT_EQ(value(scanvd::METRIC_INVALID_REQUEST), refusedBodies.size());
+    EXPECT_EQ(value(scanvd::METRIC_INVALID_AGENT), 1U);
+
+    // A request that passes the checks is the handler's to count: the endpoint adds nothing.
+    EXPECT_EQ(dispatch("001", feedUpdateBody(1)), 200);
+    EXPECT_EQ(handler.calls, 1);
+    EXPECT_EQ(value(scanvd::METRIC_REQUESTS_TOTAL), refusedBodies.size() + 1);
+    EXPECT_EQ(value(scanvd::METRIC_ACCEPTED), 0U);
 }

@@ -51,9 +51,9 @@ It prints nothing and exits `0` when the file is valid, and prints `Configuratio
 and exits `1` otherwise: `2000` for the schema, `2011` for `logs.max_size.size`, `2003` for a cipher list that
 selects nothing; a `-c` file that does not exist is reported without a code. With `-c`, `logs.max_size.size` (when
 `logs.max_size.enabled` is true) and, when HTTPS is enabled, the cipher list are checked as well. Always pass `-c`: without it, those two checks run
-against the built-in defaults, and the installed `api.yaml` is checked against the schema only (a failure then
-ends in a Python traceback whose last line is `api.api_exception.APIError: 2000 - ...`, still exit `1`). The
-installed `api.yaml` and `security.yaml` are read even with `-c`, so an invalid one fails `-t` for any file.
+against the built-in defaults, and the installed `api.yaml` is checked against the schema only. The
+installed `api.yaml` and `security.yaml` are read even with `-c`, so an invalid one fails `-t` for any file, with
+the same `Configuration not valid. ERROR: 2000 - ...` line naming the installed file.
 
 ### `wazuh-manager-apid` options
 
@@ -95,7 +95,9 @@ Addresses the API listens on.
 - **Note:** Use a port of `1024` or higher. The API binds its sockets after it has switched to the `wazuh-manager`
   user, so a privileged port (below `1024`, such as `443`) fails at start with `EACCES` and the API does not start.
   To serve the API on such a port, keep it on its own port and put a reverse proxy or a port redirect (for example
-  an `iptables` `REDIRECT` rule) in front of it.
+  an `iptables` `REDIRECT` rule) in front of it. At start the API adds the port to the kernel's
+  `net.ipv4.ip_local_reserved_ports`, so that no outbound connection is given it as its local port (see
+  [Ephemeral port reservation](architecture.md#ephemeral-port-reservation)).
 
 ### max_upload_size
 
@@ -178,7 +180,11 @@ checks and the SAN discovery are in [Server pairs](../../getting-started/credent
 `wazuh-manager-apid` generates no certificate. When `enabled` is `true` and the configured pair is
 missing, not readable by `wazuh-manager`, or the key does not match the certificate — or `use_ca` is
 `true` and `ca` is missing, or `ssl_ciphers` selects no cipher even uppercased — it logs error
-`2003` naming the files in `logs/api.log` and does not start.
+`2003` naming the files in `logs/api.log` and does not start. A start through `systemctl start wazuh-manager`
+or `wazuh-manager-control start` rarely gets that far: the credential check runs before any daemon and
+refuses the whole start for a pair it finds wrong (`INVALID <certificate>: half a pair (<key> is missing)`,
+`INVALID <certificate>: its key <key> does not match it`, `UNSAFE <file>: group is root, not wazuh-manager`),
+so no daemon starts and `logs/api.log` gets no line ([When the manager does not start](../../getting-started/credentials.md#when-the-manager-does-not-start)).
 
 A connection the HTTP server cannot read a request from (a TLS probe such as `openssl s_client` that sends
 no valid request, a scanner) is logged by the HTTP server as `WARNING: Invalid HTTP request received.`,

@@ -107,7 +107,7 @@ At startup, `wazuh-agent.exe`, `win32ui.exe`, `manage_agents.exe` and `active-re
 
 The builder images and the packages are also produced by GitHub Actions workflows.
 
-**Builder images.** `5_builderprecompiled_docker-images-upload.yml` runs on every push to a `5.x.y` or `main` branch that changes what the builder images are made from (`packages/build.sh`, `generate_package.sh`, the `manager`/`agent` image directories and `utils/` under `packages/debs/` and `packages/rpms/`, `packages/windows/`, the WPK packer files, and the scripts that push the images), and rebuilds and pushes the images whose files changed. The manager images can also be pushed on demand:
+**Builder images.** `5_builderprecompiled_docker-images-upload.yml` runs on every push to a `5.x.y` or `main` branch that changes what the builder images are made from (`packages/build.sh`, `generate_package.sh`, the `manager`/`agent` image directories and `utils/` under `packages/debs/` and `packages/rpms/`, `packages/windows/`, the WPK packer files, and the scripts that push the images), and rebuilds and pushes the images whose files changed. A push that changes the version in `VERSION.json` pushes all of them, because the images are tagged with that version; a stage change pushes none. The manager images can also be pushed on demand:
 
 ```bash
 gh workflow run 5_builderprecompiled_docker-images-upload-manager.yml --ref <branch> \
@@ -116,7 +116,7 @@ gh workflow run 5_builderprecompiled_docker-images-upload-manager.yml --ref <bra
 
 `docker_image_tag` is `auto` (the version in `VERSION.json`), `developer` (the branch name) or a literal tag.
 
-**Packages.** `5_builderpackage_manager.yml` builds the manager package and `5_builderpackage_agent-linux.yml` the Linux agent package:
+**Packages.** `5_builderpackage_manager.yml` builds the manager package and `5_builderpackage_agent-linux.yml` the amd64 Linux agent package (`5_builderpackage_agent-linux-arm64.yml` the arm64 one, with the same inputs):
 
 ```bash
 gh workflow run 5_builderpackage_manager.yml --ref <branch> \

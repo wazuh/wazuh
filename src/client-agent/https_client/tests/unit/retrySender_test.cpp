@@ -104,6 +104,20 @@ namespace
     };
 } // namespace
 
+TEST_F(RetrySenderTest, AReplyTheAgentStoppedIsRetriedUnlessTheRequestSaysNot)
+{
+    auto oversized = response(TransportStatus::OtherError, 200);
+    oversized.sizeLimitExceeded = true;
+    EXPECT_CALL(m_performer, perform(_)).Times(3).WillRepeatedly(Return(oversized));
+    m_waiter.script({true});
+
+    auto spec = makeSpec();
+    EXPECT_EQ(OutcomeClass::Unreachable, m_sender.send(spec, m_waiter, 2).outcome); // Two attempts.
+
+    spec.retryStoppedReply = false;
+    EXPECT_EQ(OutcomeClass::Unreachable, m_sender.send(spec, m_waiter, 2).outcome); // One.
+}
+
 TEST_F(RetrySenderTest, SuccessOnFirstAttemptSignsAndResetsBackoff)
 {
     std::vector<std::string> seenHeaders;
@@ -119,10 +133,11 @@ TEST_F(RetrySenderTest, SuccessOnFirstAttemptSignsAndResetsBackoff)
     const auto result = m_sender.send(makeSpec(), m_waiter, 4);
 
     EXPECT_EQ(OutcomeClass::Ok, result.outcome);
-    ASSERT_EQ(2u, seenHeaders.size());
-    EXPECT_EQ("protocol-version: 1", seenHeaders[0]);
-    EXPECT_EQ(0u, seenHeaders[1].find("Authorization: Bearer "));
-    const auto bearer = decodeBearer(seenHeaders[1], testAgentKeyHex());
+    ASSERT_EQ(3u, seenHeaders.size());
+    EXPECT_EQ(0u, seenHeaders[0].find("agent-instance: "));
+    EXPECT_EQ("protocol-version: 1", seenHeaders[1]);
+    EXPECT_EQ(0u, seenHeaders[2].find("Authorization: Bearer "));
+    const auto bearer = decodeBearer(seenHeaders[2], testAgentKeyHex());
     ASSERT_TRUE(bearer.has_value());
     EXPECT_TRUE(bearer->signatureValid);
     EXPECT_EQ("001", bearer->claims.at("sub"));
@@ -999,8 +1014,8 @@ TEST_F(RetrySenderTest, FileBackedSpecsGetABearerWithoutReadingTheFile)
 
     const auto result = m_sender.send(spec, m_waiter, 4);
     EXPECT_EQ(OutcomeClass::Ok, result.outcome);
-    ASSERT_EQ(2u, seenHeaders.size());
-    EXPECT_TRUE(decodeBearer(seenHeaders[1], testAgentKeyHex())->signatureValid);
+    ASSERT_EQ(3u, seenHeaders.size()); // agent-instance + the auth pair.
+    EXPECT_TRUE(decodeBearer(seenHeaders[2], testAgentKeyHex())->signatureValid);
 }
 
 TEST_F(RetrySenderTest, CompressionDisabledLeavesBodyAndHeadersUnchanged)
@@ -1240,7 +1255,7 @@ TEST_F(RetrySenderTest, PrecompressedFileBodyIsUsedWithAFreshBearer)
     EXPECT_EQ(14u, seenBodyFileSize);
     EXPECT_THAT(seenHeaders, Contains("Content-Encoding: zstd"));
 
-    ASSERT_EQ(3u, seenHeaders.size()); // Content-Encoding + the auth pair.
+    ASSERT_EQ(4u, seenHeaders.size()); // Content-Encoding + agent-instance + the auth pair.
     EXPECT_TRUE(decodeBearer(seenHeaders.back(), testAgentKeyHex())->signatureValid);
 }
 

@@ -556,6 +556,28 @@ int IsDir(const char *file)
 
 int check_path_type(const char *dir)
 {
+#ifdef WIN32
+    if (is_network_path(dir)) {
+        mwarn(NETWORK_PATH_EXECUTED, dir);
+        return 0;
+    }
+
+    // opendir() reads the name in the ANSI code page; FIM paths are UTF-8.
+    wchar_t *wdir = auto_to_wide(dir);
+    if (wdir == NULL) {
+        return 0;
+    }
+
+    _WDIR *wdp = _wopendir(wdir);
+    int error = errno;
+    os_free(wdir);
+
+    if (wdp) {
+        _wclosedir(wdp);
+        return 2;
+    }
+    return error == ENOTDIR ? 1 : 0;
+#else
     DIR *dp;
     int retval;
 
@@ -568,6 +590,7 @@ int check_path_type(const char *dir)
         retval = 0;
     }
     return retval;
+#endif
 }
 
 
@@ -1275,7 +1298,11 @@ int MergeAppendFile(FILE *finalfp, const char *files, int path_offset)
         mwarn("File '%s' is empty.", files);
     }
 
-    fprintf(finalfp, "!%ld %s\n", files_size, files + path_offset);
+    if (fprintf(finalfp, "!%ld %s\n", files_size, files + path_offset) < 0) {
+        merror("Unable to write file '%s' to the merged file due to [(%d)-(%s)].", files, errno, strerror(errno));
+        fclose(fp);
+        return (0);
+    }
 
     if (fseek(fp, 0, SEEK_SET) != 0) {
         merror("Unable to set the offset in file: '%s', due to [(%d)-(%s)].", files, errno, strerror(errno));
@@ -1285,7 +1312,11 @@ int MergeAppendFile(FILE *finalfp, const char *files, int path_offset)
 
     while ((n = fread(buf, 1, sizeof(buf) - 1, fp)) > 0) {
         buf[n] = '\0';
-        fwrite(buf, n, 1, finalfp);
+        if (fwrite(buf, n, 1, finalfp) != 1) {
+            merror("Unable to write file '%s' to the merged file due to [(%d)-(%s)].", files, errno, strerror(errno));
+            fclose(fp);
+            return (0);
+        }
     }
 
     files_final_size = ftell(fp);

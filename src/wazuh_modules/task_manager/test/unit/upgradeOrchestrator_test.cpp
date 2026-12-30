@@ -325,6 +325,50 @@ TEST_F(OrchestratorTest, TheSameRequestTwiceCreatesTheTaskOnce)
     EXPECT_EQ(m_store->takePendingAgentTasks("005", 10).size(), 1U);
 }
 
+TEST_F(OrchestratorTest, TwoDifferentRequestsInTheSameSecondCreateTwoTasks)
+{
+    // request_time is whole seconds; a second request for another WPK must not be merged into the
+    // first one's row and still be reported as created.
+    m_dir.writeFile("first.wpk", CONTENT);
+    m_dir.writeFile("second.wpk", CONTENT);
+    m_hostOps.agentRows[1] = ubuntuRow();
+
+    UpgradeCustomRequest request;
+    request.requestTime = REQUEST_TIME;
+    request.agentIds = {1};
+
+    request.filePath = m_dir.path() + "first.wpk";
+    ASSERT_EQ(m_orchestrator->process(request, permissive(), m_stop).front().error, UpgradeError::Success);
+    request.filePath = m_dir.path() + "second.wpk";
+    ASSERT_EQ(m_orchestrator->process(request, permissive(), m_stop).front().error, UpgradeError::Success);
+
+    const auto tasks {m_store->takePendingAgentTasks("001", 10)};
+    ASSERT_EQ(tasks.size(), 2U);
+    EXPECT_NE(tasks[0].taskId, tasks[1].taskId);
+    EXPECT_NE(tasks[0].payload, tasks[1].payload);
+}
+
+TEST_F(OrchestratorTest, TheSameWpkWithAnotherInstallerInTheSameSecondCreatesTwoTasks)
+{
+    // Only the installer tells these two requests apart.
+    m_dir.writeFile("custom.wpk", CONTENT);
+    m_hostOps.agentRows[1] = ubuntuRow();
+
+    UpgradeCustomRequest request;
+    request.requestTime = REQUEST_TIME;
+    request.agentIds = {1};
+    request.filePath = m_dir.path() + "custom.wpk";
+
+    request.installer = "first.sh";
+    ASSERT_EQ(m_orchestrator->process(request, permissive(), m_stop).front().error, UpgradeError::Success);
+    request.installer = "second.sh";
+    ASSERT_EQ(m_orchestrator->process(request, permissive(), m_stop).front().error, UpgradeError::Success);
+
+    const auto tasks {m_store->takePendingAgentTasks("001", 10)};
+    ASSERT_EQ(tasks.size(), 2U);
+    EXPECT_NE(tasks[0].taskId, tasks[1].taskId);
+}
+
 // ---- per-agent verdicts --------------------------------------------------------------------------
 
 TEST_F(OrchestratorTest, OneAgentsFailureDoesNotAffectTheOthers)
@@ -534,6 +578,35 @@ TEST(UpgradeCustomPath, ASiblingDirectoryWithASharedPrefixDoesNotCount)
     std::string fileName;
     EXPECT_EQ(resolveCustomWpkPath(parent.path() + "upgrade-evil/agent.wpk", parent.path() + "upgrade", fileName),
               UpgradeError::WpkFileDoesNotExist);
+}
+
+TEST(UpgradeCustomPath, RejectsANameTheDeliveryPathsRefuse)
+{
+    // remoted's POST /download and legacy_task_delivery serve only [A-Za-z0-9._-] names ending in
+    // ".wpk" and not starting with a dot; a task naming anything else could never be fetched.
+    const TempDir dir;
+    std::string fileName;
+    for (const std::string name : {"qa noinst.wpk", "qa-noinst\xc3\xa9.wpk", ".hidden.wpk", "agent.WPK", "agent"})
+    {
+        dir.writeFile(name, CONTENT);
+        EXPECT_EQ(resolveCustomWpkPath(dir.path() + name, dir.path(), fileName), UpgradeError::WpkFileDoesNotExist)
+            << name;
+    }
+
+    dir.writeFile("qa_agent-1.0.wpk", CONTENT);
+    EXPECT_EQ(resolveCustomWpkPath(dir.path() + "qa_agent-1.0.wpk", dir.path(), fileName), UpgradeError::Success);
+    EXPECT_EQ(fileName, "qa_agent-1.0.wpk");
+}
+
+TEST(UpgradeCustomPath, ChecksTheNameTheSymlinkResolvesTo)
+{
+    // The task carries the resolved name, so that is the one the delivery paths will judge.
+    const TempDir dir;
+    dir.writeFile("qa noinst.wpk", CONTENT);
+    ASSERT_EQ(::symlink((dir.path() + "qa noinst.wpk").c_str(), (dir.path() + "link.wpk").c_str()), 0);
+
+    std::string fileName;
+    EXPECT_EQ(resolveCustomWpkPath(dir.path() + "link.wpk", dir.path(), fileName), UpgradeError::WpkFileDoesNotExist);
 }
 
 TEST_F(OrchestratorTest, ACustomBatchVerifiesTheFileOnceAndDownloadsNothing)

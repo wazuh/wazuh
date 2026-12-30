@@ -140,22 +140,10 @@ The removal path, its durability journal, the id mark and the reasons for the de
 
 ## Force re-enrollment
 
-The `<force>` sub-block controls when an agent may overwrite an existing registration:
-
-- `enabled` — allow forced overwrite at all
-- `key_mismatch` — refuse the overwrite when the newcomer proves it already holds the existing agent's key
-- `disconnected_time` — overwrite only if the agent has been disconnected for at least this long
-- `after_registration_time` — overwrite only if at least this much time has passed since the last registration
-
-All four guards are evaluated together, and every one of them has to allow the replacement. With the
-defaults (`enabled` on, `key_mismatch` on, `disconnected_time` 1 h, `after_registration_time` 1 h) an
-agent holding the name or IP is replaced when it has never connected or has been `disconnected` for at
-least an hour, was registered at least an hour ago, and the newcomer either omits `key_hash` or
-supplies a nonmatching hash. While enabled, the disconnection guard refuses every existing agent whose
-status is neither `never_connected` nor `disconnected` (an `active` agent is never replaced), and a
-`disconnected` one whose recorded disconnection time is zero or younger than `disconnected_time`. The
-exact order is the [guard chain](enrollment-lifecycle.md#a-collision-and-what-key_hash-changes);
-the message each guard logs is in [Duplicate handling](architecture.md#duplicate-handling-and-force-replacement).
+The [`<force>`](configuration.md#force) block decides when an enrollment may take over a name or IP
+another agent holds: every guard has to allow it. The guards, their order and what each refuses are
+in [the guard chain](enrollment-lifecycle.md#a-collision-and-what-key_hash-changes); the line each
+refusal logs is in [Duplicate handling](architecture.md#duplicate-handling-and-force-replacement).
 
 **A replacement is a deletion.** The agent that loses its name is removed exactly as if it had been
 deleted through the API: it goes through the same removal queue, the same writer thread and the same
@@ -247,7 +235,7 @@ sudo /var/wazuh-manager/bin/wazuh-manager-authd --create-enrollment-token --addr
 
 The CLI prints the token alone on stdout and, on stderr, its id, endpoint, expiry, pin (when it
 pins rather than embeds the CA) and whether it carries a credential; `--show-token` decodes one offline (argument, `--token-file` or stdin), printing
-its id but not its credential. An inline token requires `--show-token=<token>`; a separate positional argument
+its id but not its credential. `--list-enrollment-tokens` prints one row per token — id, endpoint, expiry, uses, and the `REVOKED` and `CREDENTIAL` columns (`no` under `CREDENTIAL` is a `--no-credential` token) — and never the secret. A relative `--token-file` path is read from the directory the command is run in; when that directory cannot be resolved (it was removed, or the joined path is too long) the path is refused, so give an absolute one. An inline token requires `--show-token=<token>`; a separate positional argument
 is not consumed. `--purge-enrollment-tokens` removes dead tokens by default; `--all` also removes
 usable tokens and requires interactive confirmation or `--force`. The server API offers the same
 operations as `POST`/`GET /agents/enrollment-tokens`, `DELETE /agents/enrollment-tokens/{token_id}`
@@ -285,7 +273,10 @@ the CLI and the API:
 
 A refusal is `9025` with the reason (`Enrollment token refused: ttl must be between 1 and 315360000
 seconds (3650 days); 0 takes the default`). The CLI refuses an out-of-range `--ttl` locally, without
-reaching the socket; it also refuses `--ttl 0` (the `0` = default form is the socket's and the API's: omit `--ttl` on the CLI to get the 30 days), and a `--max-uses` above 1000000000.
+reaching the socket; it also refuses `--ttl 0` (the `0` = default form is the socket's and the API's: omit `--ttl` on the CLI to get the 30 days), and a `--max-uses` above 1000000000. The Server API checks the lifetime before it
+asks authd as well: a `ttl` that is not a number with an optional `d`, `h`, `m` or `s`, or one above 3650 days,
+answers `400` with error `1411` (`TimeFrame is not valid`) and not the `9025` text; `0`, with or without a unit,
+is passed on and takes the default.
 
 An entry of the store that cannot be read — a negative `expires` or any other malformed
 field — is **dropped with a warning** and the rest of the file is
@@ -307,8 +298,7 @@ instead of a misleading `400`.
 
 **There is no `GET /agents/enrollment-tokens/{token_id}`.** The listing is the only read path:
 `GET /agents/enrollment-tokens?q=id=<id>` answers the usual `affected_items` envelope, and an
-unknown id comes back as an empty list, not a `404`. `token_get` was folded into `token_list` and
-never implemented as its own verb.
+unknown id comes back as an empty list, not a `404`.
 
 The agent presents the token as a `wazuh-enroll+jwt` bearer whose `kid` is the token id, signed with
 the key HKDF-SHA256 derives from the secret (label `WAZUH-ENROLL-TOKEN-KEY`). remoted verifies it
@@ -328,11 +318,9 @@ gets once the rotation has landed and its secret is the previous generation's. I
 the old secret, so releasing it would let that secret authorise another rotation. The agent cannot re-enroll again on that manager until the transition is written —
 subject to the recovery limitations linked below.
 
-**Local-socket credentials are recorded before the answer.** The identity journal preserves pending
-credentials until a database commit; a failed append refuses the operation with `9031` (`503` at
-`/enroll`). See [the identity journal](architecture.md#the-identity-journal) for its bounds, retry
-behaviour, legacy-worker exception and current recovery limitations. A force replacement is not
-fully rolled back if its final journal append fails.
+**Local-socket credentials are recorded before the answer**, in the
+[identity journal](architecture.md#the-identity-journal); an append that fails refuses the operation
+with `9031` (`503` at `/enroll`).
 
 **A revoke that cannot be written says so.** If the store file cannot be rewritten, the token is refused
 from that moment on this manager, but the answer is `9029` — *Enrollment token store write failed*, the
@@ -385,9 +373,11 @@ address are not kept**: the entry takes the request's `name`, and its address is
 on `POST /enroll` — so a request without `ip` registers `any` again (or the connection's source address
 under [`use_source_ip`](configuration.md#use_source_ip)), even for an agent registered with an address
 or network before. Refusals: `9026`
-(no such agent, or a row without a secret — enrolled over 1515, or a `global.db` rebuilt from
+(no such agent, or a row without a valid secret — enrolled over 1515, or a `global.db` rebuilt from
 `client.keys`), `9027` (malformed, another `kid`, bad signature, or combined with `token_id`, `id` or
 `key`), `9028` (outside the window); a name or IP owned by *another* agent still answers `9008`/`9007`.
+When the agent's row cannot be read at all (wazuh-db answers an error or cannot be reached) the answer is
+`9001` (`500`), not `9026`: the agent keeps its secret and retries.
 
 **Agent ids of up to eight digits.** The `kid` is validated with `OS_IsValidID()`, which accepts at most
 eight characters, and the agent applies the same rule to the answer. Every agent id has at most eight
@@ -492,6 +482,11 @@ A request is a single-line JSON object:
     the master then issues no `reenroll_secret` and records no identity-journal entry, as for a
     direct port-1515 enrollment (see [the identity journal](architecture.md#the-identity-journal)).
     A non-boolean value answers `9002`
+  - `deadline_ms` (optional) — the instant, in milliseconds since the Unix epoch, after which the
+    caller can no longer receive the answer; set by remoted's `POST /enroll`. An `add` that reaches
+    it is refused with `9032` and changes nothing. An absent, non-numeric, negative or out-of-range
+    value means no deadline (see
+    [the deadline remoted stamps](enrollment-lifecycle.md#the-deadline-remoted-stamps))
 - **`remove`** — delete an agent. Arguments: `id` (required), `purge` (optional boolean; same
   meaning as the [`purge`](configuration.md#purge) configuration option, but scoped to this one
   request)
@@ -501,8 +496,8 @@ A request is a single-line JSON object:
   315360000), `max_uses` (`0` = unlimited), `description`, `embed_ca`, `no_credential` (booleans).
   `ttl` out of range, an `address` over 253 characters, and a `description` or `prefix` over 256
   characters, or any of the three carrying a control character, answer `9025` with the reason; a
-  missing `address` answers `9004`, and an argument of the wrong type or a `max_uses` above
-  4294967295 answers `9002`. Answers
+  missing or empty `address`, or one that is not a string, answers `9004`, and any other argument
+  of the wrong type or a `max_uses` above 4294967295 answers `9002`. Answers
   `{"error": 0, "data": {"token": "<token>", "id": "<id>", "adr": "<endpoint>", "expires": <epoch>, "pin_hex": "<sha256>"}}`
   (`pin_hex` only when the token pins rather than embeds the CA)
 - **`token_list`** — no arguments. Answers `{"error": 0, "data": [{"id", "adr", "created", "expires",
@@ -553,7 +548,9 @@ request and the master applies its own `<force>` block.
 The socket also accepts a small set of plain-text (non-JSON) administrative commands, handled
 separately from the JSON API above: `getconfig auth` returns the daemon's current effective
 `auth` section as JSON (`ok {"auth": {...}}`, schema defaults applied; the internal options are not
-included); any other section name or unrecognized command returns an `err <message>` response.
+included); any other section name or unrecognized command returns an `err <message>` response. Any
+input that is not a JSON object takes this path, so a malformed JSON request answers
+`err Unrecognized command`, not `9002`.
 
 ## Manager certificate
 

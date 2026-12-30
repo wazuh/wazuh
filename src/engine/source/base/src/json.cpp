@@ -380,24 +380,29 @@ std::string Json::formatJsonPath(std::string_view dotPath, bool skipDot)
             ptrPath = std::move(escaped);
         }
 
-        // Replace . with /
+        // Replace . with /, except an escaped one. A backslash escapes the next character, so "\\" is a
+        // literal backslash and a dot after it still separates. A trailing lone backslash is dropped.
         if (!skipDot)
         {
             std::string result;
             result.reserve(ptrPath.size()); // To avoid unnecessary relocations
-            bool prevCharWasSlash = false;
+            bool escaped = false;
 
             for (char c : ptrPath)
             {
-                if (c == '.' && !prevCharWasSlash)
-                {
-                    result += '/';
-                }
-                else if (c != '\\' || ((c == '.' || c == '\\') && prevCharWasSlash))
+                if (escaped)
                 {
                     result += c;
+                    escaped = false;
                 }
-                prevCharWasSlash = (c == '\\');
+                else if (c == '\\')
+                {
+                    escaped = true;
+                }
+                else
+                {
+                    result += (c == '.') ? '/' : c;
+                }
             }
             ptrPath = std::move(result);
         }
@@ -817,7 +822,7 @@ std::optional<std::vector<std::tuple<std::string, Json>>> Json::getObject(std::s
             result.reserve(value->MemberCount());
             for (auto& [key, value] : value->GetObject())
             {
-                result.emplace_back(std::make_tuple(key.GetString(), Json(value)));
+                result.emplace_back(std::string(key.GetString(), key.GetStringLength()), Json(value));
             }
             retval = std::move(result);
         }

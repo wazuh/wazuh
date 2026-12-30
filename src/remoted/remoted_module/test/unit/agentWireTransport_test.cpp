@@ -292,8 +292,8 @@ namespace
                                    "T6.url.2048",
                                    "T6.name.255",
                                    "T6.name.256",
-                                   "T6.value.8190",
                                    "T6.value.8191",
+                                   "T6.value.8192",
                                    "T6.count.63",
                                    "T6.count.64",
                                    "T6.body.65535",
@@ -305,8 +305,8 @@ namespace
             m["T6.url.2049.shorter"] = shorter();
             m["T6.name.257"] = cut(290, "nnnnnnnnnnnnnnnnnnnnnnnn");
             m["T6.name.257.shorter"] = shorter();
-            m["T6.value.8192"] = cut(8234, "vvvvvvvvvvvvvvvvvvvvvvvv");
-            m["T6.value.8192.shorter"] = shorter();
+            m["T6.value.8193"] = cut(8235, "vvvvvvvvvvvvvvvvvvvvvvvv");
+            m["T6.value.8193.shorter"] = shorter();
             m["T6.count.65"] = cut(655, "v\r\nx-h62: v\r\nx-h63: v\r\nx");
             m["T6.count.65.shorter"] = shorter();
             m["T6.body.65537"] = inTransit(65595, "bbbbbbbbbbbbbbbbbbbbbbbb");

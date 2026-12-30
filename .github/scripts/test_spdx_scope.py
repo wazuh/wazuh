@@ -330,7 +330,7 @@ class ApplyToBytesTest(unittest.TestCase):
 
     def test_shebang_with_identifier_line2_is_noop(self):
         c = b"#!/usr/bin/env python3\n" + line("#", AGPL) + b"import os\n"
-        self.assertEqual(spdx.apply_to_bytes("src/engine/tools/third-party-notices/generate.py", c), c)
+        self.assertEqual(spdx.apply_to_bytes("src/engine/tools/api-communication/src/api_communication/client.py", c), c)
 
     def test_crlf_preserved(self):
         c = b"#include <a>\r\nint x;\r\n"

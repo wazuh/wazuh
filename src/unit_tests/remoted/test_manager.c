@@ -311,11 +311,11 @@ static int test_ftime_changed_setup(void ** state) {
 
     os_calloc(1, sizeof(file_time), file1);
     file1->name = strdup("file1");
-    file1->m_time = 123456789;
+    file1->stamp.m_time.tv_sec = 123456789;
 
     os_calloc(1, sizeof(file_time), file2);
     file2->name = strdup("file2");
-    file2->m_time = 123456798;
+    file2->stamp.m_time.tv_sec = 123456798;
 
     test_mode = 1;
 
@@ -338,7 +338,7 @@ static int test_process_group_setup(void ** state) {
     group->f_time = OSHash_Create();
     os_calloc(1, sizeof(file_time), file);
     file->name = strdup("merged.mg");
-    file->m_time = 123456789;
+    file->stamp.m_time.tv_sec = 123456789;
     OSHash_Add_ex(group->f_time, "merged.mg", file);
     strncpy(group->merged_sum, "AAAAAAAAAAAAAAAA", 32);
     OSHash_Add_ex(groups, "test_default", group);
@@ -370,7 +370,7 @@ static int test_process_multi_groups_setup(void ** state) {
     multigroup->f_time = OSHash_Create();
     os_calloc(1, sizeof(file_time), file);
     file->name = strdup("test_file2");
-    file->m_time = 123456789;
+    file->stamp.m_time.tv_sec = 123456789;
     OSHash_Add_ex(multigroup->f_time, "test_file2", file);
     OSHash_Add_ex(multi_groups, "groupA,groupB", multigroup);
 
@@ -398,7 +398,7 @@ static int test_process_multi_groups_groups_setup(void ** state) {
     multigroup->f_time = OSHash_Create();
     os_calloc(1, sizeof(file_time), file);
     file->name = strdup("test_file2");
-    file->m_time = 123456789;
+    file->stamp.m_time.tv_sec = 123456789;
     OSHash_Add_ex(multigroup->f_time, "test_file2", file);
     OSHash_Add_ex(multi_groups, "group1,group2", multigroup);
 
@@ -447,7 +447,7 @@ static int test_c_files_setup(void ** state) {
     group1->f_time = OSHash_Create();
     os_calloc(1, sizeof(file_time), file1);
     file1->name = strdup("test_file");
-    file1->m_time = 123456789;
+    file1->stamp.m_time.tv_sec = 123456789;
     OSHash_Add_ex(group1->f_time, "test_file", file1);
     OSHash_Add_ex(groups, "test_default", group1);
 
@@ -456,7 +456,7 @@ static int test_c_files_setup(void ** state) {
     group2->f_time = OSHash_Create();
     os_calloc(1, sizeof(file_time), file2);
     file2->name = strdup("test_test_file");
-    file2->m_time = 123456798;
+    file2->stamp.m_time.tv_sec = 123456798;
     OSHash_Add_ex(group2->f_time, "test_test_file", file2);
     OSHash_Add_ex(groups, "test_test_default", group2);
 
@@ -467,7 +467,7 @@ static int test_c_files_setup(void ** state) {
     multigroup1->f_time = OSHash_Create();
     os_calloc(1, sizeof(file_time), file3);
     file3->name = strdup("test_file2");
-    file3->m_time = 123456789;
+    file3->stamp.m_time.tv_sec = 123456789;
     OSHash_Add_ex(multigroup1->f_time, "test_file2", file3);
     OSHash_Add_ex(multi_groups, "test_default2", multigroup1);
 
@@ -476,7 +476,7 @@ static int test_c_files_setup(void ** state) {
     multigroup2->f_time = OSHash_Create();
     os_calloc(1, sizeof(file_time), file4);
     file4->name = strdup("test_test_file2");
-    file4->m_time = 123456798;
+    file4->stamp.m_time.tv_sec = 123456798;
     OSHash_Add_ex(multigroup2->f_time, "test_test_file2", file4);
     OSHash_Add_ex(multi_groups, "test_test_default2", multigroup2);
 
@@ -992,7 +992,7 @@ void test_c_group_changes(void **state)
     will_return(__wrap_OS_MD5_File, "md5_test2");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, (FILE *)2);
 
@@ -1000,6 +1000,10 @@ void test_c_group_changes(void **state)
 
     expect_value(__wrap_fclose, _File, (FILE *)2);
     will_return(__wrap_fclose, 0);
+
+    expect_string(__wrap_OS_MoveFile, src, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_OS_MoveFile, dst, SHAREDCFG_DIR "/test_default/merged.mg");
+    will_return(__wrap_OS_MoveFile, 0);
 
     expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
@@ -1119,7 +1123,7 @@ void test_c_group_fail(void **state)
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, (FILE *)2);
 
@@ -1127,6 +1131,10 @@ void test_c_group_fail(void **state)
 
     expect_value(__wrap_fclose, _File, (FILE *)2);
     will_return(__wrap_fclose, 0);
+
+    expect_string(__wrap_OS_MoveFile, src, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_OS_MoveFile, dst, SHAREDCFG_DIR "/test_default/merged.mg");
+    will_return(__wrap_OS_MoveFile, 0);
 
     expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
@@ -1178,10 +1186,25 @@ void test_c_group_fail_disk(void **state)
 
     expect_string(__wrap__merror, formatted_msg, "Accessing file '" SHAREDCFG_DIR "/test_default/merged.mg.tmp'");
 
+    expect_string(__wrap_unlink, file, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    will_return(__wrap_unlink, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
 
     assert_string_equal(group->name, "test_default");
-    assert_string_equal(group->merged_sum, "");
+    assert_string_equal(group->merged_sum, "md5_old");
     assert_non_null(group->f_time);
 }
 
@@ -1224,16 +1247,30 @@ void test_c_group_invalid_share_file(void **state)
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_string(__wrap_wfopen, mode, "w");
     errno = 0;
     will_return(__wrap_wfopen, NULL);
 
     will_return(__wrap_strerror, "No such file or directory");
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to open file: '" SHAREDCFG_DIR "/test_default/merged.mg' due to [(0)-(No such file or directory)].");
+    expect_string(__wrap__merror, formatted_msg, "Unable to open file: '" SHAREDCFG_DIR "/test_default/merged.mg.tmp' due to [(0)-(No such file or directory)].");
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, -1);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "");
 }
 
 void test_c_group_append_file_error(void **state)
@@ -1288,7 +1325,93 @@ void test_c_group_append_file_error(void **state)
     expect_value(__wrap_fclose, _File, (FILE *)1);
     will_return(__wrap_fclose, 0);
 
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
+}
+
+void test_c_group_append_file_error_disk(void **state)
+{
+    disk_storage = 1;
+
+    group_t *group = (group_t *)state[0];
+
+    const char *group_name = "test_default";
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, (OSHash *)10);
+
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, mode, "w");
+    will_return(__wrap_wfopen, (FILE *)1);
+
+    expect_value(__wrap_fprintf, __stream, (FILE *)1);
+    expect_string(__wrap_fprintf, formatted_msg, "#test_default\n");
+    will_return(__wrap_fprintf, 0);
+
+    // Start validate_shared_files function
+    char ** files = NULL;
+    os_malloc((2) * sizeof(char *), files);
+    files[0] = strdup("test-file");
+    files[1] = NULL;
+
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, files);
+
+    struct stat stat_buf2 = { .st_mode = S_IFREG };
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_stat, &stat_buf2);
+    will_return(__wrap_stat, 0);
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, 10);
+    invalid_files = OSHash_Create();
+
+    expect_any(__wrap_OSHash_Get, self);
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_OSHash_Get, NULL);
+
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_checkBinaryFile, 0);
+
+    expect_value(__wrap_MergeAppendFile, finalfp, (FILE *)1);
+    expect_value(__wrap_MergeAppendFile, path_offset, sizeof(SHAREDCFG_DIR "/test_default/") - 1);
+    will_return(__wrap_MergeAppendFile, 0);
+    // End validate_shared_files function
+
+    expect_value(__wrap_fclose, _File, (FILE *)1);
+    will_return(__wrap_fclose, 0);
+
+    expect_string(__wrap_unlink, file, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    will_return(__wrap_unlink, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
+    c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
 }
 
 void test_c_group_truncate_error(void **state)
@@ -1333,6 +1456,374 @@ void test_c_group_truncate_error_disk(void **state)
     expect_string(__wrap__merror, formatted_msg, "Unable to create merged file: '" SHAREDCFG_DIR "/test_default/merged.mg.tmp' due to [(0)-(No such file or directory)].");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+}
+
+void test_c_group_close_error(void **state)
+{
+    disk_storage = 0;
+
+    group_t *group = (group_t *)state[0];
+
+    const char *group_name = "test_default";
+
+    snprintf(group->merged_sum, sizeof(group->merged_sum), "md5_old");
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, (OSHash *)10);
+
+    will_return(__wrap_open_memstream, strdup("buffer stream"));
+    will_return(__wrap_open_memstream, 13);
+    will_return(__wrap_open_memstream, (FILE *)1);
+
+    expect_value(__wrap_fprintf, __stream, (FILE *)1);
+    expect_string(__wrap_fprintf, formatted_msg, "#test_default\n");
+    will_return(__wrap_fprintf, 0);
+
+    // Start validate_shared_files function
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
+    // End validate_shared_files function
+
+    expect_value(__wrap_fclose, _File, (FILE *)1);
+    will_return(__wrap_fclose, -1);
+
+    will_return(__wrap_strerror, "No space left on device");
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to write the merged file of group 'test_default' due to [(0)-(No space left on device)].");
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
+    c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
+}
+
+void test_c_group_close_error_disk(void **state)
+{
+    disk_storage = 1;
+
+    group_t *group = (group_t *)state[0];
+
+    const char *group_name = "test_default";
+
+    snprintf(group->merged_sum, sizeof(group->merged_sum), "md5_old");
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, (OSHash *)10);
+
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, mode, "w");
+    will_return(__wrap_wfopen, (FILE *)1);
+
+    expect_value(__wrap_fprintf, __stream, (FILE *)1);
+    expect_string(__wrap_fprintf, formatted_msg, "#test_default\n");
+    will_return(__wrap_fprintf, 0);
+
+    // Start validate_shared_files function
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
+    // End validate_shared_files function
+
+    expect_value(__wrap_fclose, _File, (FILE *)1);
+    will_return(__wrap_fclose, -1);
+
+    will_return(__wrap_strerror, "No space left on device");
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to write the merged file of group 'test_default' due to [(0)-(No space left on device)].");
+
+    expect_string(__wrap_unlink, file, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    will_return(__wrap_unlink, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
+    c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
+}
+
+void test_c_group_write_error(void **state)
+{
+    disk_storage = 0;
+
+    group_t *group = (group_t *)state[0];
+
+    const char *group_name = "test_default";
+
+    snprintf(group->merged_sum, sizeof(group->merged_sum), "md5_old");
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, (OSHash *)10);
+
+    will_return(__wrap_open_memstream, strdup("buffer stream"));
+    will_return(__wrap_open_memstream, 13);
+    will_return(__wrap_open_memstream, (FILE *)1);
+
+    expect_value(__wrap_fprintf, __stream, (FILE *)1);
+    expect_string(__wrap_fprintf, formatted_msg, "#test_default\n");
+    will_return(__wrap_fprintf, 0);
+
+    // Start validate_shared_files function
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
+    // End validate_shared_files function
+
+    expect_value(__wrap_fclose, _File, (FILE *)1);
+    will_return(__wrap_fclose, 0);
+
+    expect_string(__wrap_OS_MD5_Str, str, "buffer stream");
+    expect_value(__wrap_OS_MD5_Str, length, 13);
+    will_return(__wrap_OS_MD5_Str, "md5_test");
+    will_return(__wrap_OS_MD5_Str, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, mode, "w");
+    will_return(__wrap_wfopen, (FILE *)2);
+
+    will_return(__wrap_fwrite, 0);
+
+    expect_value(__wrap_fclose, _File, (FILE *)2);
+    will_return(__wrap_fclose, 0);
+
+    will_return(__wrap_strerror, "No space left on device");
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to write file: '" SHAREDCFG_DIR "/test_default/merged.mg.tmp' due to [(0)-(No space left on device)].");
+
+    expect_string(__wrap_unlink, file, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    will_return(__wrap_unlink, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
+    c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
+}
+
+void test_c_group_move_error(void **state)
+{
+    disk_storage = 0;
+
+    group_t *group = (group_t *)state[0];
+
+    const char *group_name = "test_default";
+
+    snprintf(group->merged_sum, sizeof(group->merged_sum), "md5_old");
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, (OSHash *)10);
+
+    will_return(__wrap_open_memstream, strdup("buffer stream"));
+    will_return(__wrap_open_memstream, 13);
+    will_return(__wrap_open_memstream, (FILE *)1);
+
+    expect_value(__wrap_fprintf, __stream, (FILE *)1);
+    expect_string(__wrap_fprintf, formatted_msg, "#test_default\n");
+    will_return(__wrap_fprintf, 0);
+
+    // Start validate_shared_files function
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
+    // End validate_shared_files function
+
+    expect_value(__wrap_fclose, _File, (FILE *)1);
+    will_return(__wrap_fclose, 0);
+
+    expect_string(__wrap_OS_MD5_Str, str, "buffer stream");
+    expect_value(__wrap_OS_MD5_Str, length, 13);
+    will_return(__wrap_OS_MD5_Str, "md5_test");
+    will_return(__wrap_OS_MD5_Str, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, mode, "w");
+    will_return(__wrap_wfopen, (FILE *)2);
+
+    will_return(__wrap_fwrite, 1);
+
+    expect_value(__wrap_fclose, _File, (FILE *)2);
+    will_return(__wrap_fclose, 0);
+
+    expect_string(__wrap_OS_MoveFile, src, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_OS_MoveFile, dst, SHAREDCFG_DIR "/test_default/merged.mg");
+    will_return(__wrap_OS_MoveFile, -1);
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to replace file: '" SHAREDCFG_DIR "/test_default/merged.mg'.");
+
+    expect_string(__wrap_unlink, file, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    will_return(__wrap_unlink, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
+    c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
+}
+
+void test_c_group_move_error_disk(void **state)
+{
+    disk_storage = 1;
+
+    group_t *group = (group_t *)state[0];
+
+    const char *group_name = "test_default";
+
+    snprintf(group->merged_sum, sizeof(group->merged_sum), "md5_old");
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, (OSHash *)10);
+
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, mode, "w");
+    will_return(__wrap_wfopen, (FILE *)1);
+
+    expect_value(__wrap_fprintf, __stream, (FILE *)1);
+    expect_string(__wrap_fprintf, formatted_msg, "#test_default\n");
+    will_return(__wrap_fprintf, 0);
+
+    // Start validate_shared_files function
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
+    // End validate_shared_files function
+
+    expect_value(__wrap_fclose, _File, (FILE *)1);
+    will_return(__wrap_fclose, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_test");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_test2");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    expect_string(__wrap_OS_MoveFile, src, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_OS_MoveFile, dst, SHAREDCFG_DIR "/test_default/merged.mg");
+    will_return(__wrap_OS_MoveFile, -1);
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to replace file: '" SHAREDCFG_DIR "/test_default/merged.mg'.");
+
+    expect_string(__wrap_unlink, file, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    will_return(__wrap_unlink, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
+    c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
+}
+
+void test_c_group_write_close_error(void **state)
+{
+    disk_storage = 0;
+
+    group_t *group = (group_t *)state[0];
+
+    const char *group_name = "test_default";
+
+    snprintf(group->merged_sum, sizeof(group->merged_sum), "md5_old");
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, (OSHash *)10);
+
+    will_return(__wrap_open_memstream, strdup("buffer stream"));
+    will_return(__wrap_open_memstream, 13);
+    will_return(__wrap_open_memstream, (FILE *)1);
+
+    expect_value(__wrap_fprintf, __stream, (FILE *)1);
+    expect_string(__wrap_fprintf, formatted_msg, "#test_default\n");
+    will_return(__wrap_fprintf, 0);
+
+    // Start validate_shared_files function
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
+    // End validate_shared_files function
+
+    expect_value(__wrap_fclose, _File, (FILE *)1);
+    will_return(__wrap_fclose, 0);
+
+    expect_string(__wrap_OS_MD5_Str, str, "buffer stream");
+    expect_value(__wrap_OS_MD5_Str, length, 13);
+    will_return(__wrap_OS_MD5_Str, "md5_test");
+    will_return(__wrap_OS_MD5_Str, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, mode, "w");
+    will_return(__wrap_wfopen, (FILE *)2);
+
+    will_return(__wrap_fwrite, 1);
+
+    expect_value(__wrap_fclose, _File, (FILE *)2);
+    will_return(__wrap_fclose, -1);
+
+    will_return(__wrap_strerror, "No space left on device");
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to write file: '" SHAREDCFG_DIR "/test_default/merged.mg.tmp' due to [(0)-(No space left on device)].");
+
+    expect_string(__wrap_unlink, file, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    will_return(__wrap_unlink, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
+    c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
 }
 
 void test_c_multi_group_hash_multigroup_null(void **state)
@@ -1559,9 +2050,9 @@ void test_c_multi_group_Ignore_hidden_files(void **state)
     expect_value(__wrap_w_copy_file, silent, 1);
     will_return(__wrap_w_copy_file, 0);
 
-    time_t *last_modify;
-    os_calloc(1, sizeof(time_t), last_modify);
-    *last_modify = 10000;
+    file_stamp *last_modify;
+    os_calloc(1, sizeof(file_stamp), last_modify);
+    last_modify->m_time.tv_sec = 10000;
 
     will_return(__wrap_opendir, 0);
 
@@ -1763,6 +2254,73 @@ void test_ftime_changed_different_fsum_name(void **state)
     assert_true(ftime_changed(hash1, hash2));
 
     os_free(node1);
+}
+
+/* Runs ftime_changed() on two one-file tables that hold the same file name with the given stamps */
+static bool ftime_changed_with_stamps(file_time *file_old, file_stamp stamp_old, file_stamp stamp_new)
+{
+    file_time file_new = { .name = file_old->name, .stamp = stamp_new };
+    OSHashNode node = { .data = file_old };
+    bool changed;
+
+    file_old->stamp = stamp_old;
+
+    OSHash *hash1 = (OSHash *)10;
+    OSHash *hash2 = (OSHash *)11;
+
+    expect_value(__wrap_OSHash_Get_Elem_ex, self, hash1);
+    will_return(__wrap_OSHash_Get_Elem_ex, 1);
+
+    expect_value(__wrap_OSHash_Get_Elem_ex, self, hash2);
+    will_return(__wrap_OSHash_Get_Elem_ex, 1);
+
+    expect_value(__wrap_OSHash_Begin, self, hash1);
+    will_return(__wrap_OSHash_Begin, &node);
+
+    expect_value(__wrap_OSHash_Get_ex, self, hash2);
+    expect_string(__wrap_OSHash_Get_ex, key, "file1");
+    will_return(__wrap_OSHash_Get_ex, &file_new);
+
+    changed = ftime_changed(hash1, hash2);
+
+    return changed;
+}
+
+void test_ftime_changed_same_second_different_nanosecond(void **state)
+{
+    file_stamp stamp_old = { .m_time = { .tv_sec = 123456789, .tv_nsec = 22000000 }, .size = 100, .inode = 7 };
+    file_stamp stamp_new = stamp_old;
+    stamp_new.m_time.tv_nsec = 945000000;
+
+    assert_true(ftime_changed_with_stamps((file_time *)state[0], stamp_old, stamp_new));
+}
+
+void test_ftime_changed_same_time_different_file_size(void **state)
+{
+    file_stamp stamp_old = { .m_time = { .tv_sec = 123456789, .tv_nsec = 22000000 }, .size = 100, .inode = 7 };
+    file_stamp stamp_new = stamp_old;
+    stamp_new.size = 101;
+
+    assert_true(ftime_changed_with_stamps((file_time *)state[0], stamp_old, stamp_new));
+}
+
+void test_ftime_changed_same_time_different_inode(void **state)
+{
+    file_stamp stamp_old = { .m_time = { .tv_sec = 123456789, .tv_nsec = 22000000 }, .size = 100, .inode = 7 };
+    file_stamp stamp_new = stamp_old;
+    stamp_new.inode = 8;
+
+    assert_true(ftime_changed_with_stamps((file_time *)state[0], stamp_old, stamp_new));
+}
+
+void test_ftime_changed_same_stamp(void **state)
+{
+    file_stamp stamp = { .m_time = { .tv_sec = 123456789, .tv_nsec = 22000000 }, .size = 100, .inode = 7 };
+
+    expect_value(__wrap_OSHash_Next, self, (OSHash *)10);
+    will_return(__wrap_OSHash_Next, NULL);
+
+    assert_false(ftime_changed_with_stamps((file_time *)state[0], stamp, stamp));
 }
 
 void test_ftime_changed_different_size(void **state)
@@ -2280,14 +2838,26 @@ void test_process_groups_find_group_null(void **state)
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test/merged.mg.tmp");
     expect_string(__wrap_wfopen, mode, "w");
     errno = 0;
     will_return(__wrap_wfopen, NULL);
 
     will_return(__wrap_strerror, "No such file or directory");
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to open file: '" SHAREDCFG_DIR "/test/merged.mg' due to [(0)-(No such file or directory)].");
+    expect_string(__wrap__merror, formatted_msg, "Unable to open file: '" SHAREDCFG_DIR "/test/merged.mg.tmp' due to [(0)-(No such file or directory)].");
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_test");
+    will_return(__wrap_OS_MD5_File, -1);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 0);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
     // End c_group function
 
     will_return(__wrap_readdir, NULL);
@@ -2298,7 +2868,7 @@ void test_process_groups_find_group_null(void **state)
     os_free(entry);
 }
 
-void test_process_groups_find_group_changed(void **state)
+static void process_groups_find_group_changed(void **state, bool built)
 {
     disk_storage = 0;
 
@@ -2383,14 +2953,44 @@ void test_process_groups_find_group_changed(void **state)
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_string(__wrap_wfopen, mode, "w");
-    errno = 0;
-    will_return(__wrap_wfopen, NULL);
 
-    will_return(__wrap_strerror, "No such file or directory");
+    if (built) {
+        will_return(__wrap_wfopen, (FILE *)2);
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to open file: '" SHAREDCFG_DIR "/test_default/merged.mg' due to [(0)-(No such file or directory)].");
+        will_return(__wrap_fwrite, 1);
+
+        expect_value(__wrap_fclose, _File, (FILE *)2);
+        will_return(__wrap_fclose, 0);
+
+        expect_string(__wrap_OS_MoveFile, src, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+        expect_string(__wrap_OS_MoveFile, dst, SHAREDCFG_DIR "/test_default/merged.mg");
+        will_return(__wrap_OS_MoveFile, 0);
+
+        expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+        expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+        will_return(__wrap_OS_MD5_File, "md5_test");
+        will_return(__wrap_OS_MD5_File, 0);
+
+        expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/merged.mg");
+        will_return(__wrap_stat, 0);
+        will_return(__wrap_stat, 0);
+    } else {
+        errno = 0;
+        will_return(__wrap_wfopen, NULL);
+
+        will_return(__wrap_strerror, "No such file or directory");
+
+        expect_string(__wrap__merror, formatted_msg, "Unable to open file: '" SHAREDCFG_DIR "/test_default/merged.mg.tmp' due to [(0)-(No such file or directory)].");
+    }
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)11);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 0);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
     // End c_group function
 
     expect_string(__wrap__mdebug2, formatted_msg, "Group 'test_default' has changed.");
@@ -2402,7 +3002,20 @@ void test_process_groups_find_group_changed(void **state)
 
     process_groups();
 
+    // Multigroups copy the source files of the group, so they are rebuilt even if the group build failed
+    assert_true(group->has_changed);
+
     os_free(entry);
+}
+
+void test_process_groups_find_group_changed(void **state)
+{
+    process_groups_find_group_changed(state, true);
+}
+
+void test_process_groups_find_group_changed_build_failed(void **state)
+{
+    process_groups_find_group_changed(state, false);
 }
 
 void test_process_groups_find_group_not_changed(void **state)
@@ -3108,7 +3721,7 @@ void test_validate_shared_files_still_invalid(void **state)
     expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
-    struct stat stat_buf = { .st_mode = S_IFREG };
+    struct stat stat_buf = { .st_mode = S_IFREG, .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 }, .st_size = 20, .st_ino = 7 };
     expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
@@ -3117,9 +3730,9 @@ void test_validate_shared_files_still_invalid(void **state)
     will_return(__wrap_OSHash_Create, 10);
     invalid_files = OSHash_Create();
 
-    time_t *last_modify;
-    os_calloc(1, sizeof(time_t), last_modify);
-    *last_modify = 10000;
+    file_stamp *last_modify;
+    os_calloc(1, sizeof(file_stamp), last_modify);
+    last_modify->m_time.tv_sec = 10000;
 
     expect_any(__wrap_OSHash_Get, self);
     expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
@@ -3136,6 +3749,12 @@ void test_validate_shared_files_still_invalid(void **state)
     expect_string(__wrap__mdebug1, formatted_msg, "File '" SHAREDCFG_DIR "/test_default/test-file' modified but still invalid.");
 
     validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
+
+    // The stamp kept for the next scan is the one of the version just rejected
+    assert_int_equal(last_modify->m_time.tv_sec, 10000);
+    assert_int_equal(last_modify->m_time.tv_nsec, 500);
+    assert_int_equal(last_modify->size, 20);
+    assert_int_equal(last_modify->inode, 7);
 
     os_free(last_modify);
 }
@@ -3163,9 +3782,9 @@ void test_validate_shared_files_valid_now(void **state)
     will_return(__wrap_OSHash_Create, 10);
     invalid_files = OSHash_Create();
 
-    time_t *last_modify;
-    os_calloc(1, sizeof(time_t), last_modify);
-    *last_modify = 10000;
+    file_stamp *last_modify;
+    os_calloc(1, sizeof(file_stamp), last_modify);
+    last_modify->m_time.tv_sec = 10000;
 
     expect_any(__wrap_OSHash_Get, self);
     expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
@@ -3190,6 +3809,138 @@ void test_validate_shared_files_valid_now(void **state)
     validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
+/* A file recorded as invalid with the stamp `recorded` is found valid once stat reports `current`. */
+static void validate_shared_files_valid_after_change(file_stamp recorded, struct stat current)
+{
+    FILE * finalfp = (FILE *)5;
+    // Another table than the one of invalid files, to tell which of the two each call is made on
+    OSHash *_f_time = (OSHash *)11;
+
+    // Initialize files structure
+    char ** files = NULL;
+    os_malloc((2) * sizeof(char *), files);
+    files[0] = strdup("test-file");
+    files[1] = NULL;
+
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, files);
+
+    struct stat stat_buf = current;
+    stat_buf.st_mode = S_IFREG;
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_stat, &stat_buf);
+    will_return(__wrap_stat, 0);
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, 10);
+    invalid_files = OSHash_Create();
+
+    file_stamp *last_modify;
+    os_calloc(1, sizeof(file_stamp), last_modify);
+    *last_modify = recorded;
+
+    expect_value(__wrap_OSHash_Get, self, invalid_files);
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_OSHash_Get, last_modify);
+
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_checkBinaryFile, 0);
+
+    expect_value(__wrap_OSHash_Delete, self, invalid_files);
+    expect_string(__wrap_OSHash_Delete, key, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_OSHash_Delete, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "File '" SHAREDCFG_DIR "/test_default/test-file' is valid after last modification.");
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)11);
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_any(__wrap__merror, formatted_msg);
+
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
+}
+
+void test_validate_shared_files_valid_now_same_second(void **state)
+{
+    // Rewritten within the second the invalid version was recorded in
+    file_stamp recorded = { .m_time = { .tv_sec = 10000, .tv_nsec = 0 }, .size = 20, .inode = 7 };
+    struct stat current = { .st_mtim = { .tv_sec = 10000, .tv_nsec = 500000000 }, .st_size = 20, .st_ino = 7 };
+
+    validate_shared_files_valid_after_change(recorded, current);
+}
+
+void test_validate_shared_files_valid_now_same_time_different_size(void **state)
+{
+    file_stamp recorded = { .m_time = { .tv_sec = 10000, .tv_nsec = 500 }, .size = 20, .inode = 7 };
+    struct stat current = { .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 }, .st_size = 21, .st_ino = 7 };
+
+    validate_shared_files_valid_after_change(recorded, current);
+}
+
+void test_validate_shared_files_valid_now_same_time_different_inode(void **state)
+{
+    file_stamp recorded = { .m_time = { .tv_sec = 10000, .tv_nsec = 500 }, .size = 20, .inode = 7 };
+    struct stat current = { .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 }, .st_size = 20, .st_ino = 8 };
+
+    validate_shared_files_valid_after_change(recorded, current);
+}
+
+void test_file_stamp_from_stat(void **state)
+{
+    struct stat attrib = { .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 }, .st_size = 20, .st_ino = 7 };
+
+    file_stamp stamp = file_stamp_from_stat(&attrib);
+
+    assert_int_equal(stamp.m_time.tv_sec, 10000);
+    assert_int_equal(stamp.m_time.tv_nsec, 500);
+    assert_int_equal(stamp.size, 20);
+    assert_int_equal(stamp.inode, 7);
+}
+
+void test_validate_shared_files_invalid_not_modified(void **state)
+{
+    FILE * finalfp = (FILE *)5;
+    OSHash *_f_time = (OSHash *)10;
+
+    // Initialize files structure
+    char ** files = NULL;
+    os_malloc((2) * sizeof(char *), files);
+    files[0] = strdup("test-file");
+    files[1] = NULL;
+
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, files);
+
+    struct stat stat_buf = { .st_mode = S_IFREG, .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 }, .st_size = 20, .st_ino = 7 };
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_stat, &stat_buf);
+    will_return(__wrap_stat, 0);
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, 10);
+    invalid_files = OSHash_Create();
+
+    file_stamp last_modify = { .m_time = { .tv_sec = 10000, .tv_nsec = 500 }, .size = 20, .inode = 7 };
+
+    expect_any(__wrap_OSHash_Get, self);
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_OSHash_Get, &last_modify);
+
+    // The file is neither read again nor added to the group's files
+    assert_int_equal(validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1), 1);
+}
+
+static file_time *added_file;
+
+/* For expect_check() on the data of a hash table insertion: keeps it for the test to look at */
+static int keep_added_file(const LargestIntegralType value, const LargestIntegralType check_data) {
+    (void) check_data;
+    added_file = (file_time *)(uintptr_t) value;
+    return 1;
+}
+
 void test_validate_shared_files_valid_file(void **state)
 {
     FILE * finalfp = (FILE *)5;
@@ -3204,7 +3955,10 @@ void test_validate_shared_files_valid_file(void **state)
     expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
-    struct stat stat_buf = { .st_mode = S_IFREG };
+    struct stat stat_buf = { .st_mode = S_IFREG,
+                             .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 },
+                             .st_size = 20,
+                             .st_ino = 7 };
     expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
@@ -3220,14 +3974,27 @@ void test_validate_shared_files_valid_file(void **state)
     expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
-    OSHash_Add_ex_check_data = 0;
+    added_file = NULL;
+    OSHash_Add_ex_check_data = 1;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
     expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-file");
-    will_return(__wrap_OSHash_Add_ex, 1);
-
-    expect_any(__wrap__merror, formatted_msg);
+    expect_check(__wrap_OSHash_Add_ex, data, keep_added_file, 0);
+    will_return(__wrap_OSHash_Add_ex, 2);
 
     validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
+
+    OSHash_Add_ex_check_data = 0;
+
+    // The group's file is recorded with the whole stamp the next scan compares
+    assert_non_null(added_file);
+    assert_string_equal(added_file->name, SHAREDCFG_DIR "/test_default/test-file");
+    assert_int_equal(added_file->stamp.m_time.tv_sec, 10000);
+    assert_int_equal(added_file->stamp.m_time.tv_nsec, 500);
+    assert_int_equal(added_file->stamp.size, 20);
+    assert_int_equal(added_file->stamp.inode, 7);
+
+    os_free(added_file->name);
+    os_free(added_file);
 }
 
 void test_validate_shared_files_stat_error(void **state)
@@ -3395,6 +4162,159 @@ void test_validate_shared_files_fail_add(void **state)
     expect_string(__wrap__merror, formatted_msg, "Unable to add file '" SHAREDCFG_DIR "/test_default/test-file' to hash table of invalid files.");
 
     validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
+}
+
+void test_validate_shared_files_invalid_file_recorded(void **state)
+{
+    FILE * finalfp = (FILE *)5;
+    OSHash *_f_time = (OSHash *)10;
+
+    // Initialize files structure
+    char ** files = NULL;
+    os_malloc((2) * sizeof(char *), files);
+    files[0] = strdup("test-file");
+    files[1] = NULL;
+
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, files);
+
+    struct stat stat_buf = { .st_mode = S_IFREG, .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 }, .st_size = 20, .st_ino = 7 };
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_stat, &stat_buf);
+    will_return(__wrap_stat, 0);
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, 10);
+    invalid_files = OSHash_Create();
+
+    expect_any(__wrap_OSHash_Get, self);
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_OSHash_Get, NULL);
+
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_checkBinaryFile, 1);
+
+    // Keep what is stored, to look at it
+    assert_int_equal(setup_hashmap(NULL), 0);
+    expect_string(__wrap_OSHash_Add, key, SHAREDCFG_DIR "/test_default/test-file");
+    will_return(__wrap_OSHash_Add, 2);
+
+    expect_string(__wrap__merror, formatted_msg, "Invalid shared file '" SHAREDCFG_DIR "/test_default/test-file'. Ignoring it.");
+
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
+
+    file_stamp *recorded = __real_OSHash_Get(mock_hashmap, SHAREDCFG_DIR "/test_default/test-file");
+    assert_non_null(recorded);
+    assert_int_equal(recorded->m_time.tv_sec, 10000);
+    assert_int_equal(recorded->m_time.tv_nsec, 500);
+    assert_int_equal(recorded->size, 20);
+    assert_int_equal(recorded->inode, 7);
+
+    os_free(recorded);
+    teardown_hashmap(NULL);
+}
+
+void test_ftime_add_stores_name_and_stamp(void **state)
+{
+    OSHash *_f_time = (OSHash *)10;
+    struct stat attrib = { .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 }, .st_size = 20, .st_ino = 7 };
+
+    added_file = NULL;
+    OSHash_Add_ex_check_data = 1;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "test-file");
+    expect_check(__wrap_OSHash_Add_ex, data, keep_added_file, 0);
+    will_return(__wrap_OSHash_Add_ex, 2);
+
+    ftime_add(&_f_time, "test-file", &attrib);
+
+    OSHash_Add_ex_check_data = 0;
+
+    assert_non_null(added_file);
+    assert_string_equal(added_file->name, "test-file");
+    assert_int_equal(added_file->stamp.m_time.tv_sec, 10000);
+    assert_int_equal(added_file->stamp.m_time.tv_nsec, 500);
+    assert_int_equal(added_file->stamp.size, 20);
+    assert_int_equal(added_file->stamp.inode, 7);
+
+    os_free(added_file->name);
+    os_free(added_file);
+}
+
+void test_c_group_records_merged_file_stamp(void **state)
+{
+    disk_storage = 0;
+
+    group_t *group = (group_t *)state[0];
+
+    const char *group_name = "test_default";
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, (OSHash *)10);
+
+    will_return(__wrap_open_memstream, strdup("buffer stream"));
+    will_return(__wrap_open_memstream, 13);
+    will_return(__wrap_open_memstream, (FILE *)1);
+
+    expect_value(__wrap_fprintf, __stream, (FILE *)1);
+    expect_string(__wrap_fprintf, formatted_msg, "#test_default\n");
+    will_return(__wrap_fprintf, 0);
+
+    // Start validate_shared_files function
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
+    will_return(__wrap_wreaddir, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
+    // End validate_shared_files function
+
+    expect_value(__wrap_fclose, _File, (FILE *)1);
+    will_return(__wrap_fclose, 0);
+
+    expect_string(__wrap_OS_MD5_Str, str, "buffer stream");
+    expect_value(__wrap_OS_MD5_Str, length, 13);
+    will_return(__wrap_OS_MD5_Str, "md5_test");
+    will_return(__wrap_OS_MD5_Str, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_test");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_test");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    struct stat stat_buf = { .st_mode = S_IFREG, .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 }, .st_size = 20, .st_ino = 7 };
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/merged.mg");
+    will_return(__wrap_stat, &stat_buf);
+    will_return(__wrap_stat, 0);
+
+    added_file = NULL;
+    OSHash_Add_ex_check_data = 1;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    expect_check(__wrap_OSHash_Add_ex, data, keep_added_file, 0);
+    will_return(__wrap_OSHash_Add_ex, 2);
+
+    c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    OSHash_Add_ex_check_data = 0;
+
+    // merged.mg is one more file of the group: replacing it from outside is noticed the same way
+    assert_non_null(added_file);
+    assert_string_equal(added_file->name, "merged.mg");
+    assert_int_equal(added_file->stamp.m_time.tv_sec, 10000);
+    assert_int_equal(added_file->stamp.m_time.tv_nsec, 500);
+    assert_int_equal(added_file->stamp.size, 20);
+    assert_int_equal(added_file->stamp.inode, 7);
+
+    os_free(added_file->name);
+    os_free(added_file);
+
+    assert_string_equal(group->name, "test_default");
+    assert_string_equal(group->merged_sum, "md5_test");
+    assert_non_null(group->f_time);
 }
 
 void test_validate_shared_files_subfolder_empty(void **state)
@@ -3869,9 +4789,9 @@ void test_copy_directory_invalid_file(void **state)
     will_return(__wrap_OSHash_Create, 10);
     invalid_files = OSHash_Create();
 
-    time_t *last_modify;
-    os_calloc(1, sizeof(time_t), last_modify);
-    *last_modify = 10000;
+    file_stamp *last_modify;
+    os_calloc(1, sizeof(file_stamp), last_modify);
+    last_modify->m_time.tv_sec = 10000;
 
     expect_any(__wrap_OSHash_Get, self);
     expect_string(__wrap_OSHash_Get, key, "src_path/test-file");
@@ -5354,8 +6274,15 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_c_group_fail_disk, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_c_group_invalid_share_file, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_c_group_append_file_error, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_c_group_append_file_error_disk, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_c_group_truncate_error, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_c_group_truncate_error_disk, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_c_group_close_error, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_c_group_close_error_disk, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_c_group_write_error, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_c_group_move_error, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_c_group_move_error_disk, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_c_group_write_close_error, test_c_group_setup, test_c_group_teardown),
         // Tests c_multi_group
         cmocka_unit_test(test_c_multi_group_hash_multigroup_null),
         cmocka_unit_test(test_c_multi_group_open_directory_fail),
@@ -5370,6 +6297,10 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_ftime_changed_same_fsum, test_ftime_changed_setup, test_ftime_changed_teardown),
         cmocka_unit_test_setup_teardown(test_ftime_changed_different_fsum_sum, test_ftime_changed_setup, test_ftime_changed_teardown),
         cmocka_unit_test_setup_teardown(test_ftime_changed_different_fsum_name, test_ftime_changed_setup, test_ftime_changed_teardown),
+        cmocka_unit_test_setup_teardown(test_ftime_changed_same_second_different_nanosecond, test_ftime_changed_setup, test_ftime_changed_teardown),
+        cmocka_unit_test_setup_teardown(test_ftime_changed_same_time_different_file_size, test_ftime_changed_setup, test_ftime_changed_teardown),
+        cmocka_unit_test_setup_teardown(test_ftime_changed_same_time_different_inode, test_ftime_changed_setup, test_ftime_changed_teardown),
+        cmocka_unit_test_setup_teardown(test_ftime_changed_same_stamp, test_ftime_changed_setup, test_ftime_changed_teardown),
         cmocka_unit_test_setup_teardown(test_ftime_changed_different_size, test_ftime_changed_setup, test_ftime_changed_teardown),
         cmocka_unit_test_setup_teardown(test_ftime_changed_one_null, test_ftime_changed_setup, test_ftime_changed_teardown),
         cmocka_unit_test(test_ftime_changed_both_null),
@@ -5393,6 +6324,7 @@ int main(void)
         cmocka_unit_test(test_process_groups_skip_2),
         cmocka_unit_test_setup_teardown(test_process_groups_find_group_null, test_process_group_setup, test_process_groups_teardown),
         cmocka_unit_test_setup_teardown(test_process_groups_find_group_changed, test_process_group_setup, test_process_groups_teardown),
+        cmocka_unit_test_setup_teardown(test_process_groups_find_group_changed_build_failed, test_process_group_setup, test_process_groups_teardown),
         cmocka_unit_test_setup_teardown(test_process_groups_find_group_not_changed, test_process_group_setup, test_process_groups_teardown),
         // Test process_multi_groups
         cmocka_unit_test(test_process_multi_groups_no_groups),
@@ -5418,6 +6350,14 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_validate_shared_files_valid_file_limite_size, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_validate_shared_files_still_invalid, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_validate_shared_files_valid_now, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_validate_shared_files_valid_now_same_second, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_validate_shared_files_valid_now_same_time_different_size, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_validate_shared_files_valid_now_same_time_different_inode, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test(test_file_stamp_from_stat),
+        cmocka_unit_test(test_ftime_add_stores_name_and_stamp),
+        cmocka_unit_test_setup_teardown(test_c_group_records_merged_file_stamp, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_validate_shared_files_invalid_file_recorded, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_validate_shared_files_invalid_not_modified, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_validate_shared_files_valid_file, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_validate_shared_files_fail_add, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_validate_shared_files_stat_error, test_c_group_setup, test_c_group_teardown),

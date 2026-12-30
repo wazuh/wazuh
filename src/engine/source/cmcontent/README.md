@@ -104,13 +104,16 @@ killed between import and route swap leaves behind. Without a readable router it
 
 A failed route swap is logged at `ERROR`. After `requestShutdown()` — which `CMSync` calls when the
 engine stops, before the router goes down — it is logged at `INFO` as `Synchronization aborted for
-space '<space>' by the shutdown: <error>`; the commit is rejected and rolled back either way.
+space '<space>' by the shutdown: <error>`; the commit is rejected and rolled back either way. A failed
+route removal of a disabled policy follows the same rule: `WARNING` (`Failed to delete route …`), or the
+`INFO` abort line after `requestShutdown()`.
 
 | Situation | Result | Why |
 |---|---|---|
 | No policy document in the indexer | `Skip` | Nothing to deploy, nothing to tear down |
 | Policy without a boolean `enabled` or an `integrations` array | `Abort` | A malformed document must not stop event processing; the deployed ruleset stays |
 | Policy disabled, or with no integrations | teardown + `Skip` | Deploying it would route nothing |
+| Teardown could not remove the route | `Abort`, namespace kept | The route still serves the namespace; the next cycle retries the removal |
 | Unrecognised `_index`, or a policy with no hash | page `Reject` | Dropping it would deploy a namespace quietly missing resources |
 | No policy document delivered | `RejectedRetryFull` | A content problem: re-fetch from scratch |
 | Import or route swap failed | `RejectedRetrySame` + rollback | A promotion problem; the staging namespace is removed |
@@ -129,6 +132,19 @@ the next session can still find and remove after a crash. Pages are only `Accept
 staging database is thrown away, never resumed. Malformed documents are skipped: one bad indicator
 must not discard a whole feed. A `NoChange` session is skipped; rebuilding a database that went
 missing is `iocsync`'s to ask for, with a forced full reload.
+
+Three methods tell `iocsync` what the last cycle observed, which the cycle's status cannot: a
+promotion with no document reports `Unchanged`, and a type the source has no hash for reports
+`Unchanged` too.
+
+- `sourceMissing()` — `true` when the last session was `NoChange` with an empty remote token, which
+  is how the change detector reports a type the source holds no hash for. Every `beginSession`
+  reassigns it, so a later session of the same run (a full reload) clears it.
+- `promotedThisCycle()` — `true` once a `commit` hot-swapped the staging database in, even one that
+  held no document. A failed commit leaves it as it was.
+- `resetCycleFlags()` — sets both to `false`. `iocsync` calls it before each run, because a cycle
+  can end without opening a session (consumer not ready, stop requested), and the previous cycle's
+  flags must not be read as this one's.
 
 ### `engineTokenStore.hpp` — a token over its owner's state
 
@@ -181,11 +197,13 @@ cmcontent/
 - **registration** — topic names, no interval and no state path, the ruleset probe, the ungated
   `custom` space, both IOC manifest shapes, the IOC projection, page-size capping.
 - **contentTopic** — which statuses are retried, the attempt budget, stopping early.
-- **rulesetSink** — the token read from the router, orphan collection, malformed metadata, teardown,
+- **rulesetSink** — the token read from the router, orphan collection, malformed metadata, teardown (and a
+  route removal that fails: namespace kept, session aborted, retried on the next cycle),
   resource bucketing, route creation and hot-swap, old-namespace deletion, every reject and rollback,
   and the level of a failed route swap with and without the shutdown.
 - **iocTypeSink** — staging naming, lower-cased keys, malformed documents skipped, target creation,
-  hot-swap, rollback, abort, leftover staging cleanup, an unregistered staging handle.
+  hot-swap, rollback, abort, leftover staging cleanup, an unregistered staging handle, and the
+  per-cycle flags (`SessionFlagsFollowTheCycle`).
 - **engineTokenStore** — delegation, clear as an empty token, failures reported by value, callback
   exceptions contained.
 

@@ -59,7 +59,8 @@ namespace content_manager
          *
          * A `NoChange` session is still announced: a sink that needs to act on every cycle regardless of
          * whether the source moved (writing a readiness sentinel, notifying an observer) does it here
-         * and returns `Proceed`; one that does not returns `Skip`.
+         * and returns `Proceed`; one that does not returns `Skip`. In hash mode, a `NoChange` session with an
+         * empty `remoteToken` is a source that has no hash for the topic, not a hash that did not move.
          *
          * @param info Description of the cycle about to start.
          * @return Whether to proceed, skip or abort.

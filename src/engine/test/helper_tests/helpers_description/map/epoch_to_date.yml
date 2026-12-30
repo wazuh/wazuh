@@ -12,6 +12,9 @@ metadata:
     - The result has the form `YYYY-MM-DDTHH:MM:SS.ffffffZ`, always with 6 fractional digits: `0`
       gives `1970-01-01T00:00:00.000000Z` and `1727218980.597629` gives
       `2024-09-24T23:03:00.597629Z`.
+    - The exact value of the number is rounded to the nearest microsecond, an exact half microsecond to
+      the even digit, before and after the epoch. A fraction that rounds up to a whole second carries into
+      the next second, minute and date: `1727218979.9999998` gives `2024-09-24T23:03:00.000000Z`.
 
     Build errors:
     - `epoch` is a literal.
@@ -63,6 +66,51 @@ test:
     should_pass: true
     expected: '1969-12-31T23:59:59.000000Z'
     description: Convert a negative number of seconds, before the epoch
+  - arguments:
+      epoch: 1727218979.9999998
+    should_pass: true
+    expected: '2024-09-24T23:03:00.000000Z'
+    description: Carry a fraction that rounds up to a whole second into the next minute
+  - arguments:
+      epoch: 1727218929.9999998
+    should_pass: true
+    expected: '2024-09-24T23:02:10.000000Z'
+    description: Carry a fraction that rounds up to a whole second into a two-digit second
+  - arguments:
+      epoch: -0.0000001
+    should_pass: true
+    expected: '1970-01-01T00:00:00.000000Z'
+    description: Carry a negative fraction that rounds up to the epoch start
+  - arguments:
+      epoch: 0.0234375
+    should_pass: true
+    expected: '1970-01-01T00:00:00.023438Z'
+    description: Round an exact half microsecond to the even digit
+  - arguments:
+      epoch: 0.0390625
+    should_pass: true
+    expected: '1970-01-01T00:00:00.039062Z'
+    description: Keep an exact half microsecond on an even digit
+  - arguments:
+      epoch: 0.000001499999999
+    should_pass: true
+    expected: '1970-01-01T00:00:00.000001Z'
+    description: Round down a fraction just below a half microsecond
+  - arguments:
+      epoch: -0.0234375
+    should_pass: true
+    expected: '1969-12-31T23:59:59.976562Z'
+    description: Round an exact half microsecond to the even digit before the epoch
+  - arguments:
+      epoch: -1.8904395
+    should_pass: true
+    expected: '1969-12-31T23:59:58.109560Z'
+    description: Round the fraction of a negative number of seconds to the nearest microsecond
+  - arguments:
+      epoch: -0.9999999
+    should_pass: true
+    expected: '1969-12-31T23:59:59.000000Z'
+    description: Carry a negative fraction that rounds up to a whole second
   - arguments:
       epoch: -62167219200
     should_pass: true

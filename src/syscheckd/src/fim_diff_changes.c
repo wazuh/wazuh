@@ -313,6 +313,7 @@ char *fim_registry_value_diff(const char *key_name,
         if (ret == -2){
             os_strdup("Unable to calculate diff due to 'disk_quota' limit has been reached.", diff_changes);
         } else if (ret == -3) {
+            mwarn(FIM_WARN_DIFF_SOURCE_REFUSED, full_value_name);
             fim_diff_delete_compress_folder(diff->compress_folder);
         }
         goto cleanup;
@@ -561,19 +562,9 @@ cleanup:
 
 diff_data *initialize_file_diff_data(const char *filename, const directory_t *configuration){
     diff_data *diff;
-    char buffer[PATH_MAX];
+    char buffer[FIM_PATH_MAX];
     char abs_diff_dir_path[PATH_MAX];
     os_sha1 encoded_path;
-    char *path = NULL;
-
-#ifdef WIN32
-    path = auto_to_ansi(filename);
-    if (!path) {
-        return NULL;
-    }
-#else
-    os_strdup(filename, path);
-#endif
 
     os_calloc(1, sizeof(diff_data), diff);
 
@@ -585,12 +576,10 @@ diff_data *initialize_file_diff_data(const char *filename, const directory_t *co
     }
 
     // Get absolute path of filename:
-    if (abspath(path, buffer, sizeof(buffer)) == NULL) {
+    if (abspath(filename, buffer, sizeof(buffer)) == NULL) {
         merror(FIM_ERROR_GET_ABSOLUTE_PATH, filename, strerror(errno), errno);
-        os_free(path);
         goto error;
     }
-    os_free(path);
 
     os_strdup(buffer, diff->file_origin);
 
@@ -1170,26 +1159,14 @@ next_it:
 
 void fim_diff_process_delete_file(const char *filename){
     char *full_path;
-    char buffer[PATH_MAX];
+    char buffer[FIM_PATH_MAX];
     int ret;
     os_sha1 encoded_path;
-    char *path = NULL;
 
-#ifdef WIN32
-    path = auto_to_ansi(filename);
-    if (!path) {
-        return;
-    }
-#else
-    os_strdup(filename, path);
-#endif
-
-    if (abspath(path, buffer, sizeof(buffer)) == NULL) {
+    if (abspath(filename, buffer, sizeof(buffer)) == NULL) {
         merror(FIM_ERROR_GET_ABSOLUTE_PATH, filename, strerror(errno), errno);
-        os_free(path);
         return;
     }
-    os_free(path);
 
     OS_SHA1_Str(buffer, -1, encoded_path);
 

@@ -192,7 +192,7 @@ class UsersHelper : public IUsersHelper
         /// @return Path to the user's home directory.
         std::string getUserHomeDir(const std::string& sid);
 
-        /// @brief Gets the group ID (GID) for a given Windows username.
+        /// @brief Gets the primary group ID (GID) of a given Windows account.
         /// @param username Wide string username.
         /// @return Optional GID if available.
         std::optional<std::uint32_t> getGidFromUsername(LPCWSTR username);

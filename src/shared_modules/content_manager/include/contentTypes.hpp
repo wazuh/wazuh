@@ -49,8 +49,10 @@ namespace content_manager
     {
         std::string topic;                          ///< Registered topic name.
         SessionKind kind {SessionKind::FullReload}; ///< Delivery shape for this cycle.
-        std::string remoteToken;                    ///< Token probed from the source ("" in cursor mode).
-        nlohmann::json probeMetadata;               ///< Detector extras, e.g. `{"enabled": false}`. Always an object.
+        /// Token probed from the source. Always "" in cursor mode. In hash mode, "" on a `NoChange` session means the
+        /// source has no hash for the topic (no hash document, or one without a hash); otherwise it is the probed hash.
+        std::string remoteToken;
+        nlohmann::json probeMetadata; ///< Detector extras, e.g. `{"enabled": false}`. Always an object.
     };
 
     /**

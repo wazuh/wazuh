@@ -130,6 +130,42 @@ TEST_F(RulesetSpaceSinkTest, ADisabledPolicyTearsDownTheRouteAndTheNamespaceItSe
     EXPECT_EQ(sink->deployment().enabled, false);
 }
 
+TEST_F(RulesetSpaceSinkTest, AFailedRouteRemovalKeepsTheNamespaceAndFailsTheCycle)
+{
+    // The route still serves the namespace: deleting it would leave a route (and a stored route table)
+    // naming a namespace that no longer exists.
+    serve("cmsync_standard_abcd");
+    EXPECT_CALL(*router, deleteEntry(std::string {ROUTE}))
+        .Times(2)
+        .WillRepeatedly(Return(base::OptError {base::Error {"Orchestrator has been shutdown"}}));
+    EXPECT_CALL(*crud, deleteNamespace(_)).Times(0);
+
+    // Abort, not Skip: the space is reported as failed and the next cycle retries the removal.
+    EXPECT_EQ(sink->beginSession(sessionOf(content_manager::SessionKind::FullReload, /*enabled=*/false)),
+              content_manager::SessionDecision::Abort);
+    EXPECT_EQ(sink->deployment().enabled, false);
+    EXPECT_TRUE(sink->deployment().available);
+
+    // The same refusal after the shutdown request (the router refuses every mutation once stopped).
+    sink->requestShutdown();
+    EXPECT_EQ(sink->beginSession(sessionOf(content_manager::SessionKind::NoChange, /*enabled=*/false)),
+              content_manager::SessionDecision::Abort);
+}
+
+TEST_F(RulesetSpaceSinkTest, ARouteRemovalThatSucceedsOnTheNextCycleRemovesTheNamespace)
+{
+    serve("cmsync_standard_abcd");
+    EXPECT_CALL(*router, deleteEntry(std::string {ROUTE}))
+        .WillOnce(Return(base::OptError {base::Error {"route is busy"}}))
+        .WillOnce(Return(base::OptError {}));
+    EXPECT_CALL(*crud, deleteNamespace(cm::store::NamespaceId("cmsync_standard_abcd"))).Times(1);
+
+    EXPECT_EQ(sink->beginSession(sessionOf(content_manager::SessionKind::FullReload, /*enabled=*/false)),
+              content_manager::SessionDecision::Abort);
+    EXPECT_EQ(sink->beginSession(sessionOf(content_manager::SessionKind::FullReload, /*enabled=*/false)),
+              content_manager::SessionDecision::Skip);
+}
+
 TEST_F(RulesetSpaceSinkTest, APolicyWithAnEmptyIntegrationListCountsAsDisabled)
 {
     // `enabled` and the integration list are separate fields and can disagree; a policy with no

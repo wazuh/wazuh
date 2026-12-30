@@ -41,6 +41,10 @@ content_manager::SessionDecision IocTypeSink::beginSession(const content_manager
 {
     using namespace content_manager;
 
+    // Assigned on every session, before any return: a later session of the same run must not inherit it. A
+    // NoChange session with no remote token is the only trace of a type the source has no hash for.
+    m_sourceMissing = info.kind == SessionKind::NoChange && info.remoteToken.empty();
+
     // Nothing moved remotely. A target database that has gone missing is the sync service's to
     // notice: it asks for a forced full reload, which is never a NoChange session.
     if (info.kind == SessionKind::NoChange)
@@ -171,6 +175,7 @@ content_manager::CommitResult IocTypeSink::commit(const content_manager::CommitI
 
         kvdb->hotSwap(m_stagingDbName, m_targetDbName);
         m_stagingDbName.clear();
+        m_promoted = true;
 
         if (m_storedCount == 0)
         {

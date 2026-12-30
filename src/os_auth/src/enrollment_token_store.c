@@ -997,7 +997,7 @@ int etoken_store_create(const etoken_mint_t *mint, time_t now, cJSON **data) {
     etoken_entry_t entry;
     w_etoken_t token;
     uint8_t id_bytes[W_ETOKEN_ID_BYTES];
-    char summary[OS_SIZE_1024];
+    char summary[OS_SIZE_4096];
     char expires_text[ETOKEN_TIME_CHARS + 1];
     char uses_text[16];
     char *text = NULL;

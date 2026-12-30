@@ -135,6 +135,10 @@ inline void validateTopicSpec(const content_manager::TopicSpec& spec)
         {
             fail("detection.probe.query: must be an object");
         }
+        if (hash.tiebreakField.empty())
+        {
+            fail("detection.tiebreakField: must not be empty");
+        }
         if (hash.tokenPointers.empty())
         {
             fail("detection.tokenPointers: at least one pointer is required");

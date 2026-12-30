@@ -215,6 +215,52 @@ TEST(ContentHashDetectorTest, AQueryProbeMatchingTwoDocumentsIsAConfigurationErr
     EXPECT_TRUE(probe.remoteToken.empty());
 }
 
+// The default is a valid sort on its own: the hash order with `document.id`, not a nested array (brace-initialising
+// a json member from a json value picks the initializer-list constructor on some compilers).
+TEST(ContentHashDetectorTest, TheDefaultProbeSortIsTheHashOrder)
+{
+    const ContentHashDetector::Config config;
+    EXPECT_EQ(
+        config.probeSort,
+        nlohmann::json::parse(R"([{"_shard_doc":"asc"},{"document.id":{"order":"asc","unmapped_type":"keyword"}}])"));
+}
+
+TEST(ContentHashDetectorTest, ProbeSortsOnTheConfiguredOrder)
+{
+    const auto order =
+        nlohmann::json::parse(R"([{"_shard_doc":"asc"},{"x.id":{"order":"asc","unmapped_type":"keyword"}}])");
+
+    for (const bool docProbe : {true, false})
+    {
+        ContentHashDetector::Config config;
+        if (docProbe)
+        {
+            config.hashDocId = "manifest";
+        }
+        else
+        {
+            config.hashQuery = nlohmann::json {{"term", {{"space.name", "standard"}}}};
+        }
+        config.hashPointers = {"/hash"};
+        config.dataQuery = nlohmann::json::object();
+        config.probeSort = order;
+
+        ContentHashDetector detector {config};
+
+        FakeIndexerQueryPort port;
+        port.state()->onSearch = [](const auto&, std::size_t)
+        {
+            return FakeIndexerQueryPort::emptyHits();
+        };
+
+        PitSession session {port, pitConfig()};
+        detector.probe(session, port);
+
+        ASSERT_FALSE(port.state()->searches.empty());
+        EXPECT_EQ(port.state()->searches.back().sort, order) << (docProbe ? "document probe" : "query probe");
+    }
+}
+
 TEST(ContentHashDetectorTest, AQueryProbeAsksForOneMoreHitThanItNeeds)
 {
     ContentHashDetector::Config config;

@@ -192,7 +192,8 @@ def create_token(address: str, port: int = None, prefix: str = None, ttl: str = 
     if prefix is not None:
         arguments['prefix'] = prefix
     if ttl is not None:
-        if not _TIMEFRAME.match(str(ttl)) or not 0 < get_timeframe_in_seconds(str(ttl)) <= _MAX_TTL_SECONDS:
+        # A lifetime of 0 is sent as it is: authd reads it as its default (30 days).
+        if not _TIMEFRAME.match(str(ttl)) or not get_timeframe_in_seconds(str(ttl)) <= _MAX_TTL_SECONDS:
             raise WazuhError(1411, extra_message=str(ttl))
         arguments['ttl'] = get_timeframe_in_seconds(str(ttl))
     if max_uses is not None:

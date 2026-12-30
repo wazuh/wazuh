@@ -91,8 +91,8 @@ never run, so send it on a new connection.
 Each condition has its own throttle: at most one line per 90 s, reporting how many
 occurrences it stands for and the real period they cover — `so far` on the first line, then
 `in the last <s> s`, with `<s>` the time since that condition's previous line (longer than 90 s
-after a quiet stretch). `<period>` below is that text. Every line carries the consumer's tag and
-name (`<name>` below is the consumer's, for example `inventory sync`):
+after a quiet stretch). `<period>` below is that text. Every line carries the consumer's log tag;
+`<name>` below is the consumer's service name (for example `inventory sync`):
 
 | Level | Line | Meaning |
 |---|---|---|
@@ -100,8 +100,9 @@ name (`<name>` below is the consumer's, for example `inventory sync`):
 | WARN | `Rejected <n> request(s) with 503 <period>: the in-flight payload budget is exhausted (…).` | Byte budget; some consumers append the option that raises it |
 | WARN | `Rejected <n> request(s) with 503 <period>: the <class>-class session limit (<cap>) is reached. …` | A class or per-route session cap |
 | WARN | `Rejected <n> request(s) with 413 <period>: the declared body exceeds the <class>-class cap (…).` | Class or per-route body cap |
-| WARN | `Rejected <n> request(s) <period> for exceeding a configured limit (last: <status> on '<path>').` | Parser limits: `411`, the server-wide `413`, `414`, `431` |
-| WARN | `Answered <n> request(s) <period> with <404 or 405>: no route for <METHOD> '<path>'.` | A route mismatch between peer and server |
+| WARN | `Rejected <n> request(s) <period> for exceeding a configured limit (last: <status> on '<path>').` | Parser limits: `411`, the server-wide `413`, `414`, `431`. For a `414` the path reads `<too long>`: the target is not kept past the limit |
+| WARN | `Answered <n> request(s) <period> with 404: no route for <METHOD> '<path>'.` | A route mismatch between peer and server: no route has that path |
+| WARN | `Answered <n> request(s) <period> with 405: method <METHOD> is not allowed on '<path>'.` | The path is served, under another method (`<unsupported>` for a verb the transport does not route, such as `HEAD`) |
 | WARN | `<n> request(s) <period> were not answered within their response backstop and were closed with 504 (…).` | A stuck handler or a lost responder |
 | WARN | `<n> request(s) <period> were dropped by their handler without a response and were answered 503. This is a handler bug.` | Handler bug |
 | WARN | `Closed <n> connection(s) <period> that timed out before a response was due (last phase: …).` | Slow or vanished peer while reading the request or writing the reply |
@@ -109,7 +110,7 @@ name (`<name>` below is the consumer's, for example `inventory sync`):
 | ERROR | `Answered <n> request(s) with 500 <period>: the request could not be read or admitted (last: …).` | An allocation failed while the server buffered or admitted a request |
 | WARN | `Failed to accept <n> <name> connection(s) <period>: <reason>. The listener is still accepting; peers will retry.` | Transient `accept()` failure, usually descriptor exhaustion |
 | ERROR | `<n> request(s) failed while being dispatched <period> and were answered 500 (last: …).` | The handler threw |
-| ERROR | `Could not bring up <n> accepted <name> connection(s) <period> (last: …).` | An accepted connection could not be set up (allocation failure); it was closed |
+| ERROR | `Could not bring up <n> accepted <name> connection(s) <period> (last: …).` (without `(last: …)` when it fails while starting the connection's timer and first read) | An accepted connection could not be set up (allocation failure); it was closed |
 | ERROR | `The <name> server's I/O threads caught <n> exception(s) <period> and resumed (last: …).` | An I/O thread hit an exception outside any handler and re-entered its loop |
 | INFO | `Removing the existing socket at '<path>' (a leftover from an unclean shutdown) before binding.` | A stale socket file was replaced at start |
 | WARN | `Could not set mode <mode> on '<path>': <reason>. The peer may not be able to connect.` | The post-`bind()` `chmod` failed; the socket keeps the umask's mode |

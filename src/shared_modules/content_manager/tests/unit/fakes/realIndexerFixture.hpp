@@ -62,7 +62,7 @@ namespace cmtest
         return true;
     }
 
-    /// The sort the content cycle sends (PitSession::docSort()).
+    /// Any sort will do: the adapter passes it through as it is. This one is PitSession::docSort().
     inline nlohmann::json docSort()
     {
         return nlohmann::json::array({nlohmann::json {{"_doc", "asc"}}, nlohmann::json {{"_id", "asc"}}});

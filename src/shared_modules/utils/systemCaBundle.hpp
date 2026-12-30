@@ -27,6 +27,11 @@ namespace Utils
      * One list for every reader of the indexer configuration: the configuration check and the indexer client
      * both resolve the bundle from it, so a configuration the check accepts is one the client finds a
      * certificate authority for. The Python framework keeps the same list (framework/wazuh/core/indexer).
+     *
+     * Kept identical (same paths, same order) to os_ca_bundle_candidates in
+     * src/shared/src/os_cert_bundle.c, which the C downloads use: a host whose only bundle one list
+     * knows would pass the configuration validator and fail the download, or the reverse. The
+     * manager_config unit suite compares the two lists.
      */
     inline constexpr std::array<std::string_view, 8> SYSTEM_CA_BUNDLE_PATHS {
         "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Alpine
@@ -65,8 +70,7 @@ namespace Utils
      * For a TLS client that was given no certificate authority of its own. The HTTP client library
      * looks for a bundle itself when it gets none and, finding none, switches peer verification off:
      * a caller that names the bundle it wants, and refuses to connect when this returns nothing,
-     * never reaches that fallback. The list is kept identical (same paths, same order) to
-     * os_ca_bundle_candidates in src/shared/src/os_cert_bundle.c, which the C downloads use.
+     * never reaches that fallback.
      */
     inline std::string systemCaBundle()
     {

@@ -54,7 +54,7 @@ Defined in `ischeduler.hpp`:
 | `taskFunction` | `std::function<void()>` | The callable to execute |
 | `nextInterval` | `std::function<std::size_t()>` | Optional. Recurring tasks only: called after each run; a non-zero result replaces `interval` for the next run only (e.g. a shorter retry while a task's work is incomplete). If it throws, a warning is logged and `interval` applies |
 
-Fields must be specified in the order listed above when using C++20 designated initializers.
+Fields must be specified in the order listed above when using designated initializers, as `main.cpp` does (a C++20 feature the engine, built as C++17, gets as a compiler extension).
 
 ### One-Time vs Recurring Tasks
 

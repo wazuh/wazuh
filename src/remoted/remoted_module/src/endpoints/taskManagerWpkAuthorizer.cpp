@@ -115,11 +115,11 @@ namespace remoted::endpoints
             {
                 if (const auto throttle = connectFailThrottle().record())
                 {
-                    LOGFN_ERROR(logFn(),
-                                "Failed to reach the task manager socket at %s: %llu failure(s) %s.",
-                                socketPath.c_str(),
-                                throttle.total,
-                                throttle.period().c_str());
+                    LOGFN_WARN(logFn(),
+                               "Failed to reach the task manager socket at %s: %llu failure(s) %s.",
+                               socketPath.c_str(),
+                               throttle.total,
+                               throttle.period().c_str());
                 }
                 return WpkAuthorization::Unavailable;
             }

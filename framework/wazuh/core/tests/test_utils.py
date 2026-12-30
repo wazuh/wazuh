@@ -397,7 +397,17 @@ def test_sort_array_error(array, sort_by, order, expected_exception):
     ([4005, 4006, 4019, 36], None, False, None, [4019, 4006, 4005, 36]),
     (mock_array, mock_sort_by, True, mock_sort_by, mock_array_order_by_mac),
     (mock_array_class, ['name'], False, ['name'], mock_array_class),
-    (mock_array_missing_key, ['description'], False, ['description'], mock_array_missing_key)
+    (mock_array_missing_key, ['description'], False, ['description'],
+     [mock_array_missing_key[2], mock_array_missing_key[0], mock_array_missing_key[1]]),
+    ([{'d': 'bbb'}, {'d': 'AAA'}, {'d': 'ccc'}], ['d'], True, None, [{'d': 'AAA'}, {'d': 'bbb'}, {'d': 'ccc'}]),
+    ([{'d': 'bbb'}, {'d': None}, {'d': 'aaa'}], ['d'], True, None, [{'d': 'aaa'}, {'d': 'bbb'}, {'d': None}]),
+    ([{'d': 'bbb'}, {'d': None}, {'d': 'aaa'}], ['d'], False, None, [{'d': None}, {'d': 'bbb'}, {'d': 'aaa'}]),
+    ([{'d': 'bbb'}, {}, {'d': 'aaa'}], ['d'], True, ['d'], [{'d': 'aaa'}, {'d': 'bbb'}, {}]),
+    ([{'d': 'bbb'}, {}, {'d': 'aaa'}], ['d'], False, ['d'], [{}, {'d': 'bbb'}, {'d': 'aaa'}]),
+    ([{'a': 'y', 'b': '1'}, {'a': 'x', 'b': None}, {'a': 'x', 'b': '2'}], ['a', 'b'], True, None,
+     [{'a': 'x', 'b': '2'}, {'a': 'y', 'b': '1'}, {'a': 'x', 'b': None}]),
+    ([{'a': 'y', 'b': '1'}, {'a': 'x', 'b': None}, {'a': 'x', 'b': '2'}], ['a', 'b'], False, None,
+     [{'a': 'x', 'b': None}, {'a': 'y', 'b': '1'}, {'a': 'x', 'b': '2'}])
 ])
 def test_sort_array(array, sort_by, order, allowed_sort_field, output):
     """Test sort_array function.
@@ -409,6 +419,10 @@ def test_sort_array(array, sort_by, order, allowed_sort_field, output):
         * Sorted list with dict, sorted by one nester parameter
         * Sorted list with dict, sorted by different parameter
         * Sorted list with class
+        * Sorted list with dict where the sort field is None on some items
+        * Sorted list with dict, every item with a value
+        * Sorted list with dict where the sort field is None or missing on some items, ascending and descending
+        * Sorted list with dict by two fields, one of them None on some items
     """
     assert utils.sort_array(array, sort_by, order, allowed_sort_field) == output
 
@@ -1441,7 +1455,7 @@ def test_WazuhDBQuery_parse_filters(mock_query, mock_filter, mock_socket_conn, m
     ('status', 'field', {'value': 'active', 'operator': 'LIKE', 'field': 'status$0'}),
     ('date1', None, {'value': '1', 'operator': None}),
     ('os.name', 'field', {'value': '2019-07-16 09:21:56', 'operator': 'LIKE', 'field': 'status$0'}),
-    ('os.name', None, {'value': None, 'operator': 'LIKE', 'field': 'status$0'}),
+    ('os.name', None, {'value': None, 'operator': '=', 'field': 'status$0'}),
     ('os.name', 'field', {'value': '2019-07-16 09:21:56', 'operator': 'LIKE', 'field': 'status$0'})
 ])
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
@@ -1462,6 +1476,45 @@ def test_WazuhDBQuery_protected_process_filter(mock_date, mock_status, mock_sock
     mock_conn_db.assert_called_once_with()
     if field_name in ['date1', 'date2']:
         mock_date.assert_any_call(q_filter, field_name)
+
+
+@pytest.mark.parametrize('field_name, operator, expected', [
+    ('os.name', '=', 'os_name IS null'),
+    ('os.name', '!=', 'os_name IS NOT null'),
+    # A date field holds no value either: the date branch, which reads the value as text, is not taken
+    ('date1', '=', 'date_add IS null'),
+    ('date1', '!=', 'date_add IS NOT null'),
+])
+@patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_protected_process_filter_null(mock_socket_conn, mock_conn_db, field_name, operator, expected):
+    """`null` is "no value" for any field: `=` is IS null, `!=` is IS NOT null, and nothing is bound."""
+    query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None, search=None, select=None,
+                               fields={'os.name': 'os_name', 'date1': 'date_add'}, default_sort_field=None,
+                               query=None, backend=utils.WazuhDBBackend(query_format='global'), count=5,
+                               get_data=None, date_fields=['date1'])
+    query.query = ''
+
+    query._process_filter(field_name, 'field', {'value': None, 'operator': operator, 'field': f'{field_name}$0'})
+
+    assert query.query == expected
+    assert query.request == {}
+
+
+@pytest.mark.parametrize('operator, used', [('<', '<'), ('>', '>'), ('LIKE', '~')])
+@patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_protected_process_filter_null_refuses_other_operators(mock_socket_conn, mock_conn_db,
+                                                                             operator, used):
+    """An order or a substring of "no value" has no meaning: 1409, naming the operator as the caller wrote it."""
+    query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None, search=None, select=None,
+                               fields={'os.name': 'os_name', 'date1': 'date_add'}, default_sort_field=None,
+                               query=None, backend=utils.WazuhDBBackend(query_format='global'), count=5,
+                               get_data=None, date_fields=['date1'])
+
+    for field_name in ('os.name', 'date1'):
+        with pytest.raises(exception.WazuhError, match=f'.* 1409 .*Used operator: {used}'):
+            query._process_filter(field_name, 'field', {'value': None, 'operator': operator, 'field': 'x$0'})
 
 
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
@@ -1873,6 +1926,7 @@ def test_WazuhDBQuery_oversized_run(mock_socket_conn, execute_value, rbac_ids, n
         assert 'NOT IN' not in second_query
         assert second_request['rbac_id'] == expected_ids
         assert query.rbac_negate == negate
+        assert query.count is True
 
 
 @pytest.mark.parametrize('data, expected_result', [
@@ -1881,9 +1935,9 @@ def test_WazuhDBQuery_oversized_run(mock_socket_conn, execute_value, rbac_ids, n
 ])
 @patch('socket.socket.connect')
 def test_WazuhDBQuery_oversized_run_nothing_allowed(mock_socket_conn, data, expected_result):
-    """Test utils.WazuhDBQuery.oversized_run returns nothing when every resource is denied.
+    """Test utils.WazuhDBQuery.oversized_run returns an empty result when no resource is allowed.
 
-    An empty RBAC filter is dropped from the query, so running the second pass would return every agent.
+    An empty RBAC filter is dropped from the query, so the second pass must not run.
     """
     with patch('wazuh.core.utils.WazuhDBBackend.execute', side_effect=[[{'id': 1}, {'id': 2}]]) as execute:
         query = WazuhDBQueryAgents(offset=0, limit=None, sort=None, search=None, select={'id'},
@@ -1901,7 +1955,7 @@ def test_WazuhDBQuery_oversized_run_nothing_allowed(mock_socket_conn, data, expe
 ])
 @patch('socket.socket.connect')
 def test_WazuhDBQuery_oversized_run_offset(mock_socket_conn, negate, rbac_ids):
-    """Test utils.WazuhDBQuery.oversized_run keeps every allowed id up to the end of the requested page."""
+    """Test utils.WazuhDBQuery.oversized_run sends only the allowed ids of the requested page, with offset 0."""
     with patch('wazuh.core.utils.WazuhDBBackend.execute',
                side_effect=[[{'id': i} for i in range(10)], [{'id': 5}, {'id': 6}]]) as execute:
         query = WazuhDBQueryAgents(offset=3, limit=2, sort=None, search=None, select={'id'},
@@ -1911,11 +1965,47 @@ def test_WazuhDBQuery_oversized_run_offset(mock_socket_conn, negate, rbac_ids):
 
         assert query.oversized_run() == {'items': [{'id': '005'}, {'id': '006'}], 'totalItems': 8}
 
-        _, second_request = execute.call_args_list[1].args
-        # Agent ids are sent to wazuh-db as integers, not as zero-padded strings
-        assert second_request['rbac_id'] == [2, 3, 4, 5, 6]
-        assert second_request['offset'] == 3
+        second_query, second_request = execute.call_args_list[1].args
+        assert 'id IN (:rbac_id)' in second_query
+        assert second_request['rbac_id'] == [5, 6]
+        assert second_request['offset'] == 0
         assert second_request['limit'] == 2
+        assert query.offset == 3
+
+
+@pytest.mark.parametrize('data, expected_result', [
+    (True, {'items': [], 'totalItems': 8}),
+    (False, {'totalItems': 8}),
+])
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_oversized_run_offset_past_end(mock_socket_conn, data, expected_result):
+    """Test utils.WazuhDBQuery.oversized_run returns no items and the total count for a page past the last one."""
+    with patch('wazuh.core.utils.WazuhDBBackend.execute', side_effect=[[{'id': i} for i in range(10)]]) as execute:
+        query = WazuhDBQueryAgents(offset=8, limit=2, sort=None, search=None, select={'id'},
+                                   query=None, count=True, get_data=data, remove_extra_fields=False)
+        query.legacy_filters['rbac_ids'] = ['000', '001']
+        query.rbac_negate = True
+
+        assert query.oversized_run() == expected_result
+        execute.assert_called_once()
+
+
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_oversized_run_restores_negate_on_error(mock_socket_conn):
+    """Test utils.WazuhDBQuery.oversized_run restores rbac_negate, count and offset when the second pass fails."""
+    with patch('wazuh.core.utils.WazuhDBBackend.execute',
+               side_effect=[[{'id': 1}, {'id': 2}, {'id': 3}], exception.WazuhInternalError(2007)]):
+        query = WazuhDBQueryAgents(offset=1, limit=1, sort=None, search=None, select={'id'},
+                                   query=None, count=True, get_data=True, remove_extra_fields=False)
+        query.legacy_filters['rbac_ids'] = ['001']
+        query.rbac_negate = True
+
+        with pytest.raises(exception.WazuhInternalError, match='.* 2007 .*'):
+            query.oversized_run()
+
+        assert query.rbac_negate is True
+        assert query.count is True
+        assert query.offset == 1
 
 
 @pytest.mark.parametrize('negate, rbac_ids', [

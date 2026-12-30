@@ -64,6 +64,18 @@ public:
     virtual bool isRegistered(std::string_view dbName) const noexcept = 0;
 
     /**
+     * @brief Check if a database holds no key.
+     *
+     * A database can exist and still be empty, e.g. when its data was lost while the state that
+     * names it survived: callers that trust a stored content hash must check this too.
+     *
+     * @param dbName DB identifier
+     * @return true if the database holds no key
+     * @throws std::runtime_error if the name is not registered, has no instance, or the read fails
+     */
+    virtual bool isEmpty(std::string_view dbName) const = 0;
+
+    /**
      * @brief Add a key-value pair to the DB.
      *
      * @param dbName DB identifier

@@ -11,10 +11,13 @@
 #include "curlPerformer.hpp"
 #include "contentCodingGuard.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <string>
+#include <system_error>
 
 #ifndef WIN32
 #include <fcntl.h>
@@ -104,6 +107,28 @@ namespace
                 return "unknown"; // LCOV_EXCL_LINE: applyTls sets none of the rest.
         }
     }
+
+    /// Closes the response file and reports a success whose last bytes did not reach the disk as a
+    /// failed write: stdio keeps a small body in its buffer, so a full disk may only show up here.
+    /// An error reply keeps its status, which says more than its lost body.
+    void closeResponseFile(FilePtr file, HttpResponse& response)
+    {
+        errno = 0;
+
+        if (!file || std::fclose(file.release()) == 0)
+        {
+            return;
+        }
+
+        const int error = errno != 0 ? errno : EIO;
+
+        if (response.status == TransportStatus::Ok && response.httpCode < 300)
+        {
+            response.status = TransportStatus::OtherError;
+            response.fileWriteError = error;
+            response.curlError = "Failed closing the response file: " + std::generic_category().message(error);
+        }
+    }
 }
 
 CurlPerformer::CurlPerformer(const ModuleConfig& config, CurlHandleFactory factory)
@@ -179,7 +204,7 @@ HttpResponse CurlPerformer::attemptOnce(const HttpRequestSpec& spec, bool useFal
 
     // Closed (flushed) before perform() returns: the caller always reads a
     // complete file.
-    const FilePtr responseGuard {responseFile, std::fclose};
+    FilePtr responseGuard {responseFile, std::fclose};
 
     ContentCodingGuard contentCoding;
 
@@ -202,7 +227,10 @@ HttpResponse CurlPerformer::attemptOnce(const HttpRequestSpec& spec, bool useFal
     response.tlsFailure = handle->tlsFailureDetail();
     response.caFileLoadFailed = handle->caFileLoadFailed();
     response.contentDecodingFailed = handle->contentDecodingFailed() || contentCoding.refused();
+    response.sizeLimitExceeded = handle->sizeLimitExceeded();
+    response.fileWriteError = handle->fileWriteError();
     response.curlError += contentCoding.refusalNote(); // curl's own text only says the header write failed.
+    closeResponseFile(std::move(responseGuard), response);
     return response;
 }
 

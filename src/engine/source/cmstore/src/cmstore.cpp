@@ -80,7 +80,7 @@ std::vector<json::Json> readLocalOutputs(const std::filesystem::path& dir)
         // The rules of every other output: a string 'output/<name>/<version>' name and a boolean 'enabled'
         try
         {
-            (void)detail::adaptOutput(document);
+            (void)detail::adaptOutput(document, /*strictKeys:*/ false);
         }
         catch (const std::exception& e)
         {

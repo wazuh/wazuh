@@ -1,8 +1,8 @@
 # Live-cluster gates
 
-Three properties of this module cannot be verified against a fake, because the fake is not what
-would reject them. Two are pure query-shape questions that need no build, and are automated here. The
-third needs the binaries and is described at the bottom.
+Some properties of this module cannot be verified against a fake, because the fake is not what
+would reject them. The query-shape ones need no build and are automated here, one gate each (table
+below). End-to-end promotion needs the binaries and is described at the bottom.
 
 ## Automated: the query contract
 
@@ -22,13 +22,15 @@ What it asserts:
 | Gate | Why only a real cluster can answer it |
 |---|---|
 | The emitted sort works over a PIT spanning both indices | Steady state: the data index maps the cursor field, the consumer index does not. |
-| `unmapped_type` saves the cold-start sort | OpenSearch needs a sort field mapped in **at least one** index of the search, so the consumer index lacking it is harmless on its own. The real risk is a fresh install: no documents in the data index means no dynamic mapping, the key is unmapped *everywhere*, and the search is rejected. That is a new manager's first feed load. Asserted both ways — rejected without the injection, accepted with it. |
-| `_doc`/`_id` works over the same PIT | Hash topics, the consumer check and the required-documents count sort on it without an `unmapped_type`, on the grounds that metafields exist in every index. That is an assumption about OpenSearch, so it is checked rather than trusted. |
+| `unmapped_type` is needed on every cursor search | The consumer index never maps the cursor field, and a shard of an index that does not map a sort field fails ("No mapping found"); with `allow_partial_search_results=false` the whole search is rejected (without it, the consumer shard would silently drop out). A fresh install, whose data index has no mapping either, fails the same way — a new manager's first feed load. Asserted both ways, with and without data: rejected without the injection, accepted with it. |
+| `_doc`/`_id` works over the same PIT | Only the required-documents count (`countDocuments`) sorts on it, without an `unmapped_type`, on the grounds that metafields exist in every index. That is an assumption about OpenSearch, so it is checked rather than trusted. |
+| The hash order walks a multi-index PIT once | Hash topics fetch and probe on `[_shard_doc, <tiebreakField>]` with `unmapped_type: keyword`. Two one-shard data indices with colliding `_shard_doc` values plus the consumer index, walked with `search_after` at page sizes 1 and 7, deliver every document exactly once, one of them without the tiebreak field and tied on `_shard_doc` with a document of the other index; `[_shard_doc]` alone must lose documents (or the fixture met no tie and the gate fails), and without `unmapped_type` the cluster must reject the search. Pinned in C++ by `FactoryContentUpdaterTest.HashDetectionSortsOnShardDocThenTiebreakField` and `ContentHashDetectorTest.ProbeSortsOnTheConfiguredOrder`. |
+| The consumer check and the hash reads build no `_id` fielddata | The consumer check sorts on `[_doc]` (`FactoryContentUpdaterTest.ConsumerCheckSortsOnDocOnly`); with it, the probe and the fetch pages, `_stats/fielddata?fields=_id` of the data index does not change, and the negative control `[_doc, _id]` raises it. |
 | Consumer documents are excluded query-side | `must_not` on the `_index` metafield. This is exactly where an alias would silently stop matching. |
-| Slicing neither loses nor duplicates | The correctness property. Every document must be delivered by exactly one slice. Skew is *reported*, not asserted — it costs wall-clock, not correctness, and it legitimately varies with the cluster's shape. |
+| Slicing neither loses nor duplicates | The correctness property. Every document must be delivered by exactly one slice, paged in the order a sliced full load uses (`[offset, _id]` with `unmapped_type`). Skew is *reported*, not asserted — it costs wall-clock, not correctness, and it legitimately varies with the cluster's shape. |
 
 The sort bodies in the script are written out literally rather than derived, so what the gate
-protects is visible in one place. They must stay in step with `FactoryContentUpdater::cursorSort`; the unit test
+protects is visible in one place. Every search runs with `allow_partial_search_results=false`, as the indexer client does, so a shard that fails to resolve the sort fails the search. They must stay in step with `FactoryContentUpdater::cursorSort` and `ContentHashDetector::hashSort`; the unit test
 `FactoryContentUpdaterTest.InjectsUnmappedTypeOnNonMetafieldSortKeys` pins the other end.
 
 ## Not automated: end-to-end promotion

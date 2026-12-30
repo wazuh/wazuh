@@ -104,6 +104,17 @@ typedef enum hc_result_t
     HC_RESULT_ERROR
 } hc_result_t;
 
+/** @brief Why a shared configuration could not be downloaded, when an administrator can act on it. */
+typedef enum hc_config_download_failure_t
+{
+    HC_CONFIG_DOWNLOAD_TOO_LARGE = 0, ///< Over config_max_download_bytes. Tried again after 10 minutes,
+    ///< a wait that doubles up to 4 hours.
+    HC_CONFIG_DOWNLOAD_TIMED_OUT,     ///< Not complete within stateful_timeout_ms. Tried again after 30
+    ///< seconds, a wait that doubles up to 10 minutes.
+    HC_CONFIG_DOWNLOAD_NOT_WRITTEN    ///< The temporary file could not be written, on a full disk for
+    ///< example. Tried again like a timed out one.
+} hc_config_download_failure_t;
+
 /* /enroll default budget; it must exceed remoted's default http_request_timeout, or the agent
  * abandons an enrollment authd goes on to apply. */
 #define HC_DEFAULT_ENROLL_TIMEOUT_MS 35000u
@@ -175,6 +186,10 @@ typedef struct hc_config_t
     /// Safety bound for a remote_upgrade WPK download; 0 -> 200 MiB.
     uint64_t wpk_max_download_bytes;
 
+    /// Largest shared configuration (merged.mg) accepted from /download, counted once
+    /// decompressed; 0 -> 1 GiB.
+    uint64_t config_max_download_bytes;
+
     char version[HC_MAX_VERSION];       ///< Product version for Startup.
     char config_checksum[HC_MAX_CHECKSUM]; ///< Local merged.mg SHA-256 seed. Compared
     ///< against the manager-reported
@@ -221,6 +236,13 @@ typedef struct hc_config_t
     /// paused; a single deliverable step resets the streak. 0 -> 2.
     uint32_t producer_pause_threshold;
 
+    /// Longest a /control task waits for the agent to be ready to dispatch it,
+    /// and longest a new shared configuration waits for pending or running
+    /// tasks before it is applied anyway (pending tasks are then given up as
+    /// failed). An upgrade in progress holds the configuration regardless.
+    /// Seconds; 0 -> 300.
+    uint32_t config_defer_max_s;
+
     char spool_dir[HC_MAX_PATH];  ///< Spool dir for temp files; empty -> system tmp.
 
     /// Local STREAM socket for the stateful sync intake (large sessions bypass
@@ -261,9 +283,44 @@ typedef struct hc_config_t
 /// normally-responsive process) -- unlike task EXECUTION, which stays off
 /// this thread via on_task/on_remote_upgrade_ready.
 /// @return 1 the id is new (now durably recorded); 0 it is a duplicate;
-///         -1 the registry could not be reached/confirmed (treat as
-///         non-dispatchable -- fail closed).
+///         -1 the registry could not be reached/confirmed: the task is not
+///         dispatched now, and the module asks again on a later step.
 typedef int (*hc_check_and_record_task_fn)(const char* task_id, void* user_data);
+
+/// Whether a /control task of task_type can be recorded and dispatched now.
+/// Called on the CONTROL thread, synchronously, before check_and_record_task;
+/// must be a fast, non-blocking read. A task the consumer is not ready for
+/// (its daemons have not started yet, are being restarted, or an upgrade is
+/// running) stays pending in the module and is asked about again on every
+/// control step, for at most config_defer_max_s.
+/// @return 1 ready; 0 not yet.
+typedef int (*hc_task_readiness_fn)(const char* task_type, void* user_data);
+
+/// What hc_config_apply_blocker_fn reports.
+typedef enum
+{
+    HC_CONFIG_APPLY_FREE = 0,              ///< Nothing holds a new shared configuration back.
+    HC_CONFIG_APPLY_BLOCKED_BY_TASKS = 1,  ///< Dispatched tasks are still running; held for at most config_defer_max_s.
+    HC_CONFIG_APPLY_BLOCKED_BY_UPGRADE = 2 ///< An upgrade is in progress; held for as long as it lasts.
+} hc_config_apply_blocker_t;
+
+/// Whether work the consumer is still doing for dispatched tasks would be
+/// disturbed by applying a new shared configuration now (its reload restarts
+/// the daemons that work talks to). Called on the CONTROL thread,
+/// synchronously, when a Notify reports a configuration change; must be a
+/// fast, non-blocking read.
+/// @return an hc_config_apply_blocker_t value.
+typedef int (*hc_config_apply_blocker_fn)(void* user_data);
+
+/// A Notify delivered /control tasks together with a configuration change, and
+/// the consumer holds a gate on the manager-validated configuration. Asks the
+/// consumer to open it with the configuration already on disk, so the tasks
+/// run first and the new configuration is applied after them. Called on the
+/// CONTROL thread, synchronously.
+/// @return 1 the gate is open on return (the configuration is downloaded only
+///         once the tasks are dispatched); 0 it stays closed (the configuration
+///         is downloaded now and the tasks wait for the gate it opens).
+typedef int (*hc_release_gate_for_tasks_fn)(const char* config_hash, void* user_data);
 
 /// Observe a VD feed offset reported by the manager (a /control Notify's
 /// vd_feed_offset field), persisting it in agent-info's durable `vd_feed_state`
@@ -324,6 +381,13 @@ typedef struct hc_callbacks_t
     /// failing, on a build/config where agent-info's VD support isn't wired up.
     hc_vd_offset_observe_fn vd_offset_observe;
     hc_vd_offset_clear_pending_fn vd_offset_clear_pending;
+    /// See hc_task_readiness_fn / hc_config_apply_blocker_fn /
+    /// hc_release_gate_for_tasks_fn. Optional: when null, every task is ready,
+    /// nothing blocks a configuration apply and there is no gate to open --
+    /// tasks are dispatched on the Notify that delivers them.
+    hc_task_readiness_fn task_readiness;
+    hc_config_apply_blocker_fn config_apply_blocker;
+    hc_release_gate_for_tasks_fn release_gate_for_tasks;
     /// A remote_upgrade task's WPK was downloaded via /download and its
     /// wpk_sha1 verified: wpk_path is ready to hand to the upgrade
     /// module together with installer. Fires from the dispatcher thread,
@@ -336,11 +400,12 @@ typedef struct hc_callbacks_t
     /// upstream and never reaches here again.
     void (*on_remote_upgrade_ready)(const char* task_id, const char* wpk_file,
                                     const char* wpk_path, const char* installer, void* user_data);
-    /// A task's durable record already happened (check_and_record_task), but it will NEVER
-    /// reach on_task/on_remote_upgrade_ready: its payload was malformed, or (remote_upgrade
-    /// only) the WPK download/sha1 verification failed. Distinct from a duplicate, so a
-    /// consumer can count it as a real failure. Optional: a null value just means this
-    /// category of failure goes uncounted.
+    /// A task will NEVER reach on_task/on_remote_upgrade_ready: its payload was malformed,
+    /// (remote_upgrade only) the WPK download/sha1 verification failed, or the module gave up
+    /// waiting for the consumer to be ready for it (task_readiness, check_and_record_task)
+    /// within config_defer_max_s. Distinct from a duplicate, so a consumer can count it as a
+    /// real failure. Optional: a null value just means this category of failure goes
+    /// uncounted.
     void (*on_task_failed)(const char* task_id, const char* task_type, const char* reason,
                            void* user_data);
     /// A Notify reported a merged-config hash differing from the local one;
@@ -349,9 +414,14 @@ typedef struct hc_callbacks_t
     /// until this callback returns (the module deletes it afterwards):
     /// read/copy it inside the callback. Writing merged.mg, unmerging and
     /// reloading is the consumer's job. If applying fails, call
-    /// hc_set_config_hash() with the hash actually on disk.
+    /// hc_config_apply_failed() with this hash.
     void (*on_config_downloaded)(const char* config_hash, const char* file_path,
                                  void* user_data);
+    /// The configuration with this hash could not be downloaded, for one of the
+    /// reasons in hc_config_download_failure_t; any other failure is only logged.
+    /// Fired on every such attempt, so the consumer limits how often it reports it.
+    /// detail is the file and the reason for HC_CONFIG_DOWNLOAD_NOT_WRITTEN, empty for the others.
+    void (*on_config_download_failed)(const char* config_hash, int failure, const char* detail, void* user_data);
     /// The config hash the manager reported on the last accepted Notify,
     /// whether or not it differed from ours. Fired on every Notify so a
     /// consumer holding a gate on the manager-validated configuration (the
@@ -537,12 +607,21 @@ HC_EXPORTED void hc_notify_now(hc_handle* handle);
 
 /**
  * @brief Correct the module's view of the local merged-config hash (after a
- *        failed or divergent apply of a downloaded configuration). Unlike the
+ *        divergent apply of a downloaded configuration). Unlike the
  *        other hc_* functions this one IS safe to call from inside callbacks:
  *        it only touches an internal guarded string. Returns false on a NULL
  *        handle or hash.
  */
 HC_EXPORTED bool hc_set_config_hash(hc_handle* handle, const char* config_hash);
+
+/**
+ * @brief Report that the downloaded configuration with this hash could not be
+ *        applied. The module downloads it again, waiting longer after each
+ *        failure (30 seconds at first, 10 minutes at most). A newer
+ *        configuration it has adopted since is left alone. Callback-safe like
+ *        hc_set_config_hash(). Returns false on a NULL handle or hash.
+ */
+HC_EXPORTED bool hc_config_apply_failed(hc_handle* handle, const char* config_hash);
 
 /**
  * @brief Swap the agent id and signing key at runtime (key: 64 hex chars =

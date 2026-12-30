@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include "auth/tokenKeySource.hpp"
+#include "inotifyTestHelper.hpp"
 #include "jwt/testVectors.hpp"
 
 using namespace remoted::auth;
@@ -370,6 +371,23 @@ namespace
                 return entry.has_value() && entry->revoked;
             }));
         EXPECT_GE(source.diagnostics().reloads, 2U);
+    }
+
+    TEST_F(TokenKeySourceTest, WatcherRestsAfterARearm)
+    {
+        writeFile(store(vectorRecord(kFarFuture, false)));
+        // An interval longer than the test: only a working watch can pick up the rewrite.
+        TokenKeySource source(m_path, /*refreshIntervalSeconds=*/60);
+
+        ASSERT_NO_FATAL_FAILURE(remoted::test::expectSingleRearmAfterMoveSelf(m_path));
+
+        writeFile(store(vectorRecord(kFarFuture, true)));
+        EXPECT_TRUE(waitFor(
+            [&]
+            {
+                const auto entry = source.lookup(tv::kIdB64Url);
+                return entry.has_value() && entry->revoked;
+            }));
     }
 
     TEST_F(TokenKeySourceTest, FileAppearingAfterStartupIsPickedUp)

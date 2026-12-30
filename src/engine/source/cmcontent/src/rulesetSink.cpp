@@ -221,8 +221,9 @@ content_manager::SessionDecision RulesetSpaceSink::beginSession(const content_ma
     m_policyEnabled = enabled->get<bool>() && !integrations->empty() && hasRootDecoder;
     if (!*m_policyEnabled)
     {
-        teardown();
-        return SessionDecision::Skip;
+        // A route that could not be removed still serves its namespace: the cycle fails, so the space is
+        // reported as failed and the next cycle retries the removal.
+        return teardown() ? SessionDecision::Skip : SessionDecision::Abort;
     }
 
     if (info.kind == SessionKind::NoChange)
@@ -436,13 +437,13 @@ void RulesetSpaceSink::abort(content_manager::AbortReason, const std::string& de
     discardStaging();
 }
 
-void RulesetSpaceSink::teardown() noexcept
+bool RulesetSpaceSink::teardown() noexcept
 {
     auto router = m_router.lock();
     auto crud = m_crud.lock();
     if (!router || !crud)
     {
-        return;
+        return true;
     }
 
     try
@@ -453,7 +454,7 @@ void RulesetSpaceSink::teardown() noexcept
                       "integrations or no root decoder) and no route exists, skipping",
                       LOG_MODULE_NAME,
                       m_space);
-            return;
+            return true;
         }
 
         LOG_INFO("[{}] Policy for space '{}' is disabled in the indexer or has nothing to build (no integrations "
@@ -464,12 +465,24 @@ void RulesetSpaceSink::teardown() noexcept
         const auto served = servedNamespace();
         if (auto error = router->deleteEntry(m_routeName); base::isError(error))
         {
-            LOG_WARNING("[{}] Failed to delete route '{}' for space '{}': {}",
-                        LOG_MODULE_NAME,
-                        m_routeName,
-                        m_space,
-                        base::getError(error).message);
-            return;
+            // The router refuses every mutation once it has shut down: that is an abort, not a fault.
+            if (m_shutdownRequested.load(std::memory_order_relaxed))
+            {
+                LOG_INFO("[{}] Synchronization aborted for space '{}' by the shutdown: Failed to delete route '{}': {}",
+                         LOG_MODULE_NAME,
+                         m_space,
+                         m_routeName,
+                         base::getError(error).message);
+            }
+            else
+            {
+                LOG_WARNING("[{}] Failed to delete route '{}' for space '{}': {}",
+                            LOG_MODULE_NAME,
+                            m_routeName,
+                            m_space,
+                            base::getError(error).message);
+            }
+            return false;
         }
 
         if (served.has_value())
@@ -485,6 +498,7 @@ void RulesetSpaceSink::teardown() noexcept
     {
         LOG_WARNING("[{}] Failed to tear down space '{}'", LOG_MODULE_NAME, m_space);
     }
+    return true;
 }
 
 std::string RulesetSpaceSink::load(std::string_view) noexcept

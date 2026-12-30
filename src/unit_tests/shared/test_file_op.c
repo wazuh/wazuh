@@ -513,7 +513,7 @@ void test_MergeAppendFile_diff_ftell(void **state) {
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 1);
 
-    will_return(__wrap_fwrite, 0);
+    will_return(__wrap_fwrite, 1);
 
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 0);
@@ -524,6 +524,69 @@ void test_MergeAppendFile_diff_ftell(void **state) {
     will_return(__wrap_fclose, 1);
 
     expect_string(__wrap__merror, formatted_msg, "File '/test/shared/default/test.txt' was modified after getting its size.");
+
+    ret = MergeAppendFile(finalfp, file, path_offset);
+    assert_int_equal(ret, 0);
+}
+
+void test_MergeAppendFile_fprintf_fail(void **state) {
+
+    FILE * finalfp = (FILE *)5;
+    char * file = "/test/shared/default/test.txt";
+    int path_offset = 0;
+    int ret;
+
+    expect_string(__wrap_fopen, path, file);
+    expect_string(__wrap_fopen, mode, "r");
+    will_return(__wrap_fopen, 6);
+
+    will_return(__wrap_fseek, 0);
+
+    will_return(__wrap_ftell, 25);
+
+    expect_value(__wrap_fprintf, __stream, finalfp);
+    expect_string(__wrap_fprintf, formatted_msg, "!25 /test/shared/default/test.txt\n");
+    will_return(__wrap_fprintf, -1);
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to write file '/test/shared/default/test.txt' to the merged file due to [(0)-(Success)].");
+
+    expect_value(__wrap_fclose, _File, 6);
+    will_return(__wrap_fclose, 0);
+
+    ret = MergeAppendFile(finalfp, file, path_offset);
+    assert_int_equal(ret, 0);
+}
+
+void test_MergeAppendFile_fwrite_fail(void **state) {
+
+    FILE * finalfp = (FILE *)5;
+    char * file = "/test/shared/default/test.txt";
+    int path_offset = 0;
+    int ret;
+
+    expect_string(__wrap_fopen, path, file);
+    expect_string(__wrap_fopen, mode, "r");
+    will_return(__wrap_fopen, 6);
+
+    will_return(__wrap_fseek, 0);
+
+    will_return(__wrap_ftell, 25);
+
+    expect_value(__wrap_fprintf, __stream, finalfp);
+    expect_string(__wrap_fprintf, formatted_msg, "!25 /test/shared/default/test.txt\n");
+    will_return(__wrap_fprintf, 0);
+
+    will_return(__wrap_fseek, 0);
+
+    will_return(__wrap_fread, "test.txt");
+    will_return(__wrap_fread, 1);
+
+    will_return(__wrap_fwrite, 0);
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to write file '/test/shared/default/test.txt' to the merged file due to [(0)-(Success)].");
+
+    expect_value(__wrap_fclose, _File, 6);
+    will_return(__wrap_fclose, 0);
 
     ret = MergeAppendFile(finalfp, file, path_offset);
     assert_int_equal(ret, 0);
@@ -553,7 +616,7 @@ void test_MergeAppendFile_success(void **state) {
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 1);
 
-    will_return(__wrap_fwrite, 0);
+    will_return(__wrap_fwrite, 1);
 
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 0);
@@ -1843,6 +1906,14 @@ void test_cldir_ex_ignore_win_network_path(void **state) {
 
     assert_int_equal(cldir_ex_ignore("Z:\\shared", NULL), -1);
     assert_int_equal(errno, EACCES);
+}
+
+void test_check_path_type_network_path(void **state) {
+    char *path = "\\\\server\\share\\dir";
+
+    expect_string(__wrap__mwarn, formatted_msg, "(9800): File access denied. Network path usage is not allowed: '\\\\server\\share\\dir'.");
+
+    assert_int_equal(check_path_type(path), 0);
 }
 
 void test_w_stat_local_path(void **state) {
@@ -3909,6 +3980,8 @@ int main(void) {
         cmocka_unit_test(test_MergeAppendFile_fseek_fail),
         cmocka_unit_test(test_MergeAppendFile_fseek2_fail),
         cmocka_unit_test(test_MergeAppendFile_diff_ftell),
+        cmocka_unit_test(test_MergeAppendFile_fprintf_fail),
+        cmocka_unit_test(test_MergeAppendFile_fwrite_fail),
         cmocka_unit_test(test_MergeAppendFile_success),
 #endif
         // w_compress_gzfile
@@ -4074,6 +4147,7 @@ int main(void) {
         cmocka_unit_test(test_cldir_ex_ignore_win_find_failure),
         cmocka_unit_test(test_cldir_ex_ignore_win_find_next_failure),
         cmocka_unit_test(test_cldir_ex_ignore_win_network_path),
+        cmocka_unit_test(test_check_path_type_network_path),
         cmocka_unit_test(test_w_stat_local_path),
         cmocka_unit_test(test_w_stat_network_path),
         cmocka_unit_test(test_w_stat64_local_path),
