@@ -153,7 +153,7 @@ Collect Windows updates and hotfixes.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** Windows only - includes KB updates and patches
+- **Note:** Windows only - includes KB updates and patches. Agents on other systems ignore it and log `WARNING: The 'hotfixes' option is only available on Windows systems. Ignoring it.`
 
 ---
 
@@ -221,7 +221,7 @@ Standard configuration for most deployments:
     <groups>yes</groups>
     <services>yes</services>
     <browser_extensions>yes</browser_extensions>
-    <hotfixes>yes</hotfixes>
+    <!-- Windows only: <hotfixes>yes</hotfixes> -->
 
     <!-- Rate limiting -->
     <max_eps>50</max_eps>
@@ -259,7 +259,7 @@ Reduce resource usage by disabling resource-intensive scans:
     <groups>no</groups>
     <services>no</services>
     <browser_extensions>no</browser_extensions>
-    <hotfixes>no</hotfixes>
+    <!-- On Windows, also add <hotfixes>no</hotfixes>: it is enabled by default -->
 
     <synchronization>
         <enabled>yes</enabled>
@@ -285,7 +285,7 @@ Emphasize security-relevant inventory data:
     <users>yes</users>
     <groups>yes</groups>
     <services>yes</services>
-    <hotfixes>yes</hotfixes>
+    <!-- Windows only: <hotfixes>yes</hotfixes> -->
 
     <!-- Optional categories -->
     <network>no</network>
@@ -321,7 +321,7 @@ For environments with frequent inventory changes:
     <users>no</users>
     <groups>no</groups>
     <browser_extensions>no</browser_extensions>
-    <hotfixes>no</hotfixes>
+    <!-- On Windows, also add <hotfixes>no</hotfixes>: it is enabled by default -->
 
     <!-- Increased throughput -->
     <max_eps>100</max_eps>
@@ -355,7 +355,7 @@ Optimized for large-scale deployments with fast networks:
     <groups>yes</groups>
     <services>yes</services>
     <browser_extensions>yes</browser_extensions>
-    <hotfixes>yes</hotfixes>
+    <!-- Windows only: <hotfixes>yes</hotfixes> -->
 
     <max_eps>200</max_eps>
     <notify_first_scan>no</notify_first_scan>

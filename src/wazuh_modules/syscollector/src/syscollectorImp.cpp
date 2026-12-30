@@ -3225,7 +3225,14 @@ SyncModuleResult Syscollector::synchronizeVDTables(const Mode mode)
     // offset this agent last heard about (0 when it never heard one) and the manager decides
     // from there -- 503 + Retry-After while its feed is still loading, accepted and indexed
     // without a scan when its scanner is not running at all.
-    const SyncModuleResult vdResult = m_spSyncProtocolVD->synchronizeModule(mode, vdOption);
+    SyncModuleResult vdResult = m_spSyncProtocolVD->synchronizeModule(mode, vdOption);
+
+    // The offset the manager asks for arrived while the session was in flight. Once per cycle.
+    if (vdResult.feedOffsetCaughtUp && !vdResult.stopped && !m_stopping.load())
+    {
+        m_logFunction(LOG_DEBUG, "The manager's vulnerability feed offset arrived during the VD synchronization, sending it again.");
+        vdResult = m_spSyncProtocolVD->synchronizeModule(mode, vdOption);
+    }
 
     // Not for a call that ran no session at all: a flush landing on top of the periodic cycle
     // is reported as a success, and recording a VD first sync for it would tell agent-info a

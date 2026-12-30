@@ -589,6 +589,7 @@ struct SyncModuleResult {
     bool sentAnything{false};
     bool feedNotReady{false};
     bool reachedBlockLimit{false};
+    bool feedOffsetCaughtUp{false};
 };
 ```
 
@@ -617,6 +618,7 @@ typedef struct SyncModuleResult_t {
 - `sentAnything`/`sent_anything`: `true` if the manager accepted at least one block of queued items. `success` with `sentAnything == false` means the queue was empty or (C++ only, `sessionSkipped`) the session was skipped; the C struct cannot tell the two apart. Always `false` for metadata and group synchronizations and for `notifyDataClean()`.
 - `feedNotReady` (C++ only): `true` if the manager answered `503` with `vulnerability feed not ready`, which every new manager does while it loads its vulnerability feed. Only a vulnerability-detection data session gets that answer. `managerNotReady` is set as well, and the failure is left out of `consecutiveFailures`, so a caller should report it at INFO and not escalate it.
 - `reachedBlockLimit`/`reached_block_limit`: `true` if a `Mode::DELTA` cycle stopped because it sent its per-cycle block limit (`agent.sync_max_blocks_per_cycle`), not because the queue ran dry, so entries may still be queued for the next cycle. Not an exact count: a queue that empties with the last block allowed still sets it. `Option::VDFIRST`/`Option::VDSYNC` send the whole queue in their first block, so they never set it.
+- `feedOffsetCaughtUp` (C++ only): `true` if the manager answered `409` with `version_mismatch` and the agent received the manager's feed offset while the session was in flight, so sending it again now is expected to work. Left out of `consecutiveFailures`. Syscollector sends the session again once in the same cycle.
 
 #### `IntegrityCheckResult` / `IntegrityCheckResult_t`
 

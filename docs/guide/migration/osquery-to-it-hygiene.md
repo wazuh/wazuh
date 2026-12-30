@@ -238,7 +238,7 @@ onwards. Enable them in the agent's `ossec.conf`:
     <packages>yes</packages>
     <ports>yes</ports>
     <processes>yes</processes>
-    <hotfixes>yes</hotfixes> <!-- Windows only -->
+    <!-- Windows only: <hotfixes>yes</hotfixes> -->
 
     <!-- Added in 4.14 -->
     <users>yes</users>

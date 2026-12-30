@@ -72,7 +72,7 @@ Add to your agent's `ossec.conf`:
     <groups>yes</groups>
     <services>yes</services>
     <browser_extensions>yes</browser_extensions>
-    <hotfixes>yes</hotfixes> <!-- Windows only -->
+    <!-- Windows only: <hotfixes>yes</hotfixes> -->
 </wodle>
 ```
 

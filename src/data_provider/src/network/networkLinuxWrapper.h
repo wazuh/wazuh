@@ -437,25 +437,41 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
 
         std::string broadcast() const override
         {
-            std::string retVal { UNKNOWN_VALUE };
+            // Loopback and point-to-point interfaces have no broadcast address: the field holds the
+            // interface's own address or its peer's.
+            if (!(m_interfaceAddress->ifa_flags & IFF_BROADCAST))
+            {
+                return UNKNOWN_VALUE;
+            }
+
+            const auto netmask { this->netmask() };
+
+            // Nor does a /31 or /32 network: the field holds the peer's address when one is set.
+            if (netmask == "255.255.255.254" || netmask == "255.255.255.255")
+            {
+                return UNKNOWN_VALUE;
+            }
+
+            const auto address { this->address() };
 
             if (m_interfaceAddress->ifa_ifu.ifu_broadaddr)
             {
-                retVal = getNameInfo(m_interfaceAddress->ifa_ifu.ifu_broadaddr, sizeof(struct sockaddr_in));
-            }
-            else
-            {
-                const auto netmask { this->netmask() };
-                const auto address { this->address() };
+                const auto broadcast { getNameInfo(m_interfaceAddress->ifa_ifu.ifu_broadaddr, sizeof(struct sockaddr_in)) };
 
-                if (address.size() && netmask.size())
+                // getifaddrs() leaves the interface's own address here when no broadcast address is set.
+                if (broadcast != address)
                 {
-                    const auto broadcast { Utils::NetworkHelper::getBroadcast(address, netmask) };
-                    retVal =  broadcast.empty() ? UNKNOWN_VALUE : broadcast;
+                    return broadcast;
                 }
             }
 
-            return retVal;
+            if (address.empty() || netmask.empty())
+            {
+                return UNKNOWN_VALUE;
+            }
+
+            const auto broadcast { Utils::NetworkHelper::getBroadcast(address, netmask) };
+            return broadcast.empty() ? UNKNOWN_VALUE : broadcast;
         }
 
         std::string addressV6() const override

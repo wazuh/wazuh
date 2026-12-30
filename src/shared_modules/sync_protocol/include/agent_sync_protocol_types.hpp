@@ -125,6 +125,13 @@ struct SyncModuleResult
     /// block allowed still sets it. The VD options fetch with no byte budget, so their first
     /// block carries the whole queue and never reaches the limit.
     bool reachedBlockLimit{false};
+
+    /// @brief True when the manager refused the session for its vulnerability feed offset (409
+    /// "version_mismatch") and the agent has received the manager's offset since, so sending the
+    /// session again now is expected to work. Left out of @ref consecutiveFailures.
+    ///
+    /// Not part of the C interface's SyncModuleResult_t: its modules never send those sessions.
+    bool feedOffsetCaughtUp{false};
 };
 
 /// @brief Outcome of a module integrity check (IAgentSyncProtocol::requiresFullSync()).

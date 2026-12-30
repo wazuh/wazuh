@@ -3795,7 +3795,7 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithChecksumMismatchBodyHasGene
 // Companion to the test above: syscollector's dedicated VD AgentSyncProtocol instance is
 // constructed with isFeedBased=true and gets a version_mismatch-shaped body (vdScanLane.cpp's
 // versionMismatchBody()) -- the message must read the body, not just isFeedBased, and report both
-// sides of the mismatch: the agent's own vd_feed_offset and the manager's current_version (991021,
+// sides of the mismatch: the offset the session carried and the manager's current_version (991021,
 // from the body). This is what closes the original report: a canned "feed version mismatch" label
 // that gave no way to tell a real offset gap from the shared-memory offset bug that used to get
 // stuck at 0.
@@ -3825,8 +3825,10 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithVersionMismatchBodyReportsB
         EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
         EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
 
-        SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
+        SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA, Option::VDSYNC);
         EXPECT_FALSE(syncResult.success);
+        EXPECT_FALSE(syncResult.feedOffsetCaughtUp);
+        EXPECT_EQ(syncResult.consecutiveFailures, 1u);
         EXPECT_NE(syncResult.failureReason.find("feed version mismatch"), std::string::npos);
         EXPECT_NE(syncResult.failureReason.find("12345"), std::string::npos) << syncResult.failureReason;
         EXPECT_NE(syncResult.failureReason.find("991021"), std::string::npos) << syncResult.failureReason;
@@ -3839,6 +3841,38 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithVersionMismatchBodyReportsB
     EXPECT_TRUE(response);
 
     syncThread.join();
+}
+
+// The agent receives the manager's offset while the session is in flight: the message reports the
+// offset the session carried, not the new one, and the caller is told it can send it again.
+TEST_F(AgentSyncProtocolTest, VersionMismatchReportsTheOffsetTheSessionCarried)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module_vd", ":memory:", testLogger, mockQueue,
+                                                   mockSyncTransport, /*isFeedBased=*/true);
+    ASSERT_EQ(metadata_provider_update_vd_feed_offset(12345), 0);
+
+    const std::vector<PersistedData> testData = {{0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}};
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_)).WillOnce(Return(testData));
+    EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
+
+    SyncModuleResult syncResult;
+    std::thread syncThread([this, &syncResult]()
+    {
+        syncResult = protocol->synchronizeModule(Mode::DELTA, Option::VDFIRST);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_EQ(metadata_provider_update_vd_feed_offset(991021), 0);
+    EXPECT_TRUE(feedHttpResult(409, R"({"current_version":991021,"error":"version_mismatch"})"));
+    syncThread.join();
+
+    EXPECT_FALSE(syncResult.success);
+    EXPECT_TRUE(syncResult.feedOffsetCaughtUp);
+    EXPECT_EQ(syncResult.consecutiveFailures, 0u);
+    EXPECT_NE(syncResult.failureReason.find("the session carried feed offset 12345, manager's is 991021"),
+              std::string::npos) << syncResult.failureReason;
 }
 
 // A 409 whose body this code does not recognize (stripped by a proxy, an older manager, or a
