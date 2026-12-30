@@ -57,6 +57,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41312](https://github.com/wazuh/wazuh/issues/41312) | Removed the unused bzip2 helpers from the shared library. |
 | [#38857](https://github.com/wazuh/wazuh/issues/38857) | Removed manager-probing dead code from the agent's execd. |
 
 #### Fixed

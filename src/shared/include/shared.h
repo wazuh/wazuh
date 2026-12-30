@@ -248,7 +248,6 @@ extern const char *__local_name;
 #include "auth_client.h"
 #include "os_utils.h"
 #include "schedule_scan.h"
-#include "bzip2_op.h"
 #include "buffer_op.h"
 #include "atomic.h"
 #include "binaries_op.h"

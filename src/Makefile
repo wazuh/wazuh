@@ -507,11 +507,8 @@ endif
 #
 # bzip2, googletest and benchmark are build-time requirements on every target,
 # so they stay unconditional even though not every target links them:
-#   - bzip2: shared.h pulls in shared/include/bzip2_op.h, which includes
-#     <bzlib.h> unconditionally (the bzip2 unit-test wrapper needs the header
-#     too). Only non-Windows targets actually link libbz2 -- external/CMakeLists
-#     builds ext_bzip2 under NOT IS_WINDOWS, and the server additionally builds
-#     rocksdb WITH_BZ2.
+#   - bzip2: only the server needs it, to build rocksdb WITH_BZ2. No agent code
+#     uses it, but external/CMakeLists still builds ext_bzip2 under NOT IS_WINDOWS.
 #   - googletest/benchmark: the published per-(os,arch) dependency bundle is
 #     shared by the unit-test CI, whose deps step runs `make deps TARGET=...`
 #     WITHOUT TEST=1 and only enables tests at build time. Gating these behind a
