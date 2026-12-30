@@ -7,7 +7,7 @@
 # License (version 2) as published by the FSF - Free Software
 # Foundation.
 
-# Drives the RPM install and the restart decision of pkg_installer.sh against a throwaway install
+# Drives the RPM install and the restart decision of pkg_installer.sh, on Linux and macOS, against a throwaway install
 # directory. rpm, curl and wazuh-control are stubs; wazuh-agentd is a sleeping process whose argv[0]
 # is the tree's bin/wazuh-agentd, with its pid file in var/run, as the real daemon leaves them.
 # What the stub rpm's install does to that process is what each case chooses:
@@ -15,6 +15,14 @@
 #   noop      installs nothing and leaves the daemon running, as a freshen of the installed
 #             version did
 #   restart   stops the daemon and starts a new one, as the package's %pre/%posttrans do
+#
+# The macOS cases run a copy of the script whose install path is the tree's, with uname, installer and
+# launchctl as stubs. Their install stops the daemon and then:
+#
+#   loading     loads the launchd job, whose wazuh-agentd is not up yet
+#   restarted   loads the launchd job and wazuh-agentd is already up
+#   unloaded    leaves the launchd job unloaded
+#   broken      leaves the launchd job unloaded, and bootstrap fails
 #
 #   ./test_pkg_installer_restart.sh
 
@@ -80,9 +88,8 @@ make_path() {
     local dir="$1" bin="$1/path"
 
     mkdir -p "${bin}"
-    for tool in /usr/bin/* /bin/* /usr/sbin/* /sbin/*; do
-        [ -x "${tool}" ] && [ ! -e "${bin}/$(basename "${tool}")" ] && ln -s "${tool}" "${bin}/" 2>/dev/null
-    done
+    # One ln for all of them: a name already linked is reported and skipped.
+    ln -s /usr/bin/* /bin/* /usr/sbin/* /sbin/* "${bin}/" 2>/dev/null
     rm -f "${bin}/curl" "${bin}/wget" "${bin}/rpm" "${bin}/dpkg-query" "${bin}/dpkg"
 
     cat > "${bin}/rpm" <<EOF
@@ -158,6 +165,60 @@ EOF
 
 }
 
+# As run_case, on macOS. $2 is the install's effect (loading, restarted, unloaded or broken).
+run_macos_case() {
+
+    local name="$1" effect="$2"
+    local dir="${WORK}/${name}"
+
+    mkdir -p "${dir}/etc" "${dir}/logs" "${dir}/bin" "${dir}/var/upgrade" "${dir}/var/incoming" "${dir}/var/run"
+    printf '%s' "${LEGACY_CONF}" > "${dir}/etc/ossec.conf"
+    : > "${dir}/var/upgrade/wazuh-agent-5.0.0-1.arm64.pkg"
+    printf '%s' "${CONNECTED_STATE}" > "${dir}/var/run/wazuh-agentd.state"
+    printf '#!/bin/sh\n[ "$1" = "status" ] && echo "wazuh-agentd is running..."\nexit 0\n' > "${dir}/bin/wazuh-control"
+    sed "s|\"/Library/Ossec\"|\"${dir}\"|" "${TARGET}" > "${dir}/pkg_installer.sh"
+
+    start_agentd "${dir}"
+    make_path "${dir}"
+    rm -f "${dir}/path/uname" "${dir}/path/installer" "${dir}/path/launchctl"
+    printf '#!/bin/sh\necho Darwin\n' > "${dir}/path/uname"
+
+    cat > "${dir}/path/installer" <<EOF
+#!/bin/bash
+for f in "${dir}"/var/run/wazuh-agentd-*.pid; do
+    p="\${f##*/wazuh-agentd-}"; p="\${p%.pid}"
+    kill "\${p}" 2>/dev/null
+    rm -f "\${f}"
+done
+case "${effect}" in loading|restarted) : > "${dir}/job-loaded" ;; esac
+if [ "${effect}" = "restarted" ]; then
+    bash -c 'exec -a "\$0" sleep 300' "${dir}/bin/wazuh-agentd" > /dev/null 2>&1 &
+    echo "\$!" >> "${dir}/agentd.pids"
+    : > "${dir}/var/run/wazuh-agentd-\$!.pid"
+fi
+exit 0
+EOF
+
+    # Answers as launchd does: a loaded job can't be bootstrapped again.
+    cat > "${dir}/path/launchctl" <<EOF
+#!/bin/bash
+[ "\$1" = "print" ] || echo "\$*" >> "${dir}/launchctl.calls"
+case "\$1" in
+    print|kickstart) [ -f "${dir}/job-loaded" ] || exit 113 ;;
+    bootstrap)
+        [ "${effect}" = "broken" ] && exit 78
+        [ -f "${dir}/job-loaded" ] && { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }
+        : > "${dir}/job-loaded"
+        ;;
+esac
+exit 0
+EOF
+    chmod +x "${dir}/bin/wazuh-control" "${dir}/path/uname" "${dir}/path/installer" "${dir}/path/launchctl"
+
+    (cd "${dir}" && env -i PATH="${dir}/path" HOME="${dir}" INSTALLDIR="${dir}" bash ./pkg_installer.sh > /dev/null 2>&1)
+
+}
+
 log_count() {
 
     grep -c -E -- "$2" "${WORK}/$1/logs/upgrade.log"
@@ -191,6 +252,28 @@ run_case not_rpm noop missing
 check "nothing is installed over an agent not installed from the RPM" "" "$(calls not_rpm rpm.calls)"
 check "the missing RPM is logged" "1" "$(log_count not_rpm "the wazuh-agent RPM is not installed")"
 check "the upgrade result is 2" "2" "$(cat "${WORK}/not_rpm/var/upgrade/upgrade_result" 2>/dev/null)"
+
+# macOS: the package loaded the launchd job, but its wazuh-agentd is not up when the script checks.
+run_macos_case macos_loading loading
+check "a loaded launchd job is kickstarted, not bootstrapped again" \
+    "kickstart system/com.wazuh.agent" "$(calls macos_loading launchctl.calls)"
+check "no bootstrap failure is logged" "0" "$(log_count macos_loading "Bootstrap failed")"
+check "what launchctl returned is logged" "1" "$(log_count macos_loading "launchctl returned 0\.")"
+check "the macOS upgrade finishes" "1" "$(log_count macos_loading "Upgrade finished successfully")"
+
+# macOS: the package left the launchd job unloaded.
+run_macos_case macos_unloaded unloaded
+check "an unloaded launchd job is bootstrapped" \
+    "bootstrap system /Library/LaunchDaemons/com.wazuh.agent.plist" "$(calls macos_unloaded launchctl.calls)"
+
+# macOS: launchctl fails, and the log says so.
+run_macos_case macos_broken broken
+check "a launchctl failure is logged with its status" "1" "$(log_count macos_broken "launchctl returned 78\.")"
+
+# macOS: the package already restarted the daemon.
+run_macos_case macos_restarted restarted
+check "a daemon the macOS package restarted is not restarted again" "" "$(calls macos_restarted launchctl.calls)"
+check "the macOS package restart is logged" "1" "$(log_count macos_restarted "restarted by the package installer")"
 
 echo
 echo "${checks} checks, ${failures} failed"
