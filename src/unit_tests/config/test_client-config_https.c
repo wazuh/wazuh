@@ -2168,6 +2168,40 @@ static void test_report_invalid_tag_is_rejected(void **state) {
     cleanup(&xml, nodes, &cfg);
 }
 
+static void test_report_plain_value_is_ignored_with_a_warning(void **state) {
+    OS_XML xml = {0};
+    xml_node **nodes;
+    agent cfg;
+
+    const char *xml_str =
+        "<manager><endpoint>10.0.0.1:1517</endpoint></manager>"
+        "<stats_report>yes</stats_report>";
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Ignoring the value of <stats_report>: set it with <enabled> and <interval>.");
+
+    assert_int_equal(parse_agent(xml_str, &xml, &nodes, &cfg), 0);
+    assert_int_equal(cfg.stats_report.enabled, 0);
+
+    cleanup(&xml, nodes, &cfg);
+}
+
+static void test_report_blank_block_is_accepted(void **state) {
+    OS_XML xml = {0};
+    xml_node **nodes;
+    agent cfg;
+
+    const char *xml_str =
+        "<manager><endpoint>10.0.0.1:1517</endpoint></manager>"
+        "<stats_report>\n  <!-- <enabled>yes</enabled> -->\n</stats_report>"
+        "<config_report> </config_report>";
+
+    assert_int_equal(parse_agent(xml_str, &xml, &nodes, &cfg), 0);
+    assert_int_equal(cfg.stats_report.enabled, 0);
+
+    cleanup(&xml, nodes, &cfg);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_ssl_full_verification_mode),
@@ -2265,6 +2299,8 @@ int main(void) {
         cmocka_unit_test(test_report_enabled_rejects_a_non_boolean),
         cmocka_unit_test(test_report_interval_beyond_a_day_is_rejected),
         cmocka_unit_test(test_report_invalid_tag_is_rejected),
+        cmocka_unit_test(test_report_plain_value_is_ignored_with_a_warning),
+        cmocka_unit_test(test_report_blank_block_is_accepted),
         cmocka_unit_test(test_time_reconnect_is_deprecated),
         cmocka_unit_test(test_max_retries_is_deprecated),
         cmocka_unit_test(test_retry_interval_is_deprecated),
