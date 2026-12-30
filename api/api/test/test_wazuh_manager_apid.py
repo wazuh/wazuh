@@ -26,6 +26,9 @@ import pytest
 APID_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), '..', '..', 'scripts', 'wazuh_manager_apid.py')
 )
+MANAGER_UNIT_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), '..', '..', '..', 'src', 'init', 'templates', 'wazuh-manager.service')
+)
 
 
 def _load_apid():
@@ -809,6 +812,16 @@ def test_reserve_port_returns_a_warning_when_the_file_cannot_be_read(apid, reser
 
     assert level == logging.WARNING
     assert 'No such file or directory' in message
+
+
+def test_manager_unit_opens_the_directory_of_the_reserved_ports_file(apid):
+    """SELinux denies systemd the bind mount of the file itself, and the unit fails."""
+    with open(MANAGER_UNIT_PATH) as unit:
+        writable = [path for line in unit if line.startswith('ReadWritePaths=')
+                    for path in line.partition('=')[2].split()]
+
+    # '-' skips a missing path, which would fail the unit too.
+    assert [path for path in writable if '/proc/' in path] == [f'-{os.path.dirname(apid.RESERVED_PORTS_FILE)}']
 
 
 def test_drop_privileges_clears_supplementary_groups_before_switching_ids(apid):

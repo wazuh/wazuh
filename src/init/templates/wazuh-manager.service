@@ -23,11 +23,10 @@ ProtectSystem=full
 # first; ca/, export/ and certs/ under the second). It reads the indexer's /etc/wazuh-indexer/export,
 # which stays read-only here. '-' skips a missing path.
 ReadWritePaths=WAZUH_HOME_TMP -/etc/wazuh-manager
-# The one kernel tunable left writable under ProtectKernelTunables below: wazuh-manager-apid, while still
-# root, adds the Server API port to it so that no outbound connection is given that port as its local
-# port (the default, 55000, is inside the ephemeral range). Only root can write it, so only the root
-# phase can; the daemons hold no capability. Everything else under /proc/sys and /sys stays read-only.
-ReadWritePaths=-/proc/sys/net/ipv4/ip_local_reserved_ports
+# wazuh-manager-apid, while still root, reserves its port in ip_local_reserved_ports. The directory, not
+# the file: SELinux denies systemd the bind mount of a file of /proc/sys (226/NAMESPACE). The daemons
+# do not run as root and cannot write there.
+ReadWritePaths=-/proc/sys/net/ipv4
 PrivateTmp=yes
 # Hides /home, /root and /run/user: an installation under /home cannot run under this unit.
 ProtectHome=yes

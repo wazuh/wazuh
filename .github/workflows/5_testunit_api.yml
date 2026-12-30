@@ -8,6 +8,8 @@ on:
       - 'api/**'
       # The API imports the framework
       - 'framework/**'
+      # test_wazuh_manager_apid.py reads its ReadWritePaths
+      - 'src/init/templates/wazuh-manager.service'
       # The job builds wazuh-manager-conf, and test_spec_manager_configuration.py reads its schema
       - 'src/shared_modules/manager_config/**'
       # ...with the two headers outside the module that the library and the CLI compile
