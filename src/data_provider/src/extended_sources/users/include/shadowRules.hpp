@@ -55,7 +55,8 @@ namespace ShadowRules
         const std::string_view id = password.substr(marker + 1);
         const std::size_t end = id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
 
-        return end == std::string_view::npos || id[end] != '$' ? std::string_view {} : id.substr(0, end);
+        return end == std::string_view::npos || id[end] != '$' ? std::string_view {} :
+               id.substr(0, end);
     }
 
     /// An expiration day as epoch seconds.
