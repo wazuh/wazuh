@@ -150,6 +150,10 @@ def build_and_up(interval: int = 10, build: bool = True):
 
     os.chdir(current_path)
 
+    if up_process.returncode != 0:
+        with open(docker_log_path) as f_docker:
+            pytest.fail(f'docker compose up failed after {max_retries} attempts:\n{f_docker.read()}')
+
 
 def down_env():
     """Stop and remove all Docker containers."""

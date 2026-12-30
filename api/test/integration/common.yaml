@@ -4,12 +4,13 @@ name: Common test information
 description: File with information such as global variables or repeteable stages to use with integration tests
 
 # Common variables
-# port: 55000 -> Master, 55001 -> Worker1, 55002 -> Worker2, 55010 -> HAProxy LB
+# port: 25000 -> Master, 25001 -> Worker1, 25002 -> Worker2, 25010 -> HAProxy LB
+# Host ports are kept out of the ephemeral range (32768-60999), where an outgoing connection could hold them
 variables:
   protocol: https
   host: localhost
-  balanced_port: 55010
-  master_port: 55000
+  balanced_port: 25010
+  master_port: 25000
   user: testing
   user_auth_context: wazuh-internal-client
   pass: wazuh
