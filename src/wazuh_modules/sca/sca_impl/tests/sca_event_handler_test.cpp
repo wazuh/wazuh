@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <sca_event_handler.hpp>
+#include <sca_sync_manager.hpp>
 
 #include "mocks/sca_event_handler_mock.hpp"
 #include "logging_helper.hpp"
@@ -978,6 +979,17 @@ TEST_F(SCAEventHandlerTest, NormalizeCheck_MitreDropsInvalidSubfields)
     EXPECT_FALSE(check["mitre"].contains("tactic"));
     ASSERT_TRUE(check["mitre"].contains("technique"));
     EXPECT_EQ(check["mitre"]["technique"]["id"], nlohmann::json::array({"T1548"}));
+}
+
+TEST_F(SCAEventHandlerTest, NormalizeCheck_DropsEmptyMetadata)
+{
+    nlohmann::json check = {{"name", "Check"}, {"description", ""}, {"rationale", ""}, {"remediation", ""},
+        {"refs", ""}, {"compliance", ""}, {"mitre", ""}
+    };
+
+    handler->NormalizeCheck(check);
+
+    EXPECT_EQ(check, nlohmann::json({{"name", "Check"}}));
 }
 
 TEST_F(SCAEventHandlerTest, NormalizeCheck_TitleToName)
@@ -3016,6 +3028,62 @@ TEST_F(SCAEventHandlerTest, ReportCheckResult_PassedToFailedEventCarriesTheFaili
     EXPECT_EQ(statelessMessage["data"]["check"]["previous"]["result"], "Passed");
     EXPECT_FALSE(statelessMessage["data"]["check"]["previous"].contains("reason"));
     EXPECT_EQ(statelessMessage["data"]["event"]["changed_fields"], nlohmann::json::array({"check.result"}));
+}
+
+// Under a sync limit, a check is promoted to the place of each rejected one and sent, so its sync flag has to be
+// stored too: the table checksum counts only the checks with it.
+// A promoted check that is rejected too is discarded like the others.
+TEST_F(SCAEventHandlerTest, DiscardRejectedChecks_StoresTheSyncFlagOfThePromotedChecks)
+{
+    auto& validatorFactory = SchemaValidator::SchemaValidatorFactory::getInstance();
+
+    if (!validatorFactory.isInitialized())
+    {
+        validatorFactory.initialize();
+    }
+
+    ASSERT_TRUE(validatorFactory.getValidator("wazuh-states-sca"));
+
+    const auto database = std::make_shared<DBSync>(
+                              HostType::AGENT, DbEngineType::SQLITE3, ":memory:",
+                              "CREATE TABLE sca_policy (id TEXT PRIMARY KEY, name TEXT, file TEXT, description TEXT, refs TEXT);"
+                              "CREATE TABLE sca_check (checksum TEXT NOT NULL, id TEXT PRIMARY KEY, policy_id TEXT, name TEXT, "
+                              "description TEXT, rationale TEXT, remediation TEXT, refs TEXT, result TEXT DEFAULT 'Not run', "
+                              "reason TEXT, condition TEXT, compliance TEXT, mitre TEXT, rules TEXT, "
+                              "regex_type TEXT DEFAULT 'pcre2', version INTEGER NOT NULL DEFAULT 1, sync INTEGER NOT NULL DEFAULT 0);");
+    const auto insert = [&database](const std::string & table, const nlohmann::json & row)
+    {
+        database->syncRow(SyncRowQuery::builder().table(table).data(row).build().query(), [](ReturnTypeCallback, const nlohmann::json&) {});
+    };
+
+    insert("sca_policy", {{"id", "policy1"}, {"name", "Policy"}});
+
+    for (const auto* id :
+            {"valid", "rejected1", "rejected2", "spare1", "spare2", "spare3"
+            })
+    {
+        insert("sca_check", {{"id", id}, {"policy_id", "policy1"}, {"name", "Check"}, {"checksum", id}, {"result", "passed"},
+            {"condition", "all"}, {"compliance", std::string(id) == "spare1" ? R"({"pci_dss":{"not":"a list"}})" : ""}
+        });
+    }
+
+    const auto syncManager = std::make_shared<SCASyncManager>(database);
+    syncManager->updateSyncLimit(3);
+    syncManager->initialize();
+    ASSERT_EQ(database->getConcatenatedChecksums("sca_check", "WHERE sync = 1"), "rejected1rejected2valid");
+
+    std::vector<std::string> sent;
+    const SCAEventHandler realHandler(database, nullptr, [&sent](const std::string&, Operation_t, const std::string&, const std::string & data, uint64_t)
+    {
+        sent.push_back(nlohmann::json::parse(data)["check"]["id"]);
+        return 0;
+    }, syncManager);
+
+    realHandler.DiscardRejectedChecks({{{"id", "rejected1"}, {"policy_id", "policy1"}}, {{"id", "rejected2"}, {"policy_id", "policy1"}}});
+
+    EXPECT_EQ(sent, (std::vector<std::string> {"spare2", "spare3"}));
+    EXPECT_EQ(database->getConcatenatedChecksums("sca_check", "WHERE sync = 1"), "spare2spare3valid");
+    EXPECT_EQ(database->getConcatenatedChecksums("sca_check", "WHERE id LIKE 'rejected%' OR id = 'spare1'"), "");
 }
 
 int main(int argc, char** argv)

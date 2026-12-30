@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 /// @brief Compares two strings based on their length and then alphabetical order.
 struct StringLengthGreater
@@ -27,6 +28,11 @@ using PolicyVariables = std::map<std::string, std::string, StringLengthGreater>;
 /// @brief Function type for YAML to JSON conversion.
 using YamlToJsonFunc = std::function<nlohmann::json(const std::string&)>;
 
+class IRuleEvaluator;
+
+/// Errors of the rules that could not be parsed, by policy file, as of the last time each file was loaded.
+using RuleErrorsByFile = std::unordered_map<std::string, std::unordered_set<std::string>>;
+
 /// @brief Parses and processes SCA policy files defined in YAML format.
 ///
 /// This class is responsible for reading an SCA policy YAML file,
@@ -41,7 +47,9 @@ class PolicyParser
         /// @param commandsTimeout Timeout for command execution.
         /// @param commandsEnabled Flag indicating whether commands are enabled.
         /// @param yamlToJsonFunc Function to convert YAML files to JSON strings.
-        explicit PolicyParser(const std::filesystem::path& filename, const int commandsTimeout, const bool commandsEnabled, YamlToJsonFunc yamlToJsonFunc);
+        /// @param knownRuleErrors Rule errors already logged by an earlier load of this file.
+        explicit PolicyParser(const std::filesystem::path& filename, const int commandsTimeout, const bool commandsEnabled, YamlToJsonFunc yamlToJsonFunc,
+                              std::unordered_set<std::string> knownRuleErrors = {});
 
         /// @brief Parses the loaded policy file and extracts a SCAPolicy object.
         ///
@@ -58,7 +66,23 @@ class PolicyParser
             return m_skippedAsDuplicate;
         }
 
+        /// @brief Errors of the rules that ParsePolicy() could not parse, the already known ones included.
+        const std::unordered_set<std::string>& RuleErrors() const
+        {
+            return m_ruleErrors;
+        }
+
     private:
+        /// @brief Builds the evaluator of a rule. A rule that cannot be evaluated is logged as an error, or as a
+        /// debug message if it is one of the known errors.
+        std::unique_ptr<IRuleEvaluator> BuildRule(const nlohmann::json& rule, std::string& ruleText, const std::string& owner);
+
+        /// @brief Rule errors already logged by an earlier load of this file.
+        std::unordered_set<std::string> m_knownRuleErrors;
+
+        /// @brief Rule errors found by this load.
+        std::unordered_set<std::string> m_ruleErrors;
+
         /// @brief Replaces variables in the JSON document with their values.
         /// @param jsonNode The JSON object to process.
         void ReplaceVariablesInJson(nlohmann::json& jsonNode);

@@ -1,5 +1,6 @@
 #include <sca_policy_loader.hpp>
 
+#include <sca_check_normalizer.hpp>
 #include <sca_checksum.hpp>
 #include <sca_policy.hpp>
 #include <sca_policy_parser.hpp>
@@ -42,7 +43,8 @@ SCAPolicyLoader::SCAPolicyLoader(const std::vector<sca::PolicyData>& policies,
 }
 
 std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int commandsTimeout,
-                                                                       const bool remoteEnabled, const CreateEventsFunc& createEvents, const YamlToJsonFunc& yamlToJsonFunc) const
+                                                                       const bool remoteEnabled, const CreateEventsFunc& createEvents, const YamlToJsonFunc& yamlToJsonFunc,
+                                                                       RuleErrorsByFile* ruleErrors) const
 {
     std::vector<std::unique_ptr<ISCAPolicy>> policies;
     nlohmann::json policiesAndChecks;
@@ -57,9 +59,18 @@ std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int
             {
                 LoggingHelper::getInstance().log(LOG_DEBUG, "Loading policy from " + pol.path);
 
-                PolicyParser parser(pol.path, commandsTimeout, remoteEnabled || !pol.isRemote, yamlToJsonFunc);
+                PolicyParser parser(pol.path, commandsTimeout, remoteEnabled || !pol.isRemote, yamlToJsonFunc,
+                                    ruleErrors ? (*ruleErrors)[pol.path] : std::unordered_set<std::string> {});
 
-                if (auto policy = parser.ParsePolicy(policiesAndChecks); policy)
+                auto policy = parser.ParsePolicy(policiesAndChecks);
+
+                // A file skipped as a duplicate had no rule parsed: its errors are the ones of the first load.
+                if (ruleErrors && !parser.SkippedAsDuplicate())
+                {
+                    (*ruleErrors)[pol.path] = parser.RuleErrors();
+                }
+
+                if (policy)
                 {
                     policies.emplace_back(std::move(policy));
                 }
@@ -342,6 +353,23 @@ nlohmann::json SCAPolicyLoader::NormalizeData(nlohmann::json data) const
 
 nlohmann::json SCAPolicyLoader::NormalizeDataWithChecksum(nlohmann::json data, const std::string& tableName) const
 {
+    if (tableName == SCA_CHECK_TABLE_NAME)
+    {
+        // A key left without a value in the policy file ("mitre:") is read as an empty string, and counts as absent.
+        for (auto& entry : data)
+        {
+            for (const auto* key :
+                    {"description", "rationale", "remediation", "references", "compliance", "mitre"
+                    })
+            {
+                if (entry.contains(key) && (entry[key].is_null() || entry[key] == ""))
+                {
+                    entry.erase(key);
+                }
+            }
+        }
+    }
+
     data = NormalizeData(data);
 
     // If this is check data, calculate and add checksums
@@ -349,6 +377,17 @@ nlohmann::json SCAPolicyLoader::NormalizeDataWithChecksum(nlohmann::json data, c
     {
         for (auto& entry : data)
         {
+            // DBSync keeps the stored value of a column the row does not carry, so metadata removed from the
+            // policy file is sent empty. Empty and not null: DBSync reads both back as an empty string, and
+            // would report a null as a change on every scan.
+            for (const auto* column : sca::OPTIONAL_CHECK_COLUMNS)
+            {
+                if (!entry.contains(column))
+                {
+                    entry[column] = "";
+                }
+            }
+
             try
             {
                 const auto checksum = sca::calculateChecksum(entry);

@@ -71,6 +71,9 @@
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
 | [#42511](https://github.com/wazuh/wazuh/issues/42511) | Fixed FIM skipping new files for a whole scan cycle when the file database was full at `file_limit` and the same scan freed room by removing stale entries, such as deleted files or a directory dropped from the configuration. |
 | [#42513](https://github.com/wazuh/wazuh/issues/42513) | Fixed agents never applying group files over 64 MiB in total: the limit is now 1 GiB, set by `agent.https_config_max_download_bytes`, and the agent logs a warning when it is exceeded. |
+| [#42604](https://github.com/wazuh/wazuh/issues/42604) | Fixed the SCA integrity recovery dropping a check with a `mitre` key that is not an object and repeating the full resend at every `integrity_interval`. |
+| [#42604](https://github.com/wazuh/wazuh/issues/42604) | Fixed SCA keeping the metadata of a check, such as `compliance` or `mitre`, after it was removed from the policy file. |
+| [#42604](https://github.com/wazuh/wazuh/issues/42604) | Fixed SCA logging the same rule parse errors at every scan. They are now logged as errors only when they are new. |
 | [#42522](https://github.com/wazuh/wazuh/issues/42522) | Fixed SCA stopping for good when none of its policy files loads at a scan. |
 | [#42937](https://github.com/wazuh/wazuh/issues/42937) | Fixed macOS unified log collection stopping until the agent restarted when the `log` process reported an error and stopped twice in a row. It is now started again every 10 minutes. |
 | [#42945](https://github.com/wazuh/wazuh/issues/42945) | Fixed Logcollector on Windows replacing the non-ASCII characters of the events read with the `eventlog` format with `?` or `�`. The events are now sent in UTF-8, as they were logged. |

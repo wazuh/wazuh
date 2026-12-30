@@ -4,6 +4,7 @@
 
 #include <idbsync.hpp>
 #include <ifilesystem_wrapper.hpp>
+#include <sca_policy_parser.hpp>
 #include <sca_utils.hpp>
 
 #include <filesystem>
@@ -51,10 +52,13 @@ class SCAPolicyLoader
         ///   - modifiedPoliciesMap: maps policy ID to the JSON data of the created, modified or deleted policy
         ///   - modifiedChecksMap: maps check ID to the JSON data of the created, modified or deleted check
         /// @param yamlToJsonFunc Function to convert YAML files to JSON strings
+        /// @param ruleErrors Rule errors of the previous load, which are not logged as errors again. Updated with
+        /// the ones of this load. If null, every rule error is logged as an error.
         std::vector<std::unique_ptr<ISCAPolicy>> LoadPolicies( const int commandsTimeout,
                                                                const bool remoteEnabled,
                                                                const CreateEventsFunc& createEvents,
-                                                               const YamlToJsonFunc& yamlToJsonFunc) const;
+                                                               const YamlToJsonFunc& yamlToJsonFunc,
+                                                               RuleErrorsByFile* ruleErrors = nullptr) const;
 
         /// @brief Saves SCA Policies into the database
         /// @param data All SCA policies and its checks

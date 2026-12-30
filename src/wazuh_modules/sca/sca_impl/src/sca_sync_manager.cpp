@@ -333,6 +333,13 @@ SCASyncManager::DeleteResult SCASyncManager::handleDelete(const nlohmann::json& 
         return result;
     }
 
+    // Applied after the check is gone, its pending update would try to insert an incomplete row.
+    m_pendingUpdates.erase(std::remove_if(m_pendingUpdates.begin(), m_pendingUpdates.end(),
+                                          [&checkId](const PendingUpdate & update)
+    {
+        return update.checkId == checkId;
+    }), m_pendingUpdates.end());
+
     if (m_totalCount > 0)
     {
         --m_totalCount;

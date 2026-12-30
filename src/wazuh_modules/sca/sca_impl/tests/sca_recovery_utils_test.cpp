@@ -546,3 +546,30 @@ TEST_F(SCARecoveryUtilsTest, BuildStatefulMessageCapsAnOversizedReason)
     EXPECT_EQ(reason.size(), 1024U);
     EXPECT_EQ(reason.substr(reason.size() - 12), "\n[truncated]");
 }
+
+// A mitre key that is not an object is dropped, as in the delta events: the index schema rejects the whole
+// check otherwise.
+TEST_F(SCARecoveryUtilsTest, NormalizeCheckDropsNonObjectMitreKeys)
+{
+    nlohmann::json check = {{"mitre", R"({"tactic":["TA0005"],"technique":{"id":["T1548"],"name":"not a list"}})"}};
+    sca::recovery::normalizeCheckForStateful(check);
+
+    ASSERT_TRUE(check.contains("mitre"));
+    EXPECT_EQ(check["mitre"], nlohmann::json::parse(R"({"technique":{"id":["T1548"]}})"));
+
+    check = {{"mitre", R"({"tactic":["TA0005"]})"}};
+    sca::recovery::normalizeCheckForStateful(check);
+
+    EXPECT_FALSE(check.contains("mitre"));
+}
+
+// Metadata that the policy file does not have is stored empty, and is left out of the message.
+TEST_F(SCARecoveryUtilsTest, NormalizeCheckDropsEmptyMetadata)
+{
+    nlohmann::json check = {{"id", "1"}, {"description", ""}, {"rationale", ""}, {"remediation", ""}, {"refs", ""},
+        {"compliance", ""}, {"mitre", ""}
+    };
+    sca::recovery::normalizeCheckForStateful(check);
+
+    EXPECT_EQ(check, nlohmann::json({{"id", "1"}}));
+}

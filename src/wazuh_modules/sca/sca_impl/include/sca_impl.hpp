@@ -20,6 +20,8 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 /// @brief Type alias for YAML to JSON conversion function
@@ -439,6 +441,9 @@ class SecurityConfigurationAssessment
 
         /// @brief YAML to JSON conversion function
         YamlToJsonFunc m_yamlToJsonFunc;
+
+        /// @brief Rule errors logged at the last scan, by policy file, so that the next one does not repeat them.
+        std::unordered_map<std::string, std::unordered_set<std::string>> m_loggedRuleErrors;
 
         /// @brief Flag indicating module should exit after DataClean (all policies removed)
         std::atomic<bool> m_exitAfterDataClean {false};

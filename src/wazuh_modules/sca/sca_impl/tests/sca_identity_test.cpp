@@ -20,10 +20,12 @@
 #include "logging_helper.hpp"
 #include <metadata_provider.h>
 #include <mock_agent_sync_protocol.hpp>
+#include <dbsync.hpp>
 #include <mock_dbsync.hpp>
 #include <mock_filesystem_wrapper.hpp>
 #include <sca_impl.hpp>
 #include <sca_sca_mock.hpp>
+#include "schemaValidator.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -897,4 +899,78 @@ TEST_F(SCAIdentityTest, IntegrityCheckInterruptedByStopIsNotStamped)
     EXPECT_NE(m_logOutput.find("a checksum mismatch reported by the manager was not confirmed"), std::string::npos)
             << m_logOutput;
     EXPECT_EQ(stamps, 0);
+}
+
+// A check that the index schema rejects is not in the index, so it must leave the table too: counted in the
+// table checksum, it would fail every integrity check and repeat the recovery forever.
+TEST_F(SCAIdentityTest, RecoveryRemovesTheChecksTheSchemaRejects)
+{
+    auto& validatorFactory = SchemaValidator::SchemaValidatorFactory::getInstance();
+
+    if (!validatorFactory.isInitialized())
+    {
+        validatorFactory.initialize();
+    }
+
+    ASSERT_TRUE(validatorFactory.getValidator("wazuh-states-sca"));
+
+    const auto database = std::make_shared<DBSync>(
+                              HostType::AGENT, DbEngineType::SQLITE3, ":memory:",
+                              "CREATE TABLE sca_policy (id TEXT PRIMARY KEY, name TEXT, file TEXT, description TEXT, refs TEXT);"
+                              "CREATE TABLE sca_check (checksum TEXT NOT NULL, id TEXT PRIMARY KEY, policy_id TEXT, name TEXT, "
+                              "description TEXT, rationale TEXT, remediation TEXT, refs TEXT, result TEXT DEFAULT 'Not run', "
+                              "reason TEXT, condition TEXT, compliance TEXT, mitre TEXT, rules TEXT, "
+                              "regex_type TEXT DEFAULT 'pcre2', version INTEGER NOT NULL DEFAULT 1, sync INTEGER NOT NULL DEFAULT 0);"
+                              "CREATE TABLE sca_metadata (key TEXT PRIMARY KEY, value INTEGER);");
+    const auto insert = [&database](const std::string & table, const nlohmann::json & row)
+    {
+        database->syncRow(SyncRowQuery::builder().table(table).data(row).build().query(), [](ReturnTypeCallback, const nlohmann::json&) {});
+    };
+    const auto insertCheck = [&insert](const std::string & id, const std::string & compliance)
+    {
+        insert("sca_check", {{"id", id}, {"policy_id", "policy1"}, {"name", "Check"}, {"checksum", id}, {"result", "passed"},
+            {"condition", "all"}, {"compliance", compliance}, {"sync", 1}
+        });
+    };
+
+    insert("sca_metadata", {{"key", "last_integrity_check"}, {"value", 1}});
+    insert("sca_policy", {{"id", "policy1"}, {"name", "Policy"}});
+    insertCheck("valid", "");
+    insertCheck("rejected", R"({"pci_dss":{"not":"a list"}})");
+
+    std::vector<std::string> sent;
+
+    const auto sca = std::make_shared<SCAMock>(database, m_mockFileSystem);
+
+    try
+    {
+        sca->initSyncProtocol("sca", ":memory:", std::chrono::seconds(3600));
+    }
+    catch (const std::exception&)
+    {
+        // Only the interval is needed; the protocol is the mock below.
+    }
+
+    sca->setSyncProtocol(m_mockSyncProtocol);
+    sca->setRunInitializedForTest(true);
+    sca->pause();
+
+    IntegrityCheckResult mismatch;
+    mismatch.status = IntegrityCheckStatus::MISMATCH;
+    EXPECT_CALL(*m_mockSyncProtocol, requiresFullSync(::testing::_, ::testing::_)).WillOnce(::testing::Return(mismatch));
+    EXPECT_CALL(*m_mockSyncProtocol, notifyDataClean(::testing::_, Option::SYNC, true))
+    .WillOnce(::testing::Return(SyncModuleResult{true, "", false, false, 0u}));
+    EXPECT_CALL(*m_mockSyncProtocol, synchronizeModule(Mode::DELTA, ::testing::_))
+    .WillOnce(::testing::Return(SyncModuleResult{true, "", false, false, 0u}));
+    EXPECT_CALL(*m_mockSyncProtocol, persistDifference(::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke([&sent](const std::string&, Operation, const std::string&, const std::string & data, uint64_t, bool)
+    {
+        sent.push_back(nlohmann::json::parse(data)["check"]["id"]);
+    }));
+
+    sca->query(R"({"command":"check_integrity"})");
+
+    // What the index holds is what the table checksum covers.
+    EXPECT_EQ(sent, std::vector<std::string> {"valid"}) << m_logOutput;
+    EXPECT_EQ(database->getConcatenatedChecksums("sca_check", "WHERE sync = 1"), "valid") << m_logOutput;
 }

@@ -48,6 +48,11 @@ class SCAEventHandler
         void ReportPoliciesDelta(const std::unordered_map<std::string, nlohmann::json>& modifiedPoliciesMap,
                                  const std::unordered_map<std::string, nlohmann::json>& modifiedChecksMap) const;
 
+        /// @brief Removes from the database the checks of a full snapshot that the index schema rejected, so the
+        /// table checksum covers only what the index holds.
+        /// @param rejectedChecks Rows of the rejected checks.
+        void DiscardRejectedChecks(std::vector<nlohmann::json> rejectedChecks) const;
+
         /// @brief Reports checks demoted by a sync limit reduction.
         /// @param demotedIds Vector of check IDs to delete from the indexer.
         void ReportDemotedChecks(const std::vector<std::string>& demotedIds) const;
