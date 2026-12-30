@@ -10,7 +10,7 @@ from connexion import exceptions
 import jwt
 from content_size_limit_asgi.errors import ContentSizeExceeded
 
-from api.middlewares import LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT
+from api.middlewares import LOGIN_ENDPOINT, LOGIN_METHODS, RUN_AS_LOGIN_ENDPOINT
 from api.api_exception import MaxRequestsException, ExpectFailedException
 from api.controllers.util import json_response, ERROR_CONTENT_TYPE
 
@@ -76,7 +76,7 @@ async def unauthorized_error_handler(request: ConnexionRequest,
         "title": "Unauthorized",
     }
     if request.scope['path'] in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} and \
-        request.method in {'GET', 'POST'}:
+        request.method in LOGIN_METHODS:
         problem["detail"] = "Invalid credentials"
     else:
         problem.update({'detail': exc.detail} \

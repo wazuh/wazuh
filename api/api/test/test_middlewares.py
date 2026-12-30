@@ -375,7 +375,7 @@ async def test_access_log(json_body, q_password, b_password, b_key, c_user,
         )
         if status_code == 403 and \
             endpoint in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} and \
-                method in {'GET', 'POST'}:
+                method in {'GET', 'HEAD', 'POST'}:
             mock_log_warning.assert_called_once_with(
                 f"IP blocked due to exceeded number of logins attempts: {mock_req.client.host}")
 
@@ -501,10 +501,12 @@ async def test_secure_headers_middleware(mock_req):
     (RUN_AS_LOGIN_ENDPOINT, 'POST', True),
     (LOGIN_ENDPOINT, 'GET', True),
     (RUN_AS_LOGIN_ENDPOINT, 'GET', True),
+    (LOGIN_ENDPOINT, 'HEAD', True),
     (LOGIN_ENDPOINT, 'DELETE', False),
     (RUN_AS_LOGIN_ENDPOINT, 'DELETE', False),
     ('/agents', 'POST', False),
     ('/agents', 'GET', False),
+    ('/agents', 'HEAD', False),
     ('/agents', 'DELETE', False),
 ])
 async def test_check_block_ip_middleware(endpoint, method, call_check, mock_req):

@@ -44,6 +44,7 @@ def test_cleanup_detail_field():
 @pytest.mark.parametrize('path, method, token_info', [
     (LOGIN_ENDPOINT, 'GET', True),
     (LOGIN_ENDPOINT, 'POST', False),
+    (LOGIN_ENDPOINT, 'HEAD', False),
     (RUN_AS_LOGIN_ENDPOINT, 'POST', True),
     ('/agents', 'POST', False),
 ])
@@ -57,7 +58,7 @@ async def test_unauthorized_error_handler(path, method, token_info, mock_request
     mock_request.configure_mock(scope={'path': path})
     mock_request.method = method
     if path in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} \
-        and method in {'GET', 'POST'}:
+        and method in {'GET', 'HEAD', 'POST'}:
         problem['detail'] = "Invalid credentials"
     else:
         if token_info:

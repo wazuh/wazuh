@@ -45,6 +45,8 @@ UNKNOWN_USER_STRING = "unknown_user"
 # Run_as login endpoint path
 RUN_AS_LOGIN_ENDPOINT = "/security/user/authenticate/run_as"
 LOGIN_ENDPOINT = '/security/user/authenticate'
+# Starlette also serves HEAD on every GET route, so the GET login accepts it
+LOGIN_METHODS = {'GET', 'HEAD', 'POST'}
 
 # Authentication context hash key
 HASH_AUTH_CONTEXT_KEY = 'hash_auth_context'
@@ -147,7 +149,7 @@ async def access_log(request: ConnexionRequest, response: Response, prev_time: t
                    hash_auth_context=hash_auth_context, headers=headers)
     if response.status_code == 403 and \
         path in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} and \
-            method in {'GET', 'POST'}:
+            method in LOGIN_METHODS:
         logger.warning(f'IP blocked due to exceeded number of logins attempts: {host}')
 
 
@@ -299,7 +301,7 @@ class CheckBlockedIP(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """"Update and check if the client IP is locked."""
         if request.url.path in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} \
-           and request.method in {'GET', 'POST'}:
+           and request.method in LOGIN_METHODS:
             await check_blocked_ip(request)
         return await call_next(request)
 
