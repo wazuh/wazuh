@@ -539,6 +539,7 @@ static int setup_test(void **state) {
     os_strdup("test-agent", agt->enrollment.agent_name);
     memset(&keys, 0, sizeof(keys));
     w_enrollment_clear_outcome_unknown();
+    w_enrollment_refusal_reset();
     g_token_none_warned = false;
     g_token_refused_before = false;
     g_token_pending_cause = 0;

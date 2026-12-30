@@ -175,8 +175,9 @@ void w_enrollment_clear_outcome_unknown(void);
  *        configuration. Each kind is logged as an ERROR when it starts and then once an hour while
  *        it lasts, on its own clock, so two kinds that alternate do not report each other as new;
  *        the attempts in between log at debug level, so the retry ramp does not repeat the same
- *        ERROR every minute. A kind that stays the same for a different reason (one wrong
- *        password replaced by another) is the same refusal.
+ *        ERROR every minute. A kind whose refusal carries the manager's reason is logged at once
+ *        when that reason changes; for the others (one wrong password replaced by another) it is
+ *        the same refusal.
  */
 typedef enum {
     W_ENROLL_REFUSAL_NONE = 0,
@@ -184,14 +185,20 @@ typedef enum {
     W_ENROLL_REFUSAL_PASSWORD,      /* the enrollment password does not match the manager's */
     W_ENROLL_REFUSAL_NO_CREDENTIAL, /* the manager requires a password or token; there is none */
     W_ENROLL_REFUSAL_UNUSABLE_PASSWORD_FILE, /* as above, but a password file is there and unusable */
+    W_ENROLL_REFUSAL_INVALID_REQUEST,   /* any other 400 */
+    W_ENROLL_REFUSAL_FORBIDDEN,         /* a 403 that is neither "disabled" nor a refused token */
+    W_ENROLL_REFUSAL_DUPLICATE,         /* 409: duplicate agent */
+    W_ENROLL_REFUSAL_LOST_REGISTRATION, /* as above, after an attempt whose answer was lost */
+    W_ENROLL_REFUSAL_REENROLL_PENDING,  /* 409, authd 9030, after an attempt whose answer was lost */
     W_ENROLL_REFUSAL_COUNT,         /* not a refusal: the number of kinds */
 } w_enroll_refusal_t;
 
 /**
  * @brief Whether the refusal @p kind seen at @p now is logged as an ERROR: the first of its run,
- *        or an hour after the last one. Records it when it is.
+ *        one with another @p reason, or an hour after the last one. Records it when it is.
+ * @param reason What the manager answered, or NULL for a kind that does not tell reasons apart.
  */
-bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, time_t now);
+bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, const char *reason, time_t now);
 
 /** @brief Ends the current run of refusals of every kind: the next one is logged at once. A stored key
  *         does it. */

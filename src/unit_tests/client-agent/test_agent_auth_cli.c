@@ -424,6 +424,7 @@ static int setup_test(void **state) {
     g_enroll_calls = 0;
     g_enroll_body[0] = '\0';
     w_enrollment_clear_outcome_unknown();
+    w_enrollment_refusal_reset();
     g_fail_anchor_move = false;
     g_chown_calls = 0;
     g_fchown_calls = 0;

@@ -646,25 +646,86 @@ static void test_process_response_400_other_codes_keep_the_generic_line(void **s
 static void test_refusal_is_due_once_an_hour_per_kind(void **state) {
     (void)state;
 
-    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000));
-    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 60));
-    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3599));
-    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3600));
-    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3601));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, NULL, 10000));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, NULL, 10000 + 60));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, NULL, 10000 + 3599));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, NULL, 10000 + 3600));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, NULL, 10000 + 3601));
 
     /* Another kind is news the first time, whatever the time; after that each keeps its own hour,
      * so two kinds that alternate do not report each other as new. */
-    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 10000 + 3602));
-    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3603));
-    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 10000 + 3604));
-    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 10000 + 3602 + 3600));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, NULL, 10000 + 3602));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, NULL, 10000 + 3603));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, NULL, 10000 + 3604));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, NULL, 10000 + 3602 + 3600));
 
     /* A clock set back must not hold the reminder off for the time it went back. */
-    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 500));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, NULL, 500));
 
     w_enrollment_refusal_reset();
-    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 501));
-    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 502));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, NULL, 501));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, NULL, 502));
+
+    /* Another reason is news at once, and starts its own hour. */
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_DUPLICATE, "9008 Duplicate name", 1000));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_DUPLICATE, "9008 Duplicate name", 1010));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_DUPLICATE, "9007 Duplicate IP", 1020));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_DUPLICATE, "9007 Duplicate IP", 1020 + 3599));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_DUPLICATE, "9007 Duplicate IP", 1020 + 3600));
+}
+
+/* The generic 400, 403 and 409: an ERROR for the first refusal and for one with another reason,
+ * debug lines for the repeats, and the count starts again after a stored key. */
+static void test_process_response_repeated_refusal_is_an_error_once(void **state) {
+    (void)state;
+    static const struct {
+        long http_code;
+        const char *code;
+        const char *message;
+        const char *error_line;
+        const char *debug_line;
+        w_enroll_status_t status;
+    } cases[] = {
+        {400, "9017", "Invalid agent name", "Enrollment rejected by the manager: invalid request. Invalid agent name",
+         "Enrollment still rejected by the manager (HTTP 400): Invalid agent name; retrying.",
+         W_ENROLL_ERR_INVALID_REQUEST},
+        {400, "9001", "Invalid request", "Enrollment rejected by the manager: invalid request. Invalid request",
+         "Enrollment still rejected by the manager (HTTP 400): Invalid request; retrying.",
+         W_ENROLL_ERR_INVALID_REQUEST},
+        {403, "9099", "Refused", "Enrollment rejected by the manager (HTTP 403, code 9099): Refused.",
+         "Enrollment still rejected by the manager (HTTP 403): Refused; retrying.", W_ENROLL_ERR_FORBIDDEN},
+        {403, "\"proxy\"", "Refused", "Enrollment rejected by the manager (HTTP 403): Refused.",
+         "Enrollment still rejected by the manager (HTTP 403): Refused; retrying.", W_ENROLL_ERR_FORBIDDEN},
+        {409, "9008", "Duplicate name", "Enrollment rejected by the manager: duplicate agent. Duplicate name",
+         "Enrollment still rejected by the manager (HTTP 409): Duplicate name; retrying.", W_ENROLL_ERR_DUPLICATE},
+        {409, "9007", "Duplicate IP", "Enrollment rejected by the manager: duplicate agent. Duplicate IP",
+         "Enrollment still rejected by the manager (HTTP 409): Duplicate IP; retrying.", W_ENROLL_ERR_DUPLICATE},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        hc_enroll_result_t result = {0};
+
+        set_error_body(&result, cases[i].http_code, cases[i].code, cases[i].message);
+
+        expect_string(__wrap__merror, formatted_msg, cases[i].error_line);
+        assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), cases[i].status);
+
+        expect_string(__wrap__mdebug1, formatted_msg, cases[i].debug_line);
+        assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), cases[i].status);
+    }
+
+    hc_enroll_result_t empty = {0};
+    empty.http_code = 409;
+
+    expect_string(__wrap__merror, formatted_msg, "Enrollment rejected by the manager: duplicate agent.");
+    assert_int_equal(w_enrollment_process_response(&empty, NULL, NULL), W_ENROLL_ERR_DUPLICATE);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Enrollment still rejected by the manager (HTTP 409); retrying.");
+    assert_int_equal(w_enrollment_process_response(&empty, NULL, NULL), W_ENROLL_ERR_DUPLICATE);
+
+    w_enrollment_refusal_reset();
+    expect_string(__wrap__merror, formatted_msg, "Enrollment rejected by the manager: duplicate agent.");
+    assert_int_equal(w_enrollment_process_response(&empty, NULL, NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 /* Only the 401s that refuse the token itself stop the loop; no other class does. */
@@ -1251,6 +1312,40 @@ static void test_lost_answer_then_duplicate_name_for_a_token_names_the_cause(voi
     }
 }
 
+/* The advice for a lost answer is logged once too, and a generic refusal logged just before with the
+ * same reason does not hold it off. */
+static void test_repeated_duplicate_after_a_lost_answer_is_an_error_once(void **state) {
+    (void)state;
+    static const struct {
+        const char *kid;
+        const char *name;
+        const char *code;
+        const char *error_line;
+    } cases[] = {
+        {TEST_TOKEN_KID, NULL, "9008", LOST_REGISTRATION_MSG},
+        {NULL, "test-agent", "9007", LOST_KEYLESS_REGISTRATION_MSG},
+        {"001", NULL, "9030", ROTATION_PENDING_MSG},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        hc_enroll_result_t result = {0};
+
+        set_error_body(&result, 409, cases[i].code, "Refused");
+
+        expect_string(__wrap__merror, formatted_msg, "Enrollment rejected by the manager: duplicate agent. Refused");
+        assert_int_equal(w_enrollment_process_response(&result, cases[i].kid, cases[i].name), W_ENROLL_ERR_DUPLICATE);
+
+        note_timed_out_attempt(cases[i].kid, cases[i].name);
+
+        expect_string(__wrap__merror, formatted_msg, cases[i].error_line);
+        assert_int_equal(w_enrollment_process_response(&result, cases[i].kid, cases[i].name), W_ENROLL_ERR_DUPLICATE);
+
+        expect_string(__wrap__mdebug1, formatted_msg,
+                      "Enrollment still rejected by the manager (HTTP 409): Refused; retrying.");
+        assert_int_equal(w_enrollment_process_response(&result, cases[i].kid, cases[i].name), W_ENROLL_ERR_DUPLICATE);
+    }
+}
+
 /* The security-relevant half: without an ambiguous predecessor, or without a kid or a name to tie
  * it to, a duplicate is reported as before. */
 static void test_duplicate_name_without_a_lost_answer_stays_generic(void **state) {
@@ -1263,6 +1358,7 @@ static void test_duplicate_name_without_a_lost_answer_stays_generic(void **state
     assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
 
     note_timed_out_attempt(NULL, NULL);
+    w_enrollment_refusal_reset(); /* The same refusal again: without this it is a debug line. */
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment rejected by the manager: duplicate agent. Duplicate name");
     assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_DUPLICATE);
@@ -1588,6 +1684,7 @@ static void test_a_keyless_lost_answer_does_not_explain_a_keyed_refusal(void **s
                      W_ENROLL_ERR_DUPLICATE);
 
     note_timed_out_attempt(TEST_TOKEN_KID, "test-agent");
+    w_enrollment_refusal_reset(); /* The same refusal again: without this it is a debug line. */
     expect_string(__wrap__merror, formatted_msg, GENERIC_DUPLICATE_MSG);
     assert_int_equal(w_enrollment_process_response(&duplicate, NULL, TEST_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
 }
@@ -2314,6 +2411,10 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_process_response_400_unknown_group_names_the_configured_groups, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_400_other_codes_keep_the_generic_line, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_refusal_is_due_once_an_hour_per_kind, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_process_response_repeated_refusal_is_an_error_once, setup_test,
+                                        teardown_test),
+        cmocka_unit_test_setup_teardown(test_repeated_duplicate_after_a_lost_answer_is_an_error_once, setup_test,
+                                        teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_no_other_401_class_is_fatal, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_401_other_classes_are_retryable, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_401_token_expired_or_revoked_is_fatal, setup_test, teardown_test),
