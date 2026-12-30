@@ -1,5 +1,8 @@
 #include <stdio.h>
 #include "sym_load.h"
+#ifdef WAZUH_STATIC_LIBS
+#include <string.h>
+#endif
 
 #ifndef WIN32
 #ifdef RTLD_NOLOAD
@@ -44,6 +47,14 @@ void* so_get_module_handle(const char *so){
 
     return handle;
 #else
+#ifdef WAZUH_STATIC_LIBS
+    const size_t len = strlen(so);
+    for (const so_symbol_t *symbol = so_symbols; symbol && symbol->name; ++symbol) {
+        if (!strncmp(symbol->name, so, len) && symbol->name[len] == '_') {
+            return (void *)so_symbols;
+        }
+    }
+#endif
     char file_name[4096] = { 0 };
 #if defined(__MACH__)
     snprintf(file_name, 4096-1, "lib%s.dylib", so);
@@ -72,6 +83,16 @@ void* so_check_module_loaded(const char *so){
 
 void* so_get_function_sym(void *handle, const char *function_name){
 #ifndef WIN32
+#ifdef WAZUH_STATIC_LIBS
+    if (handle && handle == (void *)so_symbols) {
+        for (const so_symbol_t *symbol = so_symbols; symbol->name; ++symbol) {
+            if (!strcmp(symbol->name, function_name)) {
+                return symbol->address;
+            }
+        }
+        return NULL;
+    }
+#endif
     return dlsym(handle, function_name);
 #else
     return (void *)(intptr_t)GetProcAddress((HINSTANCE)handle, function_name);
@@ -81,6 +102,11 @@ void* so_get_function_sym(void *handle, const char *function_name){
 
 int so_free_library(void *handle){
 #ifndef WIN32
+#ifdef WAZUH_STATIC_LIBS
+    if (handle == (void *)so_symbols) {
+        return 0;
+    }
+#endif
     return dlclose(handle);
 #else
     return FreeLibrary((HINSTANCE)handle);

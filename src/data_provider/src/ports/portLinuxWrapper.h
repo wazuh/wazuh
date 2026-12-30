@@ -14,7 +14,11 @@
 #include <netinet/tcp.h>
 #include "iportWrapper.h"
 #include "sharedDefs.h"
-#include "bits/stdc++.h"
+#include <climits>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
 
 constexpr int IPV6_ADDRESS_HEX_SIZE { 32 };
 

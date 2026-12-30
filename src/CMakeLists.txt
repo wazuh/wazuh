@@ -94,6 +94,11 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 # deps-recipe: end
 include(WazuhRpath)
 include(WazuhJemalloc)
+
+option(WAZUH_STATIC_LIBS "Link the libraries and modules of the Linux agent into each executable" OFF)
+if(WAZUH_STATIC_LIBS)
+  include(WazuhStaticLibs)
+endif()
 # deps-recipe: begin
 
 # Define CLIENT for agent builds
@@ -250,6 +255,10 @@ endif()
 add_subdirectory(external)
 # deps-recipe: end
 
+if(WAZUH_STATIC_LIBS)
+  wazuh_static_libs_wazuhext()
+endif()
+
 # cpp-httplib falls back to select(), which fails for descriptors >= FD_SETSIZE. It is header-only, so every
 # translation unit that includes it must be built with the same setting. Defined after add_subdirectory(external)
 # and outside the deps-recipe blocks, as the external dependencies do not include it and no pool key changes.
@@ -386,6 +395,12 @@ if(NOT IS_AGENT)
   add_subdirectory(shared_modules/metrics)
   add_subdirectory(util)
   add_subdirectory(wazuh_db)
+endif()
+
+if(WAZUH_STATIC_LIBS)
+  wazuh_static_libs_symbols(wazuh-modulesd wazuh_modules/src/wm_agent_info.c wazuh_modules/src/wm_sca.c
+                            wazuh_modules/src/wm_syscollector.c)
+  wazuh_static_libs_symbols(wazuh-logcollector shared/src/sysinfo_utils.c)
 endif()
 
 # Create flatbuffers alias if the real target wasn't created by subdirectories
