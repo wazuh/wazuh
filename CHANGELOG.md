@@ -27,6 +27,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the RBAC filtering of agent queries when the list of allowed or denied agents is very long. ([#42902](https://github.com/wazuh/wazuh/pull/42902))
 - Fixed RBAC policies on numeric resource ids not applying to other spellings of the same id, such as `01` for role 1 or `0005` for agent 005. ([#42950](https://github.com/wazuh/wazuh/pull/42950))
 - Fixed the download module of `wazuh-modulesd` accepting destination paths outside the directories it downloads into and URL schemes other than HTTP and HTTPS. ([#42810](https://github.com/wazuh/wazuh/pull/42810))
+- Fixed `wazuh-authd` accepting enrollment requests without a password when `use_password` is enabled and the first line of `authd.pass`, counting its newline, is 2 characters or fewer, such as a blank line. The manager now fails to start with that file, and a restart or a configuration check reports the error without stopping it. ([#42872](https://github.com/wazuh/wazuh/pull/42872))
 
 #### Removed
 
@@ -46,6 +47,7 @@ All notable changes to this project will be documented in this file.
 - Reworked the install folder setup of the Windows agent installer, which no longer accepts a drive root. ([#42978](https://github.com/wazuh/wazuh/pull/42978))
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed the Windows agent reading one byte before empty or blank `windows_registry` entries of the FIM configuration while removing their trailing spaces. ([#42933](https://github.com/wazuh/wazuh/pull/42933))
+- Fixed the agent logging that it uses the enrollment password file when the file does not provide a password. It now logs a warning instead. ([#42872](https://github.com/wazuh/wazuh/pull/42872))
 
 ### RESTful API
 

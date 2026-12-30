@@ -444,6 +444,41 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Read the password file before daemonizing, and in test mode, so an unusable one fails the start */
+    if (!config.flags.disabled && config.flags.remote_enrollment && config.flags.use_password) {
+        fp = wfopen(AUTHD_PASS, "r");
+
+        /* Checking if there is a custom password file */
+        if (fp) {
+            fseek(fp, 0, SEEK_END);
+
+            if (ftell(fp) <= 1) {
+                merror("Empty password provided.");
+                exit(1);
+            }
+
+            fseek(fp, 0, SEEK_SET);
+
+            buf[4096] = '\0';
+            char *ret = fgets(buf, 4095, fp);
+
+            if (ret && strlen(buf) > 2) {
+                /* Remove newline */
+                if (buf[strlen(buf) - 1] == '\n') {
+                    buf[strlen(buf) - 1] = '\0';
+                }
+                authpass = strdup(buf);
+            }
+
+            fclose(fp);
+
+            if (!authpass) {
+                merror("Invalid password provided in file: %s", AUTHD_PASS);
+                exit(1);
+            }
+        }
+    }
+
     /* Exit here if test config is set */
     if (test_config) {
         exit(0);
@@ -473,37 +508,6 @@ int main(int argc, char **argv)
     gid = Privsep_GetGroup(group);
     if (gid == (gid_t) - 1) {
         merror_exit(USER_ERROR, "", group, strerror(errno), errno);
-    }
-
-    /* Read the password file before daemonizing so an empty one fails the start */
-    buf[0] = '\0';
-    if (config.flags.remote_enrollment && config.flags.use_password) {
-        fp = wfopen(AUTHD_PASS, "r");
-
-        /* Checking if there is a custom password file */
-        if (fp) {
-            fseek(fp, 0, SEEK_END);
-
-            if (ftell(fp) <= 1) {
-                merror("Empty password provided.");
-                exit(1);
-            }
-
-            fseek(fp, 0, SEEK_SET);
-
-            buf[4096] = '\0';
-            char *ret = fgets(buf, 4095, fp);
-
-            if (ret && strlen(buf) > 2) {
-                /* Remove newline */
-                if (buf[strlen(buf) - 1] == '\n') {
-                    buf[strlen(buf) - 1] = '\0';
-                }
-                authpass = strdup(buf);
-            }
-
-            fclose(fp);
-        }
     }
 
     if (!run_foreground) {
@@ -598,7 +602,7 @@ int main(int argc, char **argv)
 
         /* Check if password is enabled */
         if (config.flags.use_password) {
-            if (buf[0] != '\0') {
+            if (authpass) {
                 minfo("Accepting connections on port %hu. Using password specified on file: %s", config.port, AUTHD_PASS);
             } else {
                 /* Getting temporary pass. */
