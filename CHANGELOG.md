@@ -82,6 +82,7 @@
 | [#42945](https://github.com/wazuh/wazuh/issues/42945) | Fixed Logcollector on Windows replacing the non-ASCII characters of the events read with the `eventlog` format with `?` or `�`. The events are now sent in UTF-8, as they were logged. |
 | [#42885](https://github.com/wazuh/wazuh/issues/42885) | Fixed `ignore_binaries` on Windows keeping a file that is neither ASCII nor UTF-8 when its lines end with LF, and logging the `(1116)` error for it at every file check. Also fixed it excluding, on every OS, a short UTF-8 file that ends with a multi-byte character. |
 | [#41839](https://github.com/wazuh/wazuh/issues/41839) | Fixed Syscollector reporting items as new after re-enabling a collector that was empty. |
+| [#42604](https://github.com/wazuh/wazuh/issues/42604) | Fixed the default FIM configuration of new agents listing `/bin`, `/sbin` or `/usr/sbin` where they are links to another monitored directory, which logged `(6961)` for each one at every start. |
 | [#41722](https://github.com/wazuh/wazuh/issues/41722) | Fixed `<stats_report>yes</stats_report>` and `<config_report>yes</config_report>` being silently ignored. |
 
 ## Prior versions

@@ -31,6 +31,43 @@ INDEXER_TEMPLATE="./etc/templates/config/generic/wodle-indexer.manager.template"
 SECURITY_CONFIGURATION_ASSESSMENT_TEMPLATE="./etc/templates/config/generic/sca.template"
 
 ##########
+# PhysicalDir() directory(1) - its path with every link resolved, nothing if it does not exist
+##########
+PhysicalDir()
+{
+    (cd -P "$1" 2>/dev/null && pwd -P)
+}
+
+##########
+# PrintSyscheckTemplate() template(1)
+#
+# Where /usr is merged, /bin, /sbin or /usr/sbin are links to a directory the template also lists. FIM
+# would monitor only the link, and log it at every start, so they are left out of <directories>.
+##########
+PrintSyscheckTemplate()
+{
+    SYSCHECK_FILE="$1"
+    set --
+    for SYSTEM_DIR in /bin /sbin /usr/sbin; do
+      case "$(PhysicalDir "$SYSTEM_DIR")" in
+        "$SYSTEM_DIR")
+          ;;
+        /usr/bin|/usr/sbin)
+          set -- "$@" -e "/<directories>/s#>${SYSTEM_DIR},#>#" \
+                      -e "/<directories>/s#,${SYSTEM_DIR}\([,<]\)#\1#" \
+                      -e "\#<directories>${SYSTEM_DIR}</directories>#d"
+          ;;
+      esac
+    done
+
+    if [ "$#" -gt 0 ]; then
+      sed "$@" "$SYSCHECK_FILE"
+    else
+      cat "$SYSCHECK_FILE"
+    fi
+}
+
+##########
 # WriteSyscheck()
 ##########
 WriteSyscheck()
@@ -41,7 +78,7 @@ WriteSyscheck()
       if [ "$SYSCHECK_TEMPLATE" = "ERROR_NOT_FOUND" ]; then
         SYSCHECK_TEMPLATE=$(GetTemplate "syscheck.template" ${DIST_NAME} ${DIST_VER} ${DIST_SUBVER})
       fi
-      cat ${SYSCHECK_TEMPLATE} >> $NEWCONFIG
+      PrintSyscheckTemplate ${SYSCHECK_TEMPLATE} >> $NEWCONFIG
       echo "" >> $NEWCONFIG
     else
       if [ "$1" = "manager" ]; then

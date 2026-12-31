@@ -116,7 +116,7 @@ Same as `nodiff` but for Windows registry values. The path must include the valu
 
 Defines which directories to monitor. This is the primary configuration element for FIM on Linux, Unix, macOS, and Windows.
 
-- **Default value:** none; the shipped `ossec.conf` sets its own list per OS: the generic Linux/Unix one `<directories>/etc,/usr/bin,/usr/sbin</directories>` and `<directories>/bin,/sbin,/boot</directories>`, the Ubuntu and Red Hat family ones `/etc,/usr/bin,/usr/sbin` and `/boot`, macOS `/private/etc,/usr/bin,/usr/sbin` and `/bin,/sbin`
+- **Default value:** none; the shipped `ossec.conf` sets its own list per OS: the generic Linux/Unix one `<directories>/etc,/usr/bin,/usr/sbin</directories>` and `<directories>/bin,/sbin,/boot</directories>`, the Ubuntu and Red Hat family ones `/etc,/usr/bin,/usr/sbin` and `/boot`, macOS `/private/etc,/usr/bin,/usr/sbin` and `/bin,/sbin`. On Linux and Unix, a new installation leaves out `/bin`, `/sbin` and `/usr/sbin` where they are links to `/usr/bin` or `/usr/sbin`: their files are already monitored there, but a change of the link itself is not reported. Add the path to monitor it too
 - **Allowed values:** Any directory path or environment variable
 
 **Rules:**
