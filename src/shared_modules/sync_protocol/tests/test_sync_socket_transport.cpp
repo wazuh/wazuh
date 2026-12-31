@@ -68,6 +68,19 @@ namespace
         return value;
     }
 
+    bool readString(int fd, std::string& out)
+    {
+        std::array<uint8_t, 4> lenBytes {};
+
+        if (!readExact(fd, lenBytes.data(), lenBytes.size()))
+        {
+            return false;
+        }
+
+        out.assign(getU32(lenBytes.data()), '\0');
+        return out.empty() || readExact(fd, out.data(), out.size());
+    }
+
     uint64_t getU64(const uint8_t* buffer)
     {
         uint64_t value = 0;
@@ -130,6 +143,11 @@ namespace
             const std::vector<uint8_t>& capturedBody() const
             {
                 return m_body;
+            }
+
+            const SyncSessionIdentity& capturedIdentity() const
+            {
+                return m_identity;
             }
 
             bool magicMatched() const
@@ -200,6 +218,15 @@ namespace
                     return;
                 }
 
+                std::string agentId;
+                std::string clusterName;
+
+                if (!readString(fd, agentId) || !readString(fd, clusterName))
+                {
+                    close(fd);
+                    return;
+                }
+
                 std::array<uint8_t, 8> bodyLenBytes {};
 
                 if (!readExact(fd, bodyLenBytes.data(), bodyLenBytes.size()))
@@ -218,6 +245,7 @@ namespace
                 }
 
                 m_sessionId = std::move(id);
+                m_identity = {std::move(agentId), std::move(clusterName)};
                 m_body = std::move(body);
 
                 if (m_behavior != Behavior::CloseWithoutAck)
@@ -236,6 +264,7 @@ namespace
             int m_listenFd {-1};
             std::thread m_thread;
             std::string m_sessionId;
+            SyncSessionIdentity m_identity;
             std::vector<uint8_t> m_body;
             bool m_magicOk {false};
     };
@@ -300,11 +329,13 @@ TEST_F(SyncSocketTransportTest, DeliversWholeFrameAndReportsAcceptance)
     SyncSocketTransport transport(m_socketPath, "mod", captureLogger());
 
     const std::vector<uint8_t> body {0x01, 0x02, 0x03, 0xFF, 0x00, 0x7F};
-    EXPECT_TRUE(transport.sendSession(123, body));
+    EXPECT_TRUE(transport.sendSession(123, body, {"001", "wazuh"}));
 
     intake.waitDone();
     EXPECT_TRUE(intake.magicMatched());
     EXPECT_EQ(intake.capturedSessionId(), "mod-123");
+    EXPECT_EQ(intake.capturedIdentity().agentId, "001");
+    EXPECT_EQ(intake.capturedIdentity().clusterName, "wazuh");
     EXPECT_EQ(intake.capturedBody(), body);
 }
 
@@ -313,7 +344,7 @@ TEST_F(SyncSocketTransportTest, EmptyMessageStillFramesAndAcks)
     FakeIntake intake(m_socketPath, FakeIntake::Behavior::Accept);
     SyncSocketTransport transport(m_socketPath, "mod", captureLogger());
 
-    EXPECT_TRUE(transport.sendSession(7, {}));
+    EXPECT_TRUE(transport.sendSession(7, {}, {}));
 
     intake.waitDone();
     EXPECT_EQ(intake.capturedSessionId(), "mod-7");
@@ -325,7 +356,7 @@ TEST_F(SyncSocketTransportTest, RefusedSessionReportsFailure)
     FakeIntake intake(m_socketPath, FakeIntake::Behavior::Refuse);
     SyncSocketTransport transport(m_socketPath, "mod", captureLogger());
 
-    EXPECT_FALSE(transport.sendSession(123, {0x01}));
+    EXPECT_FALSE(transport.sendSession(123, {0x01}, {}));
 }
 
 TEST_F(SyncSocketTransportTest, SilenceReadsAsRefusal)
@@ -333,7 +364,7 @@ TEST_F(SyncSocketTransportTest, SilenceReadsAsRefusal)
     FakeIntake intake(m_socketPath, FakeIntake::Behavior::CloseWithoutAck);
     SyncSocketTransport transport(m_socketPath, "mod", captureLogger());
 
-    EXPECT_FALSE(transport.sendSession(123, {0x01}));
+    EXPECT_FALSE(transport.sendSession(123, {0x01}, {}));
 }
 
 TEST_F(SyncSocketTransportTest, UnreachableIntakeFailsBothCalls)
@@ -341,7 +372,7 @@ TEST_F(SyncSocketTransportTest, UnreachableIntakeFailsBothCalls)
     SyncSocketTransport transport(m_socketPath, "mod", captureLogger());
 
     EXPECT_FALSE(transport.checkStatus());
-    EXPECT_FALSE(transport.sendSession(123, {0x01}));
+    EXPECT_FALSE(transport.sendSession(123, {0x01}, {}));
 }
 
 TEST_F(SyncSocketTransportTest, ReachableIntakeReportsAvailable)
@@ -359,7 +390,7 @@ TEST_F(SyncSocketTransportTest, StalledIntakeTimesOutInsteadOfHanging)
                                   std::chrono::milliseconds {100});
 
     const auto before = std::chrono::steady_clock::now();
-    EXPECT_FALSE(transport.sendSession(123, {0x01}));
+    EXPECT_FALSE(transport.sendSession(123, {0x01}, {}));
     const auto elapsed = std::chrono::steady_clock::now() - before;
 
     // Bounded by the I/O timeout, not by the intake deciding to answer.
@@ -370,8 +401,51 @@ TEST_F(SyncSocketTransportTest, OutOfContractModuleNameFailsFast)
 {
     SyncSocketTransport transport(m_socketPath, "bad\nname", captureLogger());
 
-    EXPECT_FALSE(transport.sendSession(1, {0x01}));
+    EXPECT_FALSE(transport.sendSession(1, {0x01}, {}));
     EXPECT_TRUE(loggedContains("violates the wire contract"));
+}
+
+#else // _WIN32
+
+#include "gtest/gtest.h"
+
+#include "sync_socket_transport.hpp"
+
+#include <string>
+#include <vector>
+
+namespace
+{
+    struct SentSession
+    {
+        std::string id;
+        std::string agentId;
+        std::string clusterName;
+        std::vector<uint8_t> body;
+    };
+
+    SentSession g_sent;
+
+    bool captureSession(const char* sessionId, const char* agentId, const char* clusterName, const uint8_t* buffer,
+                        size_t length)
+    {
+        g_sent = {sessionId, agentId, clusterName, std::vector<uint8_t>(buffer, buffer + length)};
+        return true;
+    }
+} // namespace
+
+TEST(SyncSocketTransportWindowsTest, TheSenderGetsTheIdentityTheStartWasBuiltWith)
+{
+    setInProcessSyncSessionSender(captureSession);
+    SyncSocketTransport transport("", "mod", [](modules_log_level_t, const std::string&) {});
+
+    EXPECT_TRUE(transport.sendSession(7, {0x01, 0x02}, {"042", "cluster-b"}));
+    setInProcessSyncSessionSender(nullptr);
+
+    EXPECT_EQ("mod-7", g_sent.id);
+    EXPECT_EQ("042", g_sent.agentId);
+    EXPECT_EQ("cluster-b", g_sent.clusterName);
+    EXPECT_EQ((std::vector<uint8_t> {0x01, 0x02}), g_sent.body);
 }
 
 #endif // _WIN32

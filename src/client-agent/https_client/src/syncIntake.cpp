@@ -101,7 +101,7 @@ namespace
     /// Streams the framed session on peerFd into a fresh temp file. Returns the
     /// spool path (and fills id/size) on success, or an empty string.
     std::string spoolConnection(int peerFd, int stopFd, const std::string& spoolDir,
-                                std::string& sessionId, uint64_t& size)
+                                std::string& sessionId, SyncSessionIdentity& identity, uint64_t& size)
     {
         std::string tmpl = spoolDir + "/hc_sync_intake_XXXXXX";
 
@@ -134,7 +134,7 @@ namespace
         {
             return readWatchingStop(peerFd, stopFd, buffer, n);
         };
-        const SyncFrameResult result = readSyncSessionFrame(read, out, sessionId, size);
+        const SyncFrameResult result = readSyncSessionFrame(read, out, sessionId, identity, size);
         // The last buffered bytes are only written at close, so a full disk can
         // still fail here after every fwrite() reported success. Promoting the
         // spool without checking would ship a truncated session.
@@ -254,9 +254,10 @@ void SyncIntake::acceptLoop()
 void SyncIntake::handleConnection(int peerFd)
 {
     std::string sessionId;
+    SyncSessionIdentity identity;
     uint64_t size = 0;
-    const std::string path = spoolConnection(peerFd, m_stopPipe[0], m_spoolDir, sessionId, size);
-    const bool accepted = !path.empty() && m_sink && m_sink(sessionId, path, size);
+    const std::string path = spoolConnection(peerFd, m_stopPipe[0], m_spoolDir, sessionId, identity, size);
+    const bool accepted = !path.empty() && m_sink && m_sink(sessionId, identity, path, size);
 
     // Tell the producer what happened to it. A refused session is still theirs,
     // so silence here would read as a successful hand-off.
@@ -268,7 +269,7 @@ void SyncIntake::handleConnection(int peerFd)
 }
 
 bool sendSyncSession(const std::string& socketPath, const std::string& sessionId,
-                     const uint8_t* body, size_t length)
+                     const SyncSessionIdentity& identity, const uint8_t* body, size_t length)
 {
     if (!fitsInSunPath(socketPath))
     {
@@ -312,7 +313,7 @@ bool sendSyncSession(const std::string& socketPath, const std::string& sessionId
         return static_cast<long>(recv(fd, buffer, n, 0));
     };
     // Only report success once the agent says it took the session.
-    const bool ok = writeSyncSessionFrame(write, sessionId, body, length) &&
+    const bool ok = writeSyncSessionFrame(write, sessionId, identity, body, length) &&
                     readSyncSessionAck(read);
     close(fd);
     return ok;
@@ -337,7 +338,7 @@ void SyncIntake::handleConnection(int)
 {
 }
 
-bool sendSyncSession(const std::string&, const std::string&, const uint8_t*, size_t)
+bool sendSyncSession(const std::string&, const std::string&, const SyncSessionIdentity&, const uint8_t*, size_t)
 {
     return false;
 }

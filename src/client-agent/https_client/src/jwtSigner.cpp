@@ -86,5 +86,6 @@ std::optional<SignedHeaders> JwtSigner::sign(std::time_t timestamp) const
     headers.protocolVersion = "protocol-version: 1";
     headers.authorization = "Authorization: Bearer " + *token;
     headers.instance = m_instanceHeader;
+    headers.agentId = agent->text();
     return headers;
 }

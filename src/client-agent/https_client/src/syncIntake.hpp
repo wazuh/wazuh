@@ -11,6 +11,8 @@
 #ifndef _HC_SYNC_INTAKE_HPP
 #define _HC_SYNC_INTAKE_HPP
 
+#include "shared_modules/sync_protocol/include/sync_session_wire.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -39,8 +41,8 @@ class SyncIntake final
     public:
         /// Returns true when the session was taken; false makes the intake
         /// refuse it to the producer, which then still owns the session.
-        using SessionSink =
-            std::function<bool(const std::string& sessionId, const std::string& spoolPath, uint64_t size)>;
+        using SessionSink = std::function<bool(const std::string& sessionId, const SyncSessionIdentity& identity,
+                                               const std::string& spoolPath, uint64_t size)>;
 
         SyncIntake(std::string socketPath, std::string spoolDir, SessionSink sink);
         ~SyncIntake();
@@ -75,6 +77,6 @@ class SyncIntake final
  *        in place of chunked DGRAM sends; used here by tests and the demo.)
  */
 bool sendSyncSession(const std::string& socketPath, const std::string& sessionId,
-                     const uint8_t* body, size_t length);
+                     const SyncSessionIdentity& identity, const uint8_t* body, size_t length);
 
 #endif // _HC_SYNC_INTAKE_HPP

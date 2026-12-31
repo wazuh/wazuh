@@ -11,6 +11,7 @@
 
 #include "agent_sync_protocol_c_interface_types.h" // asp_sync_session_sender_fn
 #include "agent_sync_protocol_types.hpp"
+#include "sync_session_wire.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -39,9 +40,10 @@ class ISyncSessionTransport
         /// @brief Whether the transport can carry a session right now.
         virtual bool checkStatus() = 0;
 
-        /// @brief Hands one whole session over. True only once the far side
-        ///        confirms it took it.
-        virtual bool sendSession(uint64_t session, const std::vector<uint8_t>& message) = 0;
+        /// @brief Hands one whole session over, with the identity its Start was built with.
+        ///        True only once the far side confirms it took it.
+        virtual bool sendSession(uint64_t session, const std::vector<uint8_t>& message,
+                                 const SyncSessionIdentity& identity) = 0;
 };
 
 /**
@@ -92,8 +94,10 @@ class SyncSocketTransport final : public ISyncSessionTransport
         ///        status byte.
         /// @param session Session id; also becomes the frame's id, in decimal.
         /// @param message The serialized FullSession message.
+        /// @param identity Start.agentid and Start.cluster_name of that message.
         /// @return True only once the agent confirms it queued the session.
-        bool sendSession(uint64_t session, const std::vector<uint8_t>& message) override;
+        bool sendSession(uint64_t session, const std::vector<uint8_t>& message,
+                         const SyncSessionIdentity& identity) override;
 
         /// @brief The id put on the wire for a session: "<module>-<session>".
         ///        Kept public so the response router can be tested against the

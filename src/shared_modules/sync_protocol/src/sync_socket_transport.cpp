@@ -163,7 +163,8 @@ bool SyncSocketTransport::checkStatus()
     return true;
 }
 
-bool SyncSocketTransport::sendSession(uint64_t session, const std::vector<uint8_t>& message)
+bool SyncSocketTransport::sendSession(uint64_t session, const std::vector<uint8_t>& message,
+                                      const SyncSessionIdentity& identity)
 {
     const std::string sessionId = frameSessionId(session);
 
@@ -192,10 +193,15 @@ bool SyncSocketTransport::sendSession(uint64_t session, const std::vector<uint8_
     }
 
     std::vector<uint8_t> header;
-    header.reserve(SYNC_FRAME_MAGIC.size() + 4 + sessionId.size() + 8);
+    header.reserve(SYNC_FRAME_MAGIC.size() + 4 + sessionId.size() + 8 + identity.agentId.size() +
+                   identity.clusterName.size() + 8);
     header.insert(header.end(), SYNC_FRAME_MAGIC.begin(), SYNC_FRAME_MAGIC.end());
     putLittleEndian(header, sessionId.size(), 4);
     header.insert(header.end(), sessionId.begin(), sessionId.end());
+    putLittleEndian(header, identity.agentId.size(), 4);
+    header.insert(header.end(), identity.agentId.begin(), identity.agentId.end());
+    putLittleEndian(header, identity.clusterName.size(), 4);
+    header.insert(header.end(), identity.clusterName.begin(), identity.clusterName.end());
     putLittleEndian(header, message.size(), 8);
 
     bool ok = writeAll(fd, header.data(), header.size()) &&
@@ -245,7 +251,8 @@ bool SyncSocketTransport::checkStatus()
     return g_sessionSender.load() != nullptr;
 }
 
-bool SyncSocketTransport::sendSession(uint64_t session, const std::vector<uint8_t>& message)
+bool SyncSocketTransport::sendSession(uint64_t session, const std::vector<uint8_t>& message,
+                                      const SyncSessionIdentity& identity)
 {
     const auto sender = g_sessionSender.load();
 
@@ -256,7 +263,8 @@ bool SyncSocketTransport::sendSession(uint64_t session, const std::vector<uint8_
     }
 
     const std::string sessionId = frameSessionId(session);
-    return sender(sessionId.c_str(), message.data(), message.size());
+    return sender(sessionId.c_str(), identity.agentId.c_str(), identity.clusterName.c_str(), message.data(),
+                  message.size());
 }
 
 #endif // _WIN32
