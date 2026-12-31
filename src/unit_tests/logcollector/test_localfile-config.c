@@ -1681,6 +1681,20 @@ void test_Read_Localfile_remote_target_empty(void ** state) {
     free_test_nodes(nodes);
 }
 
+void test_Read_Localfile_future_max_size_typos_keep_default(void ** state) {
+    read_localfile_future("no", "1.5M", 0, DIFF_DEFAULT_SIZE,
+                          "(8000): Invalid value '1.5M' for attribute 'max-size' in 'only-future-events' option. "
+                          "Default value will be used.");
+    read_localfile_future("no", "1 M", 0, DIFF_DEFAULT_SIZE,
+                          "(8000): Invalid value '1 M' for attribute 'max-size' in 'only-future-events' option. "
+                          "Default value will be used.");
+}
+
+void test_Read_Localfile_future_max_size_binary_suffix_and_space(void ** state) {
+    read_localfile_future("no", "4MiB", 0, 4 * 1024 * 1024, NULL);
+    read_localfile_future("no", "1MB ", 0, 1024 * 1024, NULL);
+}
+
 /* main */
 
 int main(void) {
@@ -1810,6 +1824,8 @@ int main(void) {
         cmocka_unit_test(test_Read_Localfile_target_only_separators_before_location),
         cmocka_unit_test(test_Read_Localfile_remote_target_trailing_comma),
         cmocka_unit_test(test_Read_Localfile_remote_target_empty),
+        cmocka_unit_test(test_Read_Localfile_future_max_size_typos_keep_default),
+        cmocka_unit_test(test_Read_Localfile_future_max_size_binary_suffix_and_space),
 
     };
     return cmocka_run_group_tests(tests, setup_group, teardown_group);
