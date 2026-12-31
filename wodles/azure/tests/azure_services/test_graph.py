@@ -18,8 +18,10 @@ from requests import HTTPError
 sys.path.insert(0, dirname(dirname(dirname(abspath(__file__)))))
 
 from azure_services.graph import (
+    LOOKBACK,
     URL_GRAPH,
     build_graph_url,
+    event_key,
     get_graph_events,
     start_graph,
 )
@@ -83,7 +85,8 @@ def test_start_graph(
         md5_hash=md5_hash,
         query=query,
         tag=tag,
-        tenant=tenant
+        tenant=tenant,
+        reparse=reparse,
     )
 
 
@@ -154,18 +157,20 @@ def test_build_graph_url(
 
     filtering_condition = 'createdDateTime' if 'signins' in query.lower() else 'activityDateTime'
 
+    window_start = max(parse(min_date, fuzzy=True), parse(max_date, fuzzy=True) - LOOKBACK)
+    window_str = window_start.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
     if reparse:
         expected_str = f'{filtering_condition}+ge+{desired_date}'
     else:
         if parse(desired_date) < parse(min_date, fuzzy=True):
             expected_str = (
                 f'({filtering_condition}+lt+{min_date}+and+{filtering_condition}+ge+{desired_date})'
-                f'+or+({filtering_condition}+gt+{max_date})'
+                f'+or+({filtering_condition}+ge+{window_str})'
             )
         elif parse(desired_date) > parse(max_date, fuzzy=True):
             expected_str = f'{filtering_condition}+ge+{desired_date}'
         else:
-            expected_str = f'{filtering_condition}+gt+{max_date}'
+            expected_str = f'{filtering_condition}+ge+{window_str}'
     assert URL_GRAPH in result
     assert query in result
     assert expected_str in result
@@ -181,10 +186,14 @@ def test_build_graph_url_ko(mock_get, mock_logging):
     mock_logging.assert_called_once()
 
 
+@patch('azure_services.graph.prune_processed_events')
+@patch('azure_services.graph.save_processed_event')
+@patch('db.orm.get_row', return_value=None)
+@patch('azure_services.graph.get_processed_event_keys', return_value=set())
 @patch('azure_services.graph.send_message')
 @patch('azure_services.graph.update_row_object')
 @patch('azure_services.graph.get')
-def test_get_graph_events(mock_get, mock_update, mock_send):
+def test_get_graph_events(mock_get, mock_update, mock_send, mock_keys, mock_row, mock_save, mock_prune):
     """Test get_graph_events recursively request the data using the specified url and process the values present in the
     response."""
 
@@ -210,6 +219,8 @@ def test_get_graph_events(mock_get, mock_update, mock_send):
     mock_get.assert_called_with(url=url, headers=headers, timeout=10)
     assert mock_update.call_count == num_events
     assert mock_send.call_count == num_events
+    assert mock_save.call_count == num_events
+    mock_prune.assert_called_once_with(md5_hash='')
 
     for call in mock_send.call_args_list:
         sent_json = json.loads(call[0][0])
@@ -236,11 +247,14 @@ def test_get_graph_events(mock_get, mock_update, mock_send):
         'nextLink',
     ],
 )
+@patch('db.orm.get_row', return_value=None)
+@patch('azure_services.graph.get_processed_event_keys', return_value=set())
 @patch('azure_services.graph.logging.error')
 @patch('azure_services.graph.send_message')
 @patch('azure_services.graph.update_row_object')
 @patch('azure_services.graph.get')
-def test_get_graph_events_untrusted_next_link(mock_get, mock_update, mock_send, mock_logging, next_url):
+def test_get_graph_events_untrusted_next_link(mock_get, mock_update, mock_send, mock_logging, mock_keys, mock_row,
+                                               next_url):
     """Test get_graph_events does not follow a pagination URL outside the Microsoft Graph endpoint."""
     url = f'{URL_GRAPH}/v1.0/auditLogs/directoryAudits'
     headers = {'Authorization': 'Bearer token'}
@@ -255,9 +269,12 @@ def test_get_graph_events_untrusted_next_link(mock_get, mock_update, mock_send, 
     mock_logging.assert_called_once()
 
 
+@patch('azure_services.graph.prune_processed_events')
+@patch('db.orm.get_row', return_value=None)
+@patch('azure_services.graph.get_processed_event_keys', return_value=set())
 @patch('azure_services.graph.logging.debug')
 @patch('azure_services.graph.get')
-def test_get_graph_events_does_not_log_headers(mock_get, mock_logging):
+def test_get_graph_events_does_not_log_headers(mock_get, mock_logging, mock_keys, mock_row, mock_prune):
     """Test get_graph_events does not write the authentication token to the log."""
     token = 'A_TOKEN_THAT_MUST_NOT_BE_LOGGED'
 
@@ -278,9 +295,11 @@ def test_get_graph_events_does_not_log_headers(mock_get, mock_logging):
         assert token not in call[0][0]
 
 @pytest.mark.parametrize('status_code', [400, 500])
+@patch('db.orm.get_row', return_value=None)
+@patch('azure_services.graph.get_processed_event_keys', return_value=set())
 @patch('azure_utils.logging.error')
 @patch('azure_services.graph.get')
-def test_get_graph_events_error_responses(mock_get, mock_logging, status_code):
+def test_get_graph_events_error_responses(mock_get, mock_logging, mock_get_keys, mock_row, status_code):
     """Test get_graph_events handles invalid responses from the request module."""
     response_mock = MagicMock(status_code=status_code)
     mock_get.return_value = response_mock
@@ -292,10 +311,15 @@ def test_get_graph_events_error_responses(mock_get, mock_logging, status_code):
         response_mock.raise_for_status.assert_called_once()
 
 
+@patch('azure_services.graph.prune_processed_events')
+@patch('azure_services.graph.save_processed_event')
+@patch('db.orm.get_row', return_value=None)
+@patch('azure_services.graph.get_processed_event_keys', return_value=set())
 @patch('azure_services.graph.send_message')
 @patch('azure_services.graph.update_row_object')
 @patch('azure_services.graph.get')
-def test_get_graph_events_removes_app_when_none_or_str(mock_get, mock_update, mock_send):
+def test_get_graph_events_removes_app_when_none_or_str(mock_get, mock_update, mock_send, mock_keys, mock_row,
+                                                       mock_save, mock_prune):
     """Test get_graph_events removes the 'app' key from initiatedBy when it is None or a plain string."""
     for app_value in [None, 'plain-string-app']:
         event = {
@@ -314,10 +338,15 @@ def test_get_graph_events_removes_app_when_none_or_str(mock_get, mock_update, mo
         assert 'app' not in sent_json.get('initiatedBy', {})
 
 
+@patch('azure_services.graph.prune_processed_events')
+@patch('azure_services.graph.save_processed_event')
+@patch('db.orm.get_row', return_value=None)
+@patch('azure_services.graph.get_processed_event_keys', return_value=set())
 @patch('azure_services.graph.send_message')
 @patch('azure_services.graph.update_row_object')
 @patch('azure_services.graph.get')
-def test_get_graph_events_removes_status_when_none_or_str(mock_get, mock_update, mock_send):
+def test_get_graph_events_removes_status_when_none_or_str(mock_get, mock_update, mock_send, mock_keys, mock_row,
+                                                          mock_save, mock_prune):
     """Test get_graph_events removes the 'status' key when its value is None or a plain string."""
     for status_value in [None, 'plain-string-status']:
         event = {
@@ -334,3 +363,105 @@ def test_get_graph_events_removes_status_when_none_or_str(mock_get, mock_update,
 
         sent_json = json.loads(mock_send.call_args[0][0])
         assert 'status' not in sent_json
+
+
+def graph_response(values):
+    response = MagicMock(status_code=200)
+    response.json.return_value = {'value': values}
+    return response
+
+
+@patch('azure_services.graph.prune_processed_events')
+@patch('azure_services.graph.save_processed_event')
+@patch('azure_services.graph.get_processed_event_keys')
+@patch('azure_services.graph.send_message')
+@patch('azure_services.graph.update_row_object')
+@patch('azure_services.graph.get')
+def test_get_graph_events_sends_late_entry_once(mock_get, mock_update, mock_send, mock_keys, mock_save, mock_prune):
+    """Test an entry Graph returns late, older than the newest one already sent, is sent, and the entries already
+    sent or returned twice are not sent again."""
+    already_sent = {'id': 'already', 'activityDateTime': '2022-06-15T12:00:00Z'}
+    late = {'id': 'late', 'activityDateTime': '2022-06-15T11:45:00Z'}
+    new = {'id': 'new', 'activityDateTime': '2022-06-15T12:30:00Z'}
+    mock_keys.return_value = {event_key(already_sent, already_sent['activityDateTime'])}
+    mock_get.return_value = graph_response([dict(already_sent), dict(late), dict(new), dict(late)])
+
+    get_graph_events(url='http://test', headers={}, md5_hash='hash', query='query', tag='tag', tenant='t')
+
+    assert [json.loads(call[0][0])['id'] for call in mock_send.call_args_list] == ['late', 'new']
+    assert [call.kwargs['event_key'] for call in mock_save.call_args_list] == [
+        event_key(late, late['activityDateTime']),
+        event_key(new, new['activityDateTime']),
+    ]
+    assert mock_update.call_count == 2
+    mock_prune.assert_called_once_with(md5_hash='hash')
+
+
+@patch('azure_services.graph.prune_processed_events')
+@patch('azure_services.graph.save_processed_event')
+@patch('azure_services.graph.get_processed_event_keys')
+@patch('azure_services.graph.send_message')
+@patch('azure_services.graph.update_row_object')
+@patch('azure_services.graph.get')
+def test_get_graph_events_reparse_sends_already_sent(mock_get, mock_update, mock_send, mock_keys, mock_save,
+                                                     mock_prune):
+    """Test reparse sends the entries again without reading the ones already sent."""
+    entry = {'id': 'entry', 'activityDateTime': '2022-06-15T12:00:00Z'}
+    mock_get.return_value = graph_response([dict(entry)])
+
+    get_graph_events(url='http://test', headers={}, md5_hash='hash', query='query', tag='tag', tenant='t',
+                     reparse=True)
+
+    mock_keys.assert_not_called()
+    assert mock_send.call_count == 1
+    mock_save.assert_called_once_with(md5_hash='hash', event_key=event_key(entry, entry['activityDateTime']),
+                                      event_date=entry['activityDateTime'])
+
+
+@patch('azure_services.graph.prune_processed_events')
+@patch('azure_services.graph.save_processed_event')
+@patch('db.orm.get_row')
+@patch('azure_services.graph.get_processed_event_keys', return_value=set())
+@patch('azure_services.graph.send_message')
+@patch('azure_services.graph.update_row_object')
+@patch('azure_services.graph.get')
+def test_get_graph_events_first_run_after_upgrade(mock_get, mock_update, mock_send, mock_keys, mock_row, mock_save,
+                                                  mock_prune):
+    """Test the first run after upgrading records the entries in the lookback window that a previous version
+    already sent, without sending them again, and still sends the backfill and the new entries."""
+    mock_row.return_value = MagicMock(min_processed_date='2022-06-15T00:00:00.000000Z',
+                                      max_processed_date='2022-06-15T12:00:00.000000Z')
+    backfill = {'id': 'backfill', 'activityDateTime': '2022-06-14T23:00:00Z'}
+    already_sent = {'id': 'already', 'activityDateTime': '2022-06-15T11:00:00Z'}
+    new = {'id': 'new', 'activityDateTime': '2022-06-15T12:30:00Z'}
+    mock_get.return_value = graph_response([dict(backfill), dict(already_sent), dict(new)])
+
+    get_graph_events(url='http://test', headers={}, md5_hash='hash', query='query', tag='tag', tenant='t')
+
+    assert [json.loads(call[0][0])['id'] for call in mock_send.call_args_list] == ['backfill', 'new']
+    assert [call.kwargs['event_key'] for call in mock_save.call_args_list] == [
+        event_key(backfill, backfill['activityDateTime']),
+        event_key(already_sent, already_sent['activityDateTime']),
+        event_key(new, new['activityDateTime']),
+    ]
+
+
+@patch('azure_services.graph.prune_processed_events')
+@patch('azure_services.graph.save_processed_event')
+@patch('db.orm.get_row', return_value=None)
+@patch('azure_services.graph.get_processed_event_keys', return_value=set())
+@patch('azure_services.graph.send_message')
+@patch('azure_services.graph.update_row_object')
+@patch('azure_services.graph.get')
+def test_get_graph_events_entry_without_id(mock_get, mock_update, mock_send, mock_keys, mock_row, mock_save,
+                                           mock_prune):
+    """Test an entry without an id is told apart by its content and is not sent twice."""
+    entry = {'activityDateTime': '2022-06-15T12:00:00Z', 'activityDisplayName': 'Update user'}
+    other = {'activityDateTime': '2022-06-15T12:00:00Z', 'activityDisplayName': 'Delete user'}
+    mock_get.return_value = graph_response([dict(entry), dict(other), dict(entry)])
+
+    get_graph_events(url='http://test', headers={}, md5_hash='hash', query='query', tag='tag', tenant='t')
+
+    assert mock_send.call_count == 2
+    assert event_key(entry, entry['activityDateTime']) != event_key(other, other['activityDateTime'])
+    assert event_key({'id': 'same'}, '2022-06-15T12:00:00Z') != event_key({'id': 'same'}, '2022-06-15T12:01:00Z')

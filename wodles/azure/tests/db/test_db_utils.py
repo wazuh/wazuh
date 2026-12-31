@@ -20,9 +20,12 @@ from db.utils import (
     create_new_row,
     get_ingestion_cursor,
     get_processed_bytes,
+    get_processed_event_keys,
     lower_max_processed_date,
+    remove_processed_events_before,
     remove_stale_offsets,
     save_processed_bytes,
+    save_processed_event,
     update_ingestion_cursor,
     update_row_object,
 )
@@ -272,5 +275,41 @@ def test_lower_max_processed_date_ko(mock_get, mock_update, mock_logging, get_er
         mock_update.side_effect = orm.AzureORMError
     with pytest.raises(SystemExit) as err:
         lower_max_processed_date(table=orm.LogAnalytics, md5_hash='hash', max_date=PRESENT_DATE)
+    assert err.value.code == 1
+    mock_logging.assert_called_once()
+
+
+@patch('db.orm.delete_processed_events_before')
+@patch('db.orm.add_processed_event')
+@patch('db.orm.get_processed_event_keys')
+def test_processed_event_functions(mock_get, mock_add, mock_delete):
+    """Test the processed event functions invoke the ORM functionality with the given values."""
+    mock_get.return_value = {'key'}
+    assert get_processed_event_keys(md5_hash='hash') == {'key'}
+    mock_get.assert_called_once_with(md5='hash')
+
+    save_processed_event(md5_hash='hash', event_key='key', event_date=PRESENT_DATE)
+    mock_add.assert_called_once_with(md5='hash', event_key='key', event_date=PRESENT_DATE)
+
+    remove_processed_events_before(md5_hash='hash', event_date=PRESENT_DATE)
+    mock_delete.assert_called_once_with(md5='hash', event_date=PRESENT_DATE)
+
+
+@pytest.mark.parametrize(
+    'function, args',
+    [
+        (get_processed_event_keys, ('hash',)),
+        (save_processed_event, ('hash', 'key', PRESENT_DATE)),
+        (remove_processed_events_before, ('hash', PRESENT_DATE)),
+    ],
+)
+@patch('azure_utils.logging.error')
+@patch('db.orm.delete_processed_events_before', side_effect=orm.AzureORMError)
+@patch('db.orm.add_processed_event', side_effect=orm.AzureORMError)
+@patch('db.orm.get_processed_event_keys', side_effect=orm.AzureORMError)
+def test_processed_event_functions_ko(mock_get, mock_add, mock_delete, mock_logging, function, args):
+    """Test the processed event functions handle ORM errors as expected."""
+    with pytest.raises(SystemExit) as err:
+        function(*args)
     assert err.value.code == 1
     mock_logging.assert_called_once()
