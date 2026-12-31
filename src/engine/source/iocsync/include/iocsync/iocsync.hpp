@@ -121,8 +121,9 @@ private:
     /**
      * @brief Log a sync attempt of one IOC type that ended in an error, and count it.
      *
-     * After a shutdown request the attempt was interrupted, not failed: it logs the abort at INFO and counts nothing.
-     * Otherwise it counts the failure and logs the escalation ERROR at the threshold, or @p failure as a WARNING.
+     * After a shutdown request the error is treated as an interruption, whichever step it comes from: it logs the
+     * abort at INFO and counts nothing. Otherwise it counts the failure and logs the escalation ERROR at the
+     * threshold, or @p failure as a WARNING.
      *
      * @param dbState State of the IOC type that failed
      * @param kvdbiocPtr KVDB IOC manager, to tell whether a previous version is still served

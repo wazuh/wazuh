@@ -529,7 +529,8 @@ void IocSync::logTypeFailure(SyncedIOCDatabase& dbState,
                              std::string_view failure,
                              std::string_view error)
 {
-    // An error that follows a stop request is an interruption, not a failure of the type
+    // After a stop request every error of the type is reported as the interruption, although only the download
+    // reacts to a stop: a local step that fails at that moment is not told apart
     if (m_shutdownRequested.load(std::memory_order_relaxed))
     {
         LOG_INFO(
