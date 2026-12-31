@@ -1416,6 +1416,7 @@ nlohmann::json Syscollector::ecsNetworkAddressData(const nlohmann::json& origina
     setJsonFieldArray(ret, originalData, "/network/netmask", "network_netmask", createFields);
 
     // Convert network type from number to string for ECS compliance
+    // The address rows store 0 for IPv4 and 1 for IPv6
     if (createFields || originalData.contains("network_type"))
     {
         const nlohmann::json::json_pointer pointer("/network/type");
@@ -1427,7 +1428,7 @@ nlohmann::json Syscollector::ecsNetworkAddressData(const nlohmann::json& origina
 
             if (value.is_number())
             {
-                ret[pointer] = std::to_string(value.get<int64_t>());
+                ret[pointer] = value.get<int64_t>() == 0 ? "ipv4" : "ipv6";
             }
             else if (value.is_string())
             {

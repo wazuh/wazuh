@@ -355,7 +355,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 | Table column | Event field |
 |--------------|-------------|
 | `interface_name` | `interface.name` |
-| `network_type` | `network.type` (`"0"` for IPv4, `"1"` for IPv6) |
+| `network_type` | `network.type` (`ipv4` or `ipv6`) |
 | `network_ip` | `network.ip` (array) |
 | `network_netmask` | `network.netmask` (array) |
 | `network_broadcast` | `network.broadcast` (array) |
@@ -383,7 +383,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
             "netmask": [
                 "255.255.255.0"
             ],
-            "type": "0"
+            "type": "ipv4"
         }
     }
 }
