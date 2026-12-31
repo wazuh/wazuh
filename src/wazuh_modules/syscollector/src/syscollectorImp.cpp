@@ -17,7 +17,9 @@
 #include "defer.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <ctime>
 #include <iostream>
+#include <limits>
 #include <stack>
 #include <set>
 #include <unordered_set>
@@ -37,10 +39,6 @@
 #include <cstring>
 #include <sys/socket.h>
 #endif
-
-// Constants for socket communication
-constexpr int SYSCOLLECTOR_OS_MAXSTR = 6144;
-constexpr int SYSCOLLECTOR_OS_SOCKTERR = -2;
 
 #define TRY_CATCH_TASK(task)                                            \
 do                                                                      \
@@ -126,6 +124,9 @@ constexpr auto SYSCOLLECTOR_TABLE_SCAN_BASELINE_METADATA_PREFIX {"scan_baseline:
 // cannot bring them back without an alert each: the scan that follows re-enabling queues only the
 // rows that changed, so a first-scan session sent from that queue would miss the OS or the packages.
 constexpr auto SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY {"vd_lane_rearm"};
+// The PACKAGES_INSTALL_TIME_VERSION of the last packages scan that ran to the end. While it is lower
+// than this build's, a package install time going from unknown to a date is newly collected, not a change.
+constexpr auto SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY {"packages_install_time_version"};
 // Values of SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY.
 // PENDING: the lane was disabled, and its inventory must be requeued and sent as a first scan. It is
 // kept until that session landed.
@@ -287,27 +288,40 @@ static void eraseVolatileFields(nlohmann::json& item, const std::string& table)
     }
 }
 
-// True when the only columns that moved are the table's volatile counters. dbsync reports "version"
-// as changed on every update and carries "sync" and the primary keys along unchanged, so none of
-// those count as a change here.
-static bool onlyVolatileFieldsChanged(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table)
+// An install time going from unknown to a date: older agents collected none for dpkg, Homebrew, npm
+// and pypi packages.
+static bool installTimeNewlyCollected(const nlohmann::json& oldValue, const nlohmann::json& newValue)
 {
-    const auto itTable {VOLATILE_FIELDS_BY_TABLE.find(table)};
+    return oldValue.is_string() && (UNKNOWN_VALUE == oldValue || oldValue.get_ref<const std::string&>().empty())
+           && newValue.is_string() && UNKNOWN_VALUE != newValue;
+}
 
-    if (MODIFIED != result || VOLATILE_FIELDS_BY_TABLE.end() == itTable
-            || !data.contains("old") || !data.contains("new"))
+// True when no column DBSync compared moved, other than volatile counters or the checksum (a checksum
+// alone differs when its formula changed across an upgrade). "version", "sync" and the keys never count.
+// A column the scan stopped sending is not compared, so losing its value is muted too. Until the first
+// packages scan that collects every install time, an install time newly collected is not a change.
+static bool onlyUntrackedFieldsChanged(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table,
+                                       bool installTimeCollected)
+{
+    if (MODIFIED != result || !data.contains("old") || !data.contains("new"))
     {
         return false;
     }
 
+    static const std::vector<std::string> NO_VOLATILE_FIELDS;
+    const auto itTable {VOLATILE_FIELDS_BY_TABLE.find(table)};
+    const auto& volatileFields {VOLATILE_FIELDS_BY_TABLE.end() == itTable ? NO_VOLATILE_FIELDS : itTable->second};
     const auto& oldData {data.at("old")};
     const auto& newData {data.at("new")};
-    const auto& volatileFields {itTable->second};
-    bool anyVolatileChange {false};
 
     for (const auto& [key, oldValue] : oldData.items())
     {
-        if ("version" == key || "sync" == key || !newData.contains(key) || newData.at(key) == oldValue)
+        if ("version" == key || "sync" == key || "checksum" == key || !newData.contains(key) || newData.at(key) == oldValue)
+        {
+            continue;
+        }
+
+        if (!installTimeCollected && PACKAGES_TABLE == table && "installed" == key && installTimeNewlyCollected(oldValue, newData.at(key)))
         {
             continue;
         }
@@ -316,11 +330,9 @@ static bool onlyVolatileFieldsChanged(ReturnTypeCallback result, const nlohmann:
         {
             return false;
         }
-
-        anyVolatileChange = true;
     }
 
-    return anyVolatileChange;
+    return true;
 }
 
 // Without a socket inode (Windows, macOS), sessions sharing a local address are told apart by the
@@ -456,10 +468,8 @@ void Syscollector::processEvent(ReturnTypeCallback result, const nlohmann::json&
         newData.erase("state");
     }
 
-    // The state document above is refreshed on every scan so the inventory stays current, but a
-    // scan where only the volatile counters moved is not reported as a change: that noise is what
-    // makes these fields unusable on the stateless path.
-    if (m_notify && tableHasNotifiableBaseline(table) && !onlyVolatileFieldsChanged(result, data, table))
+    // The state document above is still refreshed, so it carries the new counters and checksum.
+    if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged(result, data, table, m_packagesInstallTimeCollected))
     {
         nlohmann::json stateless;
 
@@ -469,6 +479,12 @@ void Syscollector::processEvent(ReturnTypeCallback result, const nlohmann::json&
         auto [oldData, oldVersion] = (result == MODIFIED) ? ecsData(data["old"], table, false) : std::make_pair(nlohmann::json{}, uint64_t(0));
 
         auto changedFields = addPreviousFields(newData, oldData);
+
+        // Both rows give the same document, as when an older agent stored a value in another format.
+        if (MODIFIED == result && changedFields.empty())
+        {
+            return;
+        }
 
         stateless["data"] = newData;
         stateless["data"]["event"]["changed_fields"] = changedFields;
@@ -1437,17 +1453,52 @@ nlohmann::json Syscollector::ecsUsersData(const nlohmann::json& originalData, bo
 {
     nlohmann::json ret;
 
+    // -1 means the platform does not provide the number; report null so it is not read as a real value.
+    const auto setNumberOrNull = [&](const std::string & path, const std::string & key)
+    {
+        if (createFields || originalData.contains(key))
+        {
+            const nlohmann::json::json_pointer pointer(path);
+            const auto notCollected = !originalData.contains(key) || originalData[key] == -1 || originalData[key] == "-1" ||
+                                      originalData[key] == EMPTY_VALUE || originalData[key] == UNKNOWN_VALUE;
+            ret[pointer] = notCollected ? nlohmann::json(nullptr) : originalData[key];
+        }
+    };
+
+    // Windows does not collect is_hidden/is_remote and stores -1; a real 0/1 (Linux, macOS) must still map to false/true.
+    const auto setBooleanOrNull = [&](const std::string & path, const std::string & key)
+    {
+        if (originalData.contains(key) && (originalData[key] == -1 || originalData[key] == "-1"))
+        {
+            ret[nlohmann::json::json_pointer(path)] = nullptr;
+        }
+        else
+        {
+            setJsonField(ret, originalData, path, key, createFields, true);
+        }
+    };
+
     setJsonFieldArray(ret, originalData, "/host/ip", "host_ip", createFields);
     setJsonField(ret, originalData, "/login/status", "login_status", createFields, true);
     setJsonField(ret, originalData, "/login/tty", "login_tty", createFields);
     setJsonField(ret, originalData, "/login/type", "login_type", createFields);
-    setJsonField(ret, originalData, "/process/pid", "process_pid", createFields);
-    setJsonField(ret, originalData, "/user/auth_failures/count", "user_auth_failed_count", createFields);
+    setNumberOrNull("/process/pid", "process_pid");
+    setNumberOrNull("/user/auth_failures/count", "user_auth_failed_count");
     setJsonField(ret, originalData, "/user/auth_failures/timestamp", "user_auth_failed_timestamp", createFields);
     setJsonField(ret, originalData, "/user/created", "user_created", createFields);
     setJsonField(ret, originalData, "/user/full_name", "user_full_name", createFields);
-    setJsonField(ret, originalData, "/user/group/id", "user_group_id", createFields);
-    setJsonField(ret, originalData, "/user/group/id_signed", "user_group_id_signed", createFields);
+
+    // An unknown primary group id can arrive as UINT32_MAX (macOS) as well as -1.
+    if (originalData.contains("user_group_id") && originalData["user_group_id"] == std::numeric_limits<std::uint32_t>::max())
+    {
+        ret[nlohmann::json::json_pointer("/user/group/id")] = nullptr;
+    }
+    else
+    {
+        setNumberOrNull("/user/group/id", "user_group_id");
+    }
+
+    setNumberOrNull("/user/group/id_signed", "user_group_id_signed");
     setJsonFieldArray(ret, originalData, "/user/groups", "user_groups", createFields);
     setJsonField(ret, originalData, "/user/home", "user_home", createFields);
 
@@ -1475,18 +1526,53 @@ nlohmann::json Syscollector::ecsUsersData(const nlohmann::json& originalData, bo
         }
     }
 
-    setJsonField(ret, originalData, "/user/is_hidden", "user_is_hidden", createFields, true);
-    setJsonField(ret, originalData, "/user/is_remote", "user_is_remote", createFields, true);
+    setBooleanOrNull("/user/is_hidden", "user_is_hidden");
+    setBooleanOrNull("/user/is_remote", "user_is_remote");
     setJsonField(ret, originalData, "/user/last_login", "user_last_login", createFields);
     setJsonField(ret, originalData, "/user/name", "user_name", createFields);
     setJsonField(ret, originalData, "/user/password/expiration_date", "user_password_expiration_date", createFields);
     setJsonField(ret, originalData, "/user/password/hash_algorithm", "user_password_hash_algorithm", createFields);
-    setJsonField(ret, originalData, "/user/password/inactive_days", "user_password_inactive_days", createFields);
-    setJsonField(ret, originalData, "/user/password/last_change", "user_password_last_change", createFields);
-    setJsonField(ret, originalData, "/user/password/max_days_between_changes", "user_password_max_days_between_changes", createFields);
-    setJsonField(ret, originalData, "/user/password/min_days_between_changes", "user_password_min_days_between_changes", createFields);
+    setNumberOrNull("/user/password/inactive_days", "user_password_inactive_days");
+
+    // last_change <= 0 means no recorded change date.
+    if (createFields || originalData.contains("user_password_last_change"))
+    {
+        const nlohmann::json::json_pointer lastChangePointer("/user/password/last_change");
+        const nlohmann::json::json_pointer lastSetTimePointer("/user/password/last_set_time");
+        ret[lastChangePointer] = nullptr;
+        ret[lastSetTimePointer] = nullptr;
+
+        if (originalData.contains("user_password_last_change") && originalData["user_password_last_change"].is_number())
+        {
+            const auto lastChange = originalData["user_password_last_change"].get<int64_t>();
+
+            if (lastChange > 0)
+            {
+                // The indexer maps last_change as a 32-bit integer; a larger value (from 2038-01-19) makes it reject the whole document.
+                if (lastChange <= std::numeric_limits<int32_t>::max())
+                {
+                    ret[lastChangePointer] = originalData["user_password_last_change"];
+                }
+
+                // A 32-bit time_t cannot represent values from 2038-01-19, so last_set_time stays null.
+                if (lastChange <= std::numeric_limits<uint32_t>::max() &&
+                        lastChange <= static_cast<int64_t>(std::numeric_limits<std::time_t>::max()))
+                {
+                    const auto lastSetTime = Utils::rawTimestampToISO8601(static_cast<uint32_t>(lastChange));
+
+                    if (!lastSetTime.empty())
+                    {
+                        ret[lastSetTimePointer] = lastSetTime;
+                    }
+                }
+            }
+        }
+    }
+
+    setNumberOrNull("/user/password/max_days_between_changes", "user_password_max_days_between_changes");
+    setNumberOrNull("/user/password/min_days_between_changes", "user_password_min_days_between_changes");
     setJsonField(ret, originalData, "/user/password/status", "user_password_status", createFields);
-    setJsonField(ret, originalData, "/user/password/warning_days_before_expiration", "user_password_warning_days_before_expiration", createFields);
+    setNumberOrNull("/user/password/warning_days_before_expiration", "user_password_warning_days_before_expiration");
     setJsonFieldArray(ret, originalData, "/user/roles", "user_roles", createFields);
     setJsonField(ret, originalData, "/user/shell", "user_shell", createFields);
     setJsonField(ret, originalData, "/user/type", "user_type", createFields);
@@ -1595,8 +1681,8 @@ nlohmann::json Syscollector::ecsBrowserExtensionsData(const nlohmann::json& orig
     setJsonField(ret, originalData, "/package/from_webstore", "package_from_webstore", createFields, true);
     setJsonField(ret, originalData, "/package/id", "package_id", createFields);
 
-    // package_installed is kept as the raw collector string through dbsync (TEXT column,
-    // compared/stored as-is) and only converted to an epoch integer here, for ECS compatibility.
+    // The collector sends an ISO 8601 date. Rows stored by older agents hold epoch seconds, which
+    // the index would read as milliseconds, so those are converted here.
     if (createFields || originalData.contains("package_installed"))
     {
         const nlohmann::json::json_pointer pointer("/package/installed");
@@ -1604,17 +1690,19 @@ nlohmann::json Syscollector::ecsBrowserExtensionsData(const nlohmann::json& orig
 
         if (originalData.contains("package_installed") && originalData["package_installed"].is_string())
         {
-            const auto& timestampStr = originalData["package_installed"].get<std::string>();
+            const auto& timestampStr = originalData["package_installed"].get_ref<const std::string&>();
 
             if (!timestampStr.empty() && timestampStr != " " && timestampStr != "0")
             {
-                try
+                // Anything else must already be an ISO 8601 date: the index rejects the whole document otherwise.
+                // Epoch seconds fit in 10 digits; a longer value (e.g. milliseconds) would give a year past 9999.
+                const auto isDigits {Utils::isNumber(timestampStr)};
+                const auto converted {isDigits ? (timestampStr.size() <= 10 ? Utils::rawTimestampToISO8601(std::string_view {timestampStr}) : std::string {})
+                                      : Utils::normalizeTimestampISO8601(timestampStr)};
+
+                if (!converted.empty())
                 {
-                    installed = std::stoll(timestampStr);
-                }
-                catch (const std::exception&)
-                {
-                    installed = nullptr;
+                    installed = converted;
                 }
             }
         }
@@ -2270,13 +2358,21 @@ void Syscollector::scan()
 
     // Before any task opens a transaction: the dispatch threads read this set while one is open.
     loadTablesWithoutBaseline();
+    // A key never written, or one that cannot be read, counts as version 0.
+    int64_t installTimeVersion {0};
+    getMetadataValue(SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY, installTimeVersion);
+    m_packagesInstallTimeCollected = installTimeVersion >= m_packagesInstallTimeVersion;
 
     // TRY_CATCH_TASK, plus the baseline of the task's tables once it has completed. Recorded only
     // for a task that ran to the end with every row written: one skipped by a stop, cut short by an
     // exception or with rows DBSync could not write may have left its table partly filled, and the
     // rows its next scan inserts are not changes either.
-    const auto runScanTask = [this](void (Syscollector::*task)(), const std::vector<std::string>& tables)
+    // taskRanToEnd: the last task was not stopped and threw nothing, even if some rows failed.
+    bool taskRanToEnd {false};
+    const auto runScanTask = [this, &taskRanToEnd](void (Syscollector::*task)(), const std::vector<std::string>& tables)
     {
+        taskRanToEnd = false;
+
         if (m_stopping.load())
         {
             return false;
@@ -2298,6 +2394,7 @@ void Syscollector::scan()
         {
             (this->*task)();
             m_scanErrors.succeeded(taskKey);
+            taskRanToEnd = true;
         }
         catch (const std::exception& ex)
         {
@@ -2327,6 +2424,16 @@ void Syscollector::scan()
     const bool osScanned = runScanTask(&Syscollector::scanOs, {OS_TABLE});
     runScanTask(&Syscollector::scanNetwork, {NET_IFACE_TABLE, NET_PROTOCOL_TABLE, NET_ADDRESS_TABLE});
     const bool packagesScanned = runScanTask(&Syscollector::scanPackages, {PACKAGES_TABLE});
+    const bool packagesRanToEnd = taskRanToEnd;
+
+    // Only between tasks: the dispatch threads read the flag while the packages transaction is open.
+    // A row DBSync could not write does not hold it back, or a persistent one would keep the mute on.
+    if (packagesRanToEnd && m_packages && !m_packagesInstallTimeCollected
+            && updateMetadataValue(SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY, m_packagesInstallTimeVersion))
+    {
+        m_packagesInstallTimeCollected = true;
+    }
+
     [[maybe_unused]] const bool hotfixesScanned = runScanTask(&Syscollector::scanHotfixes, {HOTFIXES_TABLE});
     runScanTask(&Syscollector::scanPorts, {PORTS_TABLE});
     runScanTask(&Syscollector::scanProcesses, {PROCESSES_TABLE});

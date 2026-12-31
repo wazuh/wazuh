@@ -47,6 +47,7 @@ def test_grammar_errors(resolver, text, line):
         resolver.parse_env(data, "/f")
     assert (caught.value.path, caught.value.line) == ("/f", line)
     assert str(caught.value) == f"/f:{line}"
+    assert caught.value.reason == ("A is already set in line 1" if text == "A=1\nA=2" else "not a NAME=value line")
 
 
 def test_syntax_error_never_prints_the_value(resolver, sandbox):
@@ -98,6 +99,12 @@ def test_malformed_file_contributes_nothing(resolver, sandbox):
     lookup, report = build(resolver, sandbox, {}, local="A=1\nbroken\n")
     assert lookup.get("A") is None and not lookup.inputs_accepted
     assert report.problems == [("INVALID", f"{sandbox.conf}/local.env:2", "not a NAME=value line")]
+
+
+def test_name_given_twice_is_reported_as_such(resolver, sandbox):
+    lookup, report = build(resolver, sandbox, {}, local=f"A=1\n# note\nB=2\nA={SECRET}\n")
+    assert lookup.get("A") is None and lookup.get("B") is None and not lookup.inputs_accepted
+    assert report.problems == [("INVALID", f"{sandbox.conf}/local.env:4", "A is already set in line 1")]
 
 
 def test_indexer_export_may_have_its_group_but_not_group_write(resolver, sandbox):

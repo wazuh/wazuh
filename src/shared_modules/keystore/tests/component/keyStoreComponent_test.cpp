@@ -17,6 +17,7 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -50,6 +51,27 @@ TEST(KeyStoreComponentTest, TestPutGet)
     ASSERT_EQ(out, "value1");
     Keystore::get("default", "key2", out);
     ASSERT_EQ(out, "value2");
+}
+
+TEST(KeyStoreComponentTest, TestTheVersionKeyIsReserved)
+{
+    std::filesystem::remove_all(DATABASE_PATH);
+    Keystore::put("default", "key1", "value1");
+
+    // The version row is stored in clear: it is refused by name instead of failing to decrypt.
+    std::string out;
+    EXPECT_THROW(Keystore::get("default", KS_VERSION_FIELD, out), std::invalid_argument);
+    EXPECT_EQ(out, "");
+    EXPECT_THROW(Keystore::get("default", KS_VERSION_FIELD), std::invalid_argument);
+
+    // Nor can it be written: the stamp stays what the keystore put there.
+    EXPECT_THROW(Keystore::put("default", KS_VERSION_FIELD, "9"), std::invalid_argument);
+    EXPECT_EQ(getKeystoreVersion(), KS_VERSION);
+
+    // Refused before the database is opened, so also for a family that does not exist.
+    EXPECT_THROW(Keystore::get("missing", KS_VERSION_FIELD, out), std::invalid_argument);
+    auto keystoreDB = Utils::RocksDBWrapper(DATABASE_PATH, false);
+    EXPECT_FALSE(keystoreDB.columnExists("missing"));
 }
 
 TEST(KeyStoreComponentTest, TestGetDoesNotCreateColumnFamily)

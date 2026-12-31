@@ -76,6 +76,7 @@ void HandleSecureMessage(const message_t *message, w_indexed_queue_t * control_m
 bool discard_legacy_agent_message(const char* msg, const char* agent_id);
 void remoted_module_control_config(remoted_module_config_t *rm_config);
 void w_remoted_check_tls_files(const remoted_module_config_t *rm_config);
+void w_remoted_check_tls_material(const remoted_module_config_t *rm_config);
 
 /* Setup/teardown */
 
@@ -5857,6 +5858,38 @@ void test_w_remoted_check_tls_files_ok(void** state)
     w_remoted_check_tls_files(&rm_config);
 }
 
+/* Tests w_remoted_check_tls_material: files that are readable but do not load stop remoted before the
+ * PID file is written, with the message of the configuration test. */
+
+void test_w_remoted_check_tls_material_loads(void** state)
+{
+    (void) state;
+    remoted_module_config_t rm_config;
+    tls_files_config(&rm_config);
+
+    will_return(__wrap_remoted_module_validate_tls, NULL);
+    will_return(__wrap_remoted_module_validate_tls, 0);
+
+    // No expect_string for __wrap__merror_exit: exiting here fails the test.
+    w_remoted_check_tls_material(&rm_config);
+}
+
+void test_w_remoted_check_tls_material_refused(void** state)
+{
+    (void) state;
+    remoted_module_config_t rm_config;
+    tls_files_config(&rm_config);
+
+    will_return(__wrap_remoted_module_validate_tls,
+                "The configured TLS private key '" TLS_FILES_TEST_KEY "' cannot be loaded (key values mismatch)");
+    will_return(__wrap_remoted_module_validate_tls, -1);
+    expect_string(__wrap__merror_exit, formatted_msg,
+                  "Cannot start the HTTPS agent listener: The configured TLS private key '" TLS_FILES_TEST_KEY
+                  "' cannot be loaded (key values mismatch).");
+
+    expect_assert_failure(w_remoted_check_tls_material(&rm_config));
+}
+
 // Paths are taken as configured: an absolute host path is probed and reported verbatim, like a relative one.
 void test_w_remoted_check_tls_files_absolute_paths(void** state)
 {
@@ -6839,6 +6872,8 @@ int main(void)
         // Tests w_remoted_validate_module_config
         cmocka_unit_test(test_w_remoted_validate_module_config_tls_loads),
         cmocka_unit_test(test_w_remoted_validate_module_config_tls_refused),
+        cmocka_unit_test(test_w_remoted_check_tls_material_loads),
+        cmocka_unit_test(test_w_remoted_check_tls_material_refused),
         // Tests w_remoted_check_tls_files
         cmocka_unit_test(test_w_remoted_check_tls_files_ok),
         cmocka_unit_test(test_w_remoted_check_tls_files_cert_missing),

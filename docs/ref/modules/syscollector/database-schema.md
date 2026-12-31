@@ -70,7 +70,7 @@ CREATE TABLE dbsync_osinfo (
     PRIMARY KEY (os_name, os_version)) WITHOUT ROWID;
 ```
 
-`os_display_version` replaced `os_distribution_release`. The database is persistent, so an agent upgraded from an earlier 5.0.0 package renames the column in place on start (`UPGRADE_SQL_STATEMENTS` in `syscollectorTablesDef.hpp`, applied by DBSync through `PRAGMA user_version`) and keeps its stored rows. A database the upgrade cannot be applied to is created again instead, Syscollector logs the reason as a warning, and the next scan fills it. A transient error (a busy or locked database, a full disk) keeps the database for the next start to upgrade. A database written by a newer version is also created again, but only by agents that include this handling: downgrading to an earlier 5.0.0 package keeps the newer database, and its OS inventory fails until `local.db` is deleted.
+If DBSync cannot use the stored database with this schema, it creates the database again; Syscollector logs the reason as a warning and the next scan fills it.
 
 **Key Fields:**
 - `os_name`, `os_version`: Composite primary key identifying the operating system
@@ -133,7 +133,7 @@ CREATE TABLE dbsync_packages(
 **Key Fields:**
 - Composite primary key: `(name,version_,architecture,type,path)`
 - `size`: Package size in bytes
-- `installed`: Installation timestamp
+- `installed`: Installation time as an ISO 8601 date. deb, npm and pypi keep no install time, so it is the modification time of what is created when the package is installed: the package's `.list` file in `/var/lib/dpkg/info/` (deb), the package folder (npm) or its `.dist-info`/`.egg-info` directory (pypi). For deb it reflects the last install, upgrade or reinstall; for npm and pypi, when the installed version was installed, since reinstalling the same version may keep the earlier time. Packages that come with a system image, or folders copied or extracted with their original times, show those times instead. An entry added or removed directly inside the npm package folder or the pypi metadata directory after the install (for example a nested `node_modules` created by a later install) moves the time to that change. Homebrew takes it from the `time` of the package's `INSTALL_RECEIPT.json`. On Windows, an npm or pypi package whose `package.json` or metadata file path is longer than 260 characters is not reported at all, so its time is never left unknown for that reason. A time after 9999-12-31T23:59:59Z, which an ISO 8601 date cannot hold, is also stored as unknown
 - `type`: Package type (rpm, deb, msi, etc.)
 
 ---
@@ -479,10 +479,13 @@ The same table also holds module-wide markers, stored in `last_sync_time` under 
 - `first_scan_completed`: time the first inventory scan finished; the wodle waits for it before its first synchronization (query `get_first_scan_completed`)
 - `first_sync_completed`: time the first synchronization succeeded, and again when a resend under a new agent ID completes (query `get_first_sync_completed`)
 - `vd_first_sync_completed`: time the first vulnerability detection synchronization landed. While it is `0` the VD session is sent as the first one (`VDFIRST`), afterwards as `VDSYNC`; DataContext is not built until it is set. It is reset to `0` before the VD tables are resent under a new agent ID (query `get_vd_first_sync_completed`)
+- `packages_install_time_version`: which package install times the agent collected in its last packages scan that ran to the end (`0`, or no key, for those of 5.0.x; `1` when it also collects those of dpkg, Homebrew, npm and pypi packages). While it is lower than the running build's, as on the first packages scan after an upgrade that collects more of them, a package `installed` that goes from unknown to a date raises no stateless event
 - `synced_agent_id`: Agent ID under which the manager holds this module's whole inventory; when the agent's current ID differs (for example, after re-enrolling), Syscollector resends every table
 - `vd_synced_agent_id`: Agent ID under which the vulnerability detection tables (OS, packages and, on Windows, hotfixes) were last resent during a resend still in progress
 - `synced_agent_id:<table>`: Agent ID under which that table was last resent during a resend still in progress, so a resend cut short by a restart or by a failed table resumes with the tables still pending
 
 The last two are reset to `0` once `synced_agent_id` records the new ID.
+- `scan_baseline:<table>`: time the table last completed a scan while its collector was enabled. Until it is set, the table's changes produce no stateless events when `notify_first_scan` is `no`; it is cleared together with the table
+- `vd_lane_rearm`: `1` while the vulnerability detection tables must be resent as a first scan (`VDFIRST`) once their synchronization is enabled again (set when OS or packages, or hotfixes on Windows, is disabled), `0` otherwise
 
 ---

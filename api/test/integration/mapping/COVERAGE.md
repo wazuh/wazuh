@@ -152,7 +152,7 @@ One row per operation of `api/api/spec/spec.yaml`, one column per case the opera
 | `PUT /security/roles/{role_id}` | ✓ | ✓ | ✓ | ✓ | · | ✓ | ✓ | ✓ | auth_endpoints, hardening_endpoints, rbac_black_security_endpoints, rbac_white_all_endpoints, rbac_white_security_endpoints, security_PUT_endpoints |
 | `GET /security/rules` | ✓ | ✓ | ✓ | ✓ | · | ✓ | · | · | auth_endpoints, rbac_black_security_endpoints, rbac_white_all_endpoints, rbac_white_security_endpoints, security_GET_endpoints, security_PUT_endpoints |
 | `POST /security/rules` | ✓ | ✓ | ✓ | ✓ | · | ✓ | ✓ | ✓ | auth_endpoints, hardening_endpoints, rbac_white_all_endpoints, security_POST_endpoints |
-| `DELETE /security/rules` | ✓ | ✓ | ✓ | ✓ | · | ✓ | · | · | auth_endpoints, rbac_black_security_endpoints, rbac_white_all_endpoints, rbac_white_security_endpoints, security_DELETE_endpoints |
+| `DELETE /security/rules` | ✓ | ✓ | ✓ | ✓ | · | ✓ | · | · | auth_endpoints, rbac_black_security_endpoints, rbac_white_all_endpoints, rbac_white_security_endpoints, security_DELETE_endpoints, security_POST_endpoints |
 | `PUT /security/rules/{rule_id}` | ✓ | ✓ | ✓ | ✓ | · | ✓ | ✓ | ✓ | auth_endpoints, hardening_endpoints, rbac_black_security_endpoints, rbac_white_all_endpoints, rbac_white_security_endpoints, security_PUT_endpoints |
 | `GET /security/policies` | ✓ | ✓ | ✓ | ✓ | · | ✓ | · | · | auth_endpoints, rbac_black_security_endpoints, rbac_white_all_endpoints, rbac_white_security_endpoints, security_GET_endpoints, security_PUT_endpoints |
 | `POST /security/policies` | ✓ | ✓ | ✓ | ✓ | · | ✓ | ✓ | ✓ | auth_endpoints, hardening_endpoints, rbac_black_security_endpoints, rbac_white_all_endpoints, rbac_white_security_endpoints, security_POST_endpoints |

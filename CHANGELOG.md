@@ -39,6 +39,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Added `user.password.last_set_time` to the Syscollector users inventory with the date of the last password change. |
 
 #### Changed
 
@@ -57,11 +58,14 @@
 | Issue | Comment |
 |-------|---------|
 | [#38857](https://github.com/wazuh/wazuh/issues/38857) | Removed manager-probing dead code from the agent's execd. |
+| [#39305](https://github.com/wazuh/wazuh/issues/39305) | Removed dead C++ code from the agent modules. |
 
 #### Fixed
 
 | Issue | Comment |
 |-------|---------|
+| [#40246](https://github.com/wazuh/wazuh/issues/40246) | Fixed running `dpkg -i` again after an interrupted Debian agent upgrade leaving the agent without its key and configuration. |
+| [#40246](https://github.com/wazuh/wazuh/issues/40246) | Fixed running `dpkg -i` again after an interrupted Debian agent install leaving the package template in `ossec.conf` instead of the generated configuration. |
 | [#39179](https://github.com/wazuh/wazuh/issues/39179) | Reported a network interface type on macOS for tunnel and virtual interfaces (gif, stf, utun, VLAN, bridge, cellular) instead of leaving them blank. |
 | [#39169](https://github.com/wazuh/wazuh/issues/39169) | Reported per-process CPU time (`utime`, `stime`) and process state on macOS instead of leaving them empty or `unknown`. |
 | [#39182](https://github.com/wazuh/wazuh/issues/39182) | Reported launchd `ProgramArguments`, `WatchPaths` and `QueueDirectories` on macOS as one array element per plist entry instead of a single space-joined string. |
@@ -69,7 +73,14 @@
 | [#39866](https://github.com/wazuh/wazuh/issues/39866) | Removed trivial compiler warnings from the agent build. |
 | [#40012](https://github.com/wazuh/wazuh/issues/40012) | Reported the CPU name on arm64 and POWER Linux agents, whose `/proc/cpuinfo` has no `model name`, instead of leaving it empty. |
 | [#40909](https://github.com/wazuh/wazuh/issues/40909) | Fixed Logcollector and FIM computing wrong sizes for files of 4 GiB or more on Windows. |
+| [#41806](https://github.com/wazuh/wazuh/issues/41806) | Fixed Chromium-based browser extensions showing an install date in January 1970 in the inventory. |
+| [#41806](https://github.com/wazuh/wazuh/issues/41806) | Reported the install time of Debian and Ubuntu, Homebrew, npm and Python (pypi) packages instead of leaving it empty. |
 | [#42618](https://github.com/wazuh/wazuh/issues/42618) | Fixed the ports inventory of Windows and macOS agents reporting a single row for all the sessions a server accepts on one port and for all the processes bound to one address. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting a Windows group id that changed with group membership. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting a fixed `cmd.exe` shell for Windows users. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting unexpanded home paths for Windows service accounts. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting no account status for Windows users. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting values it does not collect as `0` or `-1` instead of null. |
 
 ## Prior versions
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <atomic>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -56,6 +57,13 @@ inline std::vector<std::reference_wrapper<const json::Json>> parallelReadRefs(kv
     start.store(true, std::memory_order_release);
     for (auto& t : ths) t.join();
     return refs;
+}
+
+// A KVDB called `name` whose only entry is "k" -> `value`.
+inline cm::store::dataType::KVDB kvdbWith(const std::string& name, const std::string& value)
+{
+    const std::string content = R"({"k":")" + value + R"("})";
+    return cm::store::dataType::KVDB {"85853f26-5779-469b-86c4-c47ee7d400b4", name, json::Json {content.c_str()}, true};
 }
 } // namespace
 
@@ -405,4 +413,349 @@ TEST_F(KVDB_Manager_Unit, ParallelSameNs_DifferentDb_Isolated)
     for (int i = 0; i < kThreads; ++i) EXPECT_EQ(std::addressof(refsC[i].get()), std::addressof(c));
     for (int i = 0; i < kThreads; ++i) EXPECT_EQ(std::addressof(refsT[i].get()), std::addressof(t));
     EXPECT_NE(std::addressof(c), std::addressof(t));
+}
+
+// An invalidated KVDB is read again from the store even while a handler of the old copy is alive.
+TEST_F(KVDB_Manager_Unit, InvalidateMakesTheNextRequestReadTheStore)
+{
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsId {"ns"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> reader;
+
+    ON_CALL(reader, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsId));
+    EXPECT_CALL(reader, getKVDBByName("db"))
+        .WillOnce(::testing::Return(kvdbWith("db", "v1")))
+        .WillOnce(::testing::Return(kvdbWith("db", "v2")));
+
+    auto before = mgr.getKVDBHandler(reader, "db");
+    mgr.invalidate(nsId, "db");
+    auto after = mgr.getKVDBHandler(reader, "db");
+
+    EXPECT_EQ(after->get("k"), json::Json {"\"v2\""});
+    // A handler keeps the copy it was created with
+    EXPECT_EQ(before->get("k"), json::Json {"\"v1\""});
+
+    // The new copy is the cached one from here on: a third read of the store would fail the expectation above
+    auto again = mgr.getKVDBHandler(reader, "db");
+    EXPECT_EQ(std::addressof(again->get("k")), std::addressof(after->get("k")));
+}
+
+// Invalidating one KVDB leaves the other KVDBs of its namespace, and the other namespaces, cached.
+TEST_F(KVDB_Manager_Unit, InvalidateLeavesOtherKvdbsAndNamespacesCached)
+{
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsA {"nsA"};
+    cm::store::NamespaceId nsB {"nsB"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> readerA, readerB;
+
+    ON_CALL(readerA, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsA));
+    ON_CALL(readerB, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsB));
+    EXPECT_CALL(readerA, getKVDBByName("db")).Times(2).WillRepeatedly(::testing::Return(kvdbWith("db", "a")));
+    EXPECT_CALL(readerA, getKVDBByName("other")).Times(1).WillOnce(::testing::Return(kvdbWith("other", "a")));
+    EXPECT_CALL(readerB, getKVDBByName("db")).Times(1).WillOnce(::testing::Return(kvdbWith("db", "b")));
+
+    auto hDb = mgr.getKVDBHandler(readerA, "db");
+    auto hOther = mgr.getKVDBHandler(readerA, "other");
+    auto hDbB = mgr.getKVDBHandler(readerB, "db");
+
+    mgr.invalidate(nsA, "db");
+
+    auto hDb2 = mgr.getKVDBHandler(readerA, "db");
+    auto hOther2 = mgr.getKVDBHandler(readerA, "other");
+    auto hDbB2 = mgr.getKVDBHandler(readerB, "db");
+
+    EXPECT_NE(std::addressof(hDb2->get("k")), std::addressof(hDb->get("k")));
+    EXPECT_EQ(std::addressof(hOther2->get("k")), std::addressof(hOther->get("k")));
+    EXPECT_EQ(std::addressof(hDbB2->get("k")), std::addressof(hDbB->get("k")));
+}
+
+// Invalidating a namespace drops every KVDB of that namespace and nothing else.
+TEST_F(KVDB_Manager_Unit, InvalidateNamespaceDropsOnlyThatNamespace)
+{
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsA {"nsA"};
+    cm::store::NamespaceId nsB {"nsB"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> readerA, readerB;
+
+    ON_CALL(readerA, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsA));
+    ON_CALL(readerB, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsB));
+    EXPECT_CALL(readerA, getKVDBByName("db")).Times(2).WillRepeatedly(::testing::Return(kvdbWith("db", "a")));
+    EXPECT_CALL(readerA, getKVDBByName("other")).Times(2).WillRepeatedly(::testing::Return(kvdbWith("other", "a")));
+    EXPECT_CALL(readerB, getKVDBByName("db")).Times(1).WillOnce(::testing::Return(kvdbWith("db", "b")));
+
+    auto hDb = mgr.getKVDBHandler(readerA, "db");
+    auto hOther = mgr.getKVDBHandler(readerA, "other");
+    auto hDbB = mgr.getKVDBHandler(readerB, "db");
+
+    mgr.invalidateNamespace(nsA);
+
+    auto hDb2 = mgr.getKVDBHandler(readerA, "db");
+    auto hOther2 = mgr.getKVDBHandler(readerA, "other");
+    auto hDbB2 = mgr.getKVDBHandler(readerB, "db");
+
+    EXPECT_NE(std::addressof(hDb2->get("k")), std::addressof(hDb->get("k")));
+    EXPECT_NE(std::addressof(hOther2->get("k")), std::addressof(hOther->get("k")));
+    EXPECT_EQ(std::addressof(hDbB2->get("k")), std::addressof(hDbB->get("k")));
+}
+
+// Invalidating something that was never loaded keeps what is loaded.
+TEST_F(KVDB_Manager_Unit, InvalidateOfSomethingNeverLoadedKeepsTheLoadedKvdbs)
+{
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsId {"ns"};
+    cm::store::NamespaceId unknownNs {"unknown"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> reader;
+
+    ON_CALL(reader, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsId));
+    EXPECT_CALL(reader, getKVDBByName("db")).Times(1).WillOnce(::testing::Return(kvdbWith("db", "v1")));
+
+    auto h1 = mgr.getKVDBHandler(reader, "db");
+
+    EXPECT_NO_THROW(mgr.invalidate(nsId, "missing"));
+    EXPECT_NO_THROW(mgr.invalidate(unknownNs, "db"));
+    EXPECT_NO_THROW(mgr.invalidateNamespace(unknownNs));
+
+    auto h2 = mgr.getKVDBHandler(reader, "db");
+    EXPECT_EQ(std::addressof(h2->get("k")), std::addressof(h1->get("k")));
+}
+
+// A copy read from the store while a change is announced may be the old content: its caller gets it, the cache
+// does not, so the next request reads the store even though that first handler is still alive.
+void expectCopyReadAcrossIsNotCached(
+    const std::function<void(kvdbstore::KVDBManager&, const cm::store::NamespaceId&)>& announceChange)
+{
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsId {"ns"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> reader;
+
+    ON_CALL(reader, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsId));
+    EXPECT_CALL(reader, getKVDBByName("db"))
+        .WillOnce(::testing::Invoke(
+            [&](const std::string&)
+            {
+                // The store changes, and the change is announced, after this read took the old content
+                announceChange(mgr, nsId);
+                return kvdbWith("db", "old");
+            }))
+        .WillOnce(::testing::Return(kvdbWith("db", "new")));
+
+    auto racing = mgr.getKVDBHandler(reader, "db");
+    EXPECT_EQ(racing->get("k"), json::Json {"\"old\""});
+
+    auto next = mgr.getKVDBHandler(reader, "db");
+    EXPECT_EQ(next->get("k"), json::Json {"\"new\""});
+}
+
+TEST_F(KVDB_Manager_Unit, CopyReadAcrossAnInvalidationIsNotCached)
+{
+    expectCopyReadAcrossIsNotCached([](auto& mgr, const auto& nsId) { mgr.invalidate(nsId, "db"); });
+}
+
+TEST_F(KVDB_Manager_Unit, CopyReadAcrossANamespaceInvalidationIsNotCached)
+{
+    expectCopyReadAcrossIsNotCached([](auto& mgr, const auto& nsId) { mgr.invalidateNamespace(nsId); });
+}
+
+// The rename of another KVDB of the namespace is announced under its old and new names, never under this one
+TEST_F(KVDB_Manager_Unit, CopyReadAcrossTheInvalidationOfAnotherKvdbIsNotCached)
+{
+    expectCopyReadAcrossIsNotCached([](auto& mgr, const auto& nsId) { mgr.invalidate(nsId, "other"); });
+}
+
+TEST_F(KVDB_Manager_Unit, CopyReadAcrossAnInvalidationInAnotherNamespaceIsNotCached)
+{
+    expectCopyReadAcrossIsNotCached([](auto& mgr, const auto&)
+                                    { mgr.invalidateNamespace(cm::store::NamespaceId {"other"}); });
+}
+
+TEST_F(KVDB_Manager_Unit, CopyReadAcrossSeveralInvalidationsIsNotCached)
+{
+    expectCopyReadAcrossIsNotCached(
+        [](auto& mgr, const auto& nsId)
+        {
+            mgr.invalidate(nsId, "db");
+            mgr.invalidate(nsId, "db");
+            mgr.invalidateNamespace(nsId);
+        });
+}
+
+// While a read that started before the change is on its way back, another build loads the new content. The late
+// copy goes to its caller and does not take the place of the newer one.
+TEST_F(KVDB_Manager_Unit, CopyReadAcrossAnInvalidationDoesNotReplaceANewerLoadedCopy)
+{
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsId {"ns"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> reader;
+    std::shared_ptr<kvdbstore::IKVDBHandler> newer;
+
+    ON_CALL(reader, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsId));
+    EXPECT_CALL(reader, getKVDBByName("db"))
+        .WillOnce(::testing::Invoke(
+            [&](const std::string&)
+            {
+                // After this read took the old content: the change is announced and another build loads the new one
+                mgr.invalidate(nsId, "db");
+                newer = mgr.getKVDBHandler(reader, "db");
+                return kvdbWith("db", "old");
+            }))
+        .WillOnce(::testing::Return(kvdbWith("db", "new")));
+
+    auto late = mgr.getKVDBHandler(reader, "db");
+    ASSERT_NE(newer, nullptr);
+    EXPECT_EQ(late->get("k"), json::Json {"\"old\""});
+    EXPECT_EQ(newer->get("k"), json::Json {"\"new\""});
+
+    // The newer copy is still the cached one: the same map, and the store is not read a third time
+    auto next = mgr.getKVDBHandler(reader, "db");
+    EXPECT_EQ(&next->get("k"), &newer->get("k"));
+    EXPECT_NE(&next->get("k"), &late->get("k"));
+}
+
+// Several builds are reading the store when one change is announced: none of their copies is cached, each build
+// holds its own, and the next request reads the store.
+TEST_F(KVDB_Manager_Unit, SeveralReadsInterruptedByOneInvalidationAreNotCached)
+{
+    constexpr int kInterrupted = 3;
+
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsId {"ns"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> reader;
+    std::atomic<int> reads {0};
+    std::promise<void> changeAnnounced;
+    const std::shared_future<void> announced = changeAnnounced.get_future().share();
+
+    ON_CALL(reader, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsId));
+    ON_CALL(reader, getKVDBByName("db"))
+        .WillByDefault(::testing::Invoke(
+            [&](const std::string&)
+            {
+                if (++reads > kInterrupted)
+                {
+                    return kvdbWith("db", "new");
+                }
+                // Holds the old content until the change has been announced
+                announced.wait();
+                return kvdbWith("db", "old");
+            }));
+
+    std::vector<std::shared_ptr<kvdbstore::IKVDBHandler>> interrupted(kInterrupted);
+    std::vector<std::thread> builds;
+    builds.reserve(kInterrupted);
+    for (int i = 0; i < kInterrupted; ++i)
+    {
+        builds.emplace_back([&, i] { interrupted[i] = mgr.getKVDBHandler(reader, "db"); });
+    }
+
+    // Every build is inside its read of the store before the change is announced
+    while (reads.load() < kInterrupted)
+    {
+        std::this_thread::yield();
+    }
+    mgr.invalidate(nsId, "db");
+    changeAnnounced.set_value();
+    for (auto& build : builds) build.join();
+
+    std::unordered_set<const json::Json*> copies;
+    for (const auto& handler : interrupted)
+    {
+        ASSERT_NE(handler, nullptr);
+        EXPECT_EQ(handler->get("k"), json::Json {"\"old\""});
+        copies.insert(&handler->get("k"));
+    }
+    EXPECT_EQ(copies.size(), static_cast<std::size_t>(kInterrupted));
+
+    auto next = mgr.getKVDBHandler(reader, "db");
+    EXPECT_EQ(next->get("k"), json::Json {"\"new\""});
+    EXPECT_EQ(reads.load(), kInterrupted + 1);
+}
+
+// A KVDB without entries is loaded and invalidated like any other
+TEST_F(KVDB_Manager_Unit, InvalidateOfAnEmptyKvdbMakesTheNextRequestReadTheStore)
+{
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsId {"ns"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> reader;
+    const cm::store::dataType::KVDB empty {"85853f26-5779-469b-86c4-c47ee7d400b4", "db", json::Json {"{}"}, true};
+
+    ON_CALL(reader, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsId));
+    EXPECT_CALL(reader, getKVDBByName("db"))
+        .WillOnce(::testing::Return(empty))
+        .WillOnce(::testing::Return(kvdbWith("db", "filled")));
+
+    auto before = mgr.getKVDBHandler(reader, "db");
+    EXPECT_FALSE(before->contains("k"));
+
+    mgr.invalidate(nsId, "db");
+
+    auto after = mgr.getKVDBHandler(reader, "db");
+    EXPECT_EQ(after->get("k"), json::Json {"\"filled\""});
+    EXPECT_FALSE(before->contains("k"));
+}
+
+// Changes announced while several builds read and keep their copies. Whatever the interleaving, a request made after
+// the last change was announced gets the last content.
+TEST_F(KVDB_Manager_Unit, ParallelInvalidateAndRead_RequestAfterTheLastChangeGetsTheLastContent)
+{
+    constexpr int kChanges = 200;
+    constexpr int kReaders = 4;
+
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsId {"ns"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> reader;
+    std::atomic<int> stored {0};
+
+    ON_CALL(reader, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsId));
+    ON_CALL(reader, getKVDBByName("db"))
+        .WillByDefault(::testing::Invoke([&](const std::string&) { return kvdbWith("db", std::to_string(stored)); }));
+
+    std::atomic<bool> done {false};
+    std::atomic<int> running {0};
+    std::atomic<long> requests {0};
+    std::vector<std::thread> readers;
+    readers.reserve(kReaders);
+    for (int i = 0; i < kReaders; ++i)
+    {
+        readers.emplace_back(
+            [&]
+            {
+                // Keeps a copy alive between requests, as a running environment does
+                std::shared_ptr<kvdbstore::IKVDBHandler> kept = mgr.getKVDBHandler(reader, "db");
+                ++running;
+                while (!done.load(std::memory_order_acquire))
+                {
+                    kept = mgr.getKVDBHandler(reader, "db");
+                    ++requests;
+                }
+            });
+    }
+
+    // Every reader holds a copy before the first change, and requests keep arriving between two changes
+    while (running.load() < kReaders)
+    {
+        std::this_thread::yield();
+    }
+    for (int change = 1; change <= kChanges; ++change)
+    {
+        const long requestsBefore = requests.load();
+        while (requests.load() == requestsBefore)
+        {
+            std::this_thread::yield();
+        }
+        stored = change;
+        if (change % 2 == 0)
+        {
+            mgr.invalidate(nsId, "db");
+        }
+        else
+        {
+            mgr.invalidateNamespace(nsId);
+        }
+    }
+
+    auto last = mgr.getKVDBHandler(reader, "db");
+    const std::string expected = "\"" + std::to_string(kChanges) + "\"";
+    EXPECT_EQ(last->get("k"), json::Json {expected.c_str()});
+
+    done.store(true, std::memory_order_release);
+    for (auto& t : readers) t.join();
 }

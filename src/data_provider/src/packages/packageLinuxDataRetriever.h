@@ -32,10 +32,12 @@ void getRpmPythonPackages(std::unordered_set<std::string>& pythonPackages);
 
 /**
  * @brief Fills a JSON object with all available dpkg-related information
- * @param libPath  Path to dpkg's database directory
+ * @param libPath  Path to dpkg's status file
  * @param callback Callback to be called for every single element being found
+ * @param infoDir  dpkg's info directory, whose .list files give the install time
  */
-void getDpkgInfo(const std::string& libPath, const std::function<void(nlohmann::json&)>& callback);
+void getDpkgInfo(const std::string& libPath, const std::function<void(nlohmann::json&)>& callback,
+                 const std::string& infoDir = DPKG_INFO_PATH);
 
 /**
  * @brief Get all python packages installed by dpkg

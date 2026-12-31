@@ -15,6 +15,7 @@
 #include <optional>
 #include "sharedDefs.h"
 #include "stringHelper.h"
+#include "timeHelper.h"
 #include "packageMetadataFile.hpp"
 #include <filesystem_wrapper.hpp>
 
@@ -68,10 +69,16 @@ class BrewWrapper final : public IPackageWrapper
                             m_architecture = jsonData["arch"].get<std::string>();
                         }
 
-                        // Extract install time (Unix timestamp)
-                        if (jsonData.contains("time") && !jsonData["time"].is_null())
+                        // The receipt holds epoch seconds; the inventory expects an ISO 8601 date, so no later than year 9999
+                        if (jsonData.contains("time") && jsonData["time"].is_number_integer() && jsonData["time"].get<int64_t>() > 0
+                                && jsonData["time"].get<int64_t>() <= 253402300799)
                         {
-                            m_installTime = std::to_string(jsonData["time"].get<int64_t>());
+                            const auto installed {Utils::rawTimestampToISO8601(std::string_view {std::to_string(jsonData["time"].get<int64_t>())})};
+
+                            if (!installed.empty())
+                            {
+                                m_installTime = installed;
+                            }
                         }
 
                         // Extract vendor/tap information

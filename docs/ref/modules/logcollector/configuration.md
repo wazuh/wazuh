@@ -35,7 +35,7 @@ The `<localfile>` section configures file-based log collection. Multiple `<local
 
 Specifies the path to the log file or log source to monitor.
 
-- **Default value:** None (required)
+- **Default value:** None (required, except with `command` and `full_command`, which use [`command`](#command), and with `macos` and `journald`, where a missing or different value is replaced by the format name with a warning)
 - **Allowed values:**
   - Static file paths (e.g., `/var/log/syslog`)
   - Date-based patterns using `strftime` format (e.g., `/var/log/app-%y-%m-%d.log`)
@@ -103,7 +103,10 @@ Filter journal entries by field (journald only).
 - **Default value:** None (optional)
 - **Allowed values:** Journal field name with PCRE2 regex pattern
 - **Format:** `<filter field="FIELD_NAME">^regex_pattern$</filter>`
-- **Note:** Multiple `<filter>` elements can be used. Use anchors (`^`, `$`) for exact matching
+- **Attributes:**
+  - `field` (required) - the journal field the expression is matched against
+  - `ignore_if_missing` - `yes` or `no` (default). By default an entry that lacks the field does not match; with `yes` the filter is skipped for that entry. Any other value logs a warning and keeps `no`
+- **Note:** Several `<filter>` elements in one block must all match (logical AND); several `journald` blocks are combined with OR (see [journald](collectors.md#journald--systemd-journal)). Use anchors (`^`, `$`) for exact matching. A filter with no `field`, an empty expression or an expression that does not compile logs a warning and the whole `<localfile>` block is ignored. Ignored with a warning for any `log_format` other than `journald`
 - **Example:** `<filter field="SYSLOG_IDENTIFIER">^sshd$</filter>`
 
 ### only-future-events
@@ -112,8 +115,8 @@ Collect only events generated after the agent starts.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Attributes:** `max-size` (files only) - largest backlog read when a file resumes from its saved bookmark: after a restart when set to `no`, and when a file this run already opened is reopened (for example after [`age`](#age)) or a file is first opened while the agent runs (with `yes` or absent, counting only what was written since the agent started), with or without the element, on Linux and macOS. Default `10M`, also when the element is absent; maximum `2G` (just under `2G` on Windows and 32-bit agents); takes bytes or a `K`, `M` or `G` suffix. `0` or an invalid value logs a warning and keeps the default
-- **Note:** When set to `yes`, ignores historical events. When set to `no`, a file resumes from its saved bookmark, or skips to its end if it grew by more than `max-size` meanwhile; a file whose content changed (for example, rotated) is read from the start, and a file with no bookmark starts at its end; a Windows Event Channel processes all available events from the channel. A file whose reader was delayed by a full output queue when the agent stopped (see [`logcollector.queue_size`](#logcollectorqueue_size)) also resumes from its saved bookmark when set to `yes`, under the same rules as `no`, so the lines it had not read yet are not skipped. If more than `max-size` of them are waiting, the file skips to its end and `ossec.log` reports `File '<file>' still had <n> byte(s) waiting from the last run, more than the <limit> (<size> byte(s)). They will not be collected.`, where `<limit>` is `default limit` when the limit is the 10M default and `only-future-events max-size` otherwise. A file that grew by more than `max-size` since it was last read, when it resumes after a restart with `no` or is reopened while the agent runs, also skips to its end, and reports `File '<file>' grew <n> byte(s) since it was last read, more than the <limit> (<size> byte(s)). They will not be collected.` On Linux and macOS, when set to `yes` (or absent), a file first opened while the agent runs whose bookmark comes from the last run, for example one that got no [`logcollector.max_files`](#logcollectormax_files) slot at startup, skips what was written to it while the agent was stopped, as it would have at startup, and reads what was written to it since the agent started, up to `max-size`. The skip reports `File '<file>' was first opened after startup: <n> byte(s) written to it while the agent was stopped will not be collected.` If its content no longer matches that bookmark (for example, it was rotated), it is read from its start instead. On Windows, a file reopened while the agent runs does not resume from its bookmark and is read from its start. A file that was replaced while the agent was stopped is read from its start, and reports `File '<file>' was replaced while the agent was stopped, with lines from the last run still waiting in it. They will not be collected.` A file that is now shorter than the position saved reports `File '<file>' could not be read up to the position saved by the last run (it was truncated or replaced while the agent was stopped), and lines were still waiting in it. They will not be collected.`
+- **Attributes:** `max-size` (files only) - largest backlog read when a file resumes from its saved bookmark: after a restart when set to `no`, and when a file this run already opened is reopened (for example after [`age`](#age)) or a file is first opened while the agent runs (with `yes` or absent, counting only what was written since the agent started), with or without the element. Default `10M`, also when the element is absent; maximum `2G` (just under `2G` on Windows and 32-bit agents); takes bytes or a `K`, `M` or `G` suffix. `0` or an invalid value logs a warning and keeps the default
+- **Note:** When set to `yes`, ignores historical events. When set to `no`, a file resumes from its saved bookmark, or skips to its end if it grew by more than `max-size` meanwhile; a file whose content changed (for example, rotated) is read from the start, and a file with no bookmark starts at its end; a Windows Event Channel processes all available events from the channel. A file whose reader was delayed by a full output queue when the agent stopped (see [`logcollector.queue_size`](#logcollectorqueue_size)) also resumes from its saved bookmark when set to `yes`, under the same rules as `no`, so the lines it had not read yet are not skipped. If more than `max-size` of them are waiting, the file skips to its end and `ossec.log` reports `File '<file>' still had <n> byte(s) waiting from the last run, more than the <limit> (<size> byte(s)). They will not be collected.`, where `<limit>` is `default limit` when the limit is the 10M default and `only-future-events max-size` otherwise. A file that grew by more than `max-size` since it was last read, when it resumes after a restart with `no` or is reopened while the agent runs, also skips to its end, and reports `File '<file>' grew <n> byte(s) since it was last read, more than the <limit> (<size> byte(s)). They will not be collected.` When set to `yes` (or absent), a file first opened while the agent runs whose bookmark comes from the last run, for example one that got no [`logcollector.max_files`](#logcollectormax_files) slot at startup, skips what was written to it while the agent was stopped, as it would have at startup, and reads what was written to it since the agent started, up to `max-size`. The skip reports `File '<file>' was first opened after startup: <n> byte(s) written to it while the agent was stopped will not be collected.` If its content no longer matches that bookmark (for example, it was rotated), it is read from its start instead. On Windows, a file that still exists but could not be opened at a file check keeps its bookmark, and resumes from it under the same rules when it can be opened again while the agent keeps running. A file that was replaced while the agent was stopped is read from its start, and reports `File '<file>' was replaced while the agent was stopped, with lines from the last run still waiting in it. They will not be collected.` A file that is now shorter than the position saved reports `File '<file>' could not be read up to the position saved by the last run (it was truncated or replaced while the agent was stopped), and lines were still waiting in it. They will not be collected.`
 - **Example:** `<only-future-events max-size="50M">no</only-future-events>`
 
 ### target
@@ -469,7 +472,7 @@ Interval for refreshing the list of excluded files.
 Interval for updating the Logcollector state file.
 
 - **Default value:** `60` (seconds)
-- **Allowed values:** Integer from `0` to `3600`, or `0` to disable
+- **Allowed values:** Integer from `0` to `3600`; `0` disables the state file
 - **Format:** `logcollector.state_interval=60`
 - **Note:** Set to `0` to disable state file creation and updating
 
@@ -656,13 +659,13 @@ Monitor Docker container logs through systemd journal:
 </localfile>
 ```
 
-Monitor all Docker containers:
+Monitor all Docker containers (every entry that carries a `CONTAINER_NAME` field):
 
 ```xml
 <localfile>
   <location>journald</location>
   <log_format>journald</log_format>
-  <filter field="_TRANSPORT">^journal$</filter>
+  <filter field="CONTAINER_NAME">.</filter>
 </localfile>
 ```
 

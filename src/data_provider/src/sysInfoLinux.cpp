@@ -8,6 +8,7 @@
  * Foundation.
  */
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <regex>
@@ -64,7 +65,6 @@ static void parseLineAndFillMap(const std::string& line, const std::string& sepa
 
 static bool getSystemInfo(const std::string& fileName, const std::string& separator, std::map<std::string, std::string>& systemInfo)
 {
-    std::string info;
     std::fstream file{fileName, std::ios_base::in};
     const bool ret{file.is_open()};
 
@@ -270,9 +270,9 @@ nlohmann::json SysInfo::getPackages() const
 static bool getOsInfoFromFiles(nlohmann::json& info)
 {
     bool ret{false};
-    const std::vector<std::string> UNIX_RELEASE_FILES{"/etc/os-release", "/usr/lib/os-release"};
+    constexpr std::array UNIX_RELEASE_FILES{"/etc/os-release", "/usr/lib/os-release"};
     constexpr auto CENTOS_RELEASE_FILE{"/etc/centos-release"};
-    static const std::vector<std::pair<std::string, std::string>> PLATFORMS_RELEASE_FILES
+    constexpr std::pair<std::string_view, const char*> PLATFORMS_RELEASE_FILES[]
     {
         {"centos",      CENTOS_RELEASE_FILE     },
         {"fedora",      "/etc/fedora-release"   },
@@ -287,7 +287,7 @@ static bool getOsInfoFromFiles(nlohmann::json& info)
     };
     const auto parseFnc
     {
-        [&info](const std::string & fileName, const std::string & platform)
+        [&info](const char* fileName, std::string_view platform)
         {
             std::fstream file{fileName, std::ios_base::in};
 
@@ -622,8 +622,7 @@ nlohmann::json SysInfo::getPorts() const
 
 void SysInfo::getProcessesInfo(std::function<void(nlohmann::json&)> callback) const
 {
-    const int flags = PROC_FILLMEM | PROC_FILLSTAT | PROC_FILLSTATUS | PROC_FILLARG
-                      | PROC_FILLGRP | PROC_FILLUSR | PROC_FILLCOM | PROC_FILLENV;
+    const int flags = PROC_FILLSTAT | PROC_FILLCOM;
 
     ProcpsWrapper::scanProcesses(flags, [&callback](const proc_t* process)
     {
@@ -634,8 +633,7 @@ void SysInfo::getProcessesInfo(std::function<void(nlohmann::json&)> callback) co
 
 void SysInfo::processNames(std::function<void(const ProcessNames&)> callback)
 {
-    // Only stat (for comm) and cmdline are needed, so skip the environment, memory
-    // and user/group lookups that the full inventory scan pays for.
+    // Only stat (for comm) and cmdline are needed.
     ProcpsWrapper::scanProcesses(PROC_FILLSTAT | PROC_FILLARG, [&callback](const proc_t* process)
     {
         const auto commandLine {getProcessCommandLine(process)};
@@ -880,7 +878,7 @@ nlohmann::json SysInfo::getUsers() const
             userItem["login_status"] = 0;
             userItem["login_tty"] = UNKNOWN_VALUE;
             userItem["login_type"] = UNKNOWN_VALUE;
-            userItem["process_pid"] = 0;
+            userItem["process_pid"] = NOT_COLLECTED_VALUE;
         }
 
         matched = false;
@@ -908,12 +906,12 @@ nlohmann::json SysInfo::getUsers() const
         {
             userItem["user_password_expiration_date"] = UNKNOWN_VALUE;
             userItem["user_password_hash_algorithm"] = UNKNOWN_VALUE;
-            userItem["user_password_inactive_days"] = 0;
+            userItem["user_password_inactive_days"] = NOT_COLLECTED_VALUE;
             userItem["user_password_last_change"] = 0;
-            userItem["user_password_max_days_between_changes"] = 0;
-            userItem["user_password_min_days_between_changes"] = 0;
+            userItem["user_password_max_days_between_changes"] = NOT_COLLECTED_VALUE;
+            userItem["user_password_min_days_between_changes"] = NOT_COLLECTED_VALUE;
             userItem["user_password_status"] = UNKNOWN_VALUE;
-            userItem["user_password_warning_days_before_expiration"] = 0;
+            userItem["user_password_warning_days_before_expiration"] = NOT_COLLECTED_VALUE;
         }
 
 

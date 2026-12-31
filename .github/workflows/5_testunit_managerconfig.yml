@@ -13,6 +13,10 @@ on:
       # src/semantics.cpp, whose system CA bundle rule the GTest exercises).
       - "src/shared_modules/utils/managerConfDir.hpp"
       - "src/shared_modules/utils/systemCaBundle.hpp"
+      # The C copy of systemCaBundle.hpp's list of operating system CA bundles, compiled into the GTest
+      # (tests/unit/CMakeLists.txt), which fails when the two lists differ.
+      - "src/shared/src/os_cert_bundle.c"
+      - "src/shared/include/os_cert_bundle.h"
       # Not listed on purpose: src/shared/include/error_messages/error_messages.h. Nothing built or
       # run here reads it -- the CLI defines its own NO_CONFIG/CONFIG_INVALID (cli/manager-conf.cpp)
       # and manager_config_cli asserts those strings, so a change there cannot change this lane's result.

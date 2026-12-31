@@ -1850,6 +1850,29 @@ class TestCycleSummary:
         assert bookmark.updates == []
 
     @pytest.mark.asyncio
+    async def test_an_event_hold_is_said_once_per_cycle(self):
+        """Two responses wait for their events: one WARNING, naming the first, at the end of the cycle."""
+        hits = [
+            _hit("first", {**WAITING_AR, "@timestamp": _stamp(10)}, sort=[1, "first"]),
+            _hit("second", {**WAITING_AR, "@timestamp": _stamp(10)}, sort=[2, "second"]),
+        ]
+
+        _, _, logger = await _run_cycle(hits)
+
+        holds = [c.args[0] for c in logger.warning.call_args_list if "is not visible yet" in c.args[0]]
+        assert holds == [
+            "The event of active response `first` is not visible yet. Holding the cursor short of it so it "
+            "and the rest of the page are read again on the next cycle."
+        ]
+        assert _summary(logger)["held"] == 2
+
+    @pytest.mark.asyncio
+    async def test_a_cycle_without_an_event_hold_does_not_say_one(self):
+        _, _, logger = await _run_cycle([_hit("good", GOOD_AR, sort=[1, "good"])])
+
+        assert not [c for c in logger.warning.call_args_list if "is not visible yet" in c.args[0]]
+
+    @pytest.mark.asyncio
     async def test_cycle_summary_reports_read_dispatched_and_discarded(self):
         hits = [
             _hit(

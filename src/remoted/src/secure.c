@@ -913,8 +913,8 @@ STATIC void remoted_module_control_config(remoted_module_config_t *rm_config) {
  *        access(R_OK) answers the question the C++ module would otherwise die on: can the service
  *        user open them? Exactly one deterministic message is logged (the paths as configured:
  *        relative to the installation directory, or absolute) and the daemon exits;
- *        the module's own exception (RestinioHttpServer) stays as the last resort for files that
- *        exist but fail to load. certificate_path/private_key_path are always populated: the schema
+ *        files that exist but do not load are refused right after, by w_remoted_check_tls_material().
+ *        certificate_path/private_key_path are always populated: the schema
  *        gives both options a non-empty default and w_remoted_build_module_config() copies them
  *        verbatim. The CA is probed only in the modes where the module loads it (UNSET and NONE both
  *        mean no verification, httpServerConfig.cpp), and an empty ca_path stands for the module's
@@ -958,10 +958,25 @@ STATIC void w_remoted_check_tls_files(const remoted_module_config_t *rm_config) 
 static remoted_module_config_t preflight_module_config;
 static bool preflight_module_config_built = false;
 
+/**
+ * @brief Load the HTTPS listener's TLS material with the listener's own code, as the service user,
+ *        before the PID file is written: a pair that is readable but unusable (corrupt PEM, a key
+ *        that does not belong to the certificate) stops remoted here, with the message of the
+ *        configuration test, instead of after the PID file exists.
+ */
+STATIC void w_remoted_check_tls_material(const remoted_module_config_t *rm_config) {
+    char tls_error[OS_SIZE_1024] = {0};
+
+    if (remoted_module_validate_tls(rm_config, tls_error, sizeof(tls_error)) != 0) {
+        merror_exit(REMOTED_TLS_FILES_INVALID, tls_error);
+    }
+}
+
 void w_remoted_preflight_tls_files(void) {
     w_remoted_build_module_config(&logr, &preflight_module_config);
     preflight_module_config_built = true;
     w_remoted_check_tls_files(&preflight_module_config);
+    w_remoted_check_tls_material(&preflight_module_config);
 }
 
 void w_remoted_validate_module_config(void) {

@@ -301,6 +301,7 @@ def test_aws_lb_bucket_db_maintenance_then_build_s3_filter_args_keeps_late_arriv
     instance.db_connector = custom_database
     instance.db_cursor = custom_database.cursor()
     instance.db_cursor.execute(instance.sql_create_table.format(table_name=instance.db_table_name))
+    instance.db_cursor.execute(instance.sql_create_start_marker_table)
 
     full_prefix = instance.get_full_prefix(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
     for day in ['2019/03/30', '2019/03/31', '2019/04/01']:

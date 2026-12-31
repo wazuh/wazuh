@@ -98,7 +98,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 | `os_display_version` | `host.os.display_version` |
 | `os_full` | `host.os.full` |
 
-`os_kernel_name` and `os_kernel_version` are collected by the data provider but are neither stored nor sent. Agents upgraded from an earlier 5.0.0 package keep the values stored before the upgrade in those columns, which are no longer updated.
+`os_kernel_name` and `os_kernel_version` are collected by the data provider but are neither stored nor sent: Syscollector drops them before the row reaches the database, so their columns stay empty.
 
 - `host.os.kernel` is the kernel release, as reported by `uname -r` (e.g. `6.8.0-31-generic`). On Windows it is the OS version.
 - `host.os.display_version` is only set on Windows. It is the `DisplayVersion` registry value (e.g. `22H2`), used from Windows 10 20H2 on. Without it, the agent uses `ReleaseId` (e.g. `1607`), then a table of known builds, then the service pack (e.g. `sp1`).
@@ -168,7 +168,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
             "architecture": "amd64",
             "category": "x11",
             "description": null,
-            "installed": null,
+            "installed": "2026-07-28T14:05:31.000Z",
             "multiarch": null,
             "name": "xserver-xorg",
             "path": null,
@@ -446,7 +446,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 | `user_last_login` | `user.last_login` |
 | `user_auth_failed_count` | `user.auth_failures.count` |
 | `user_auth_failed_timestamp` | `user.auth_failures.timestamp` |
-| `user_password_last_change` | `user.password.last_change` |
+| `user_password_last_change` | `user.password.last_change`, `user.password.last_set_time` (date) |
 | `user_password_expiration_date` | `user.password.expiration_date` |
 | `user_password_hash_algorithm` | `user.password.hash_algorithm` |
 | `user_password_inactive_days` | `user.password.inactive_days` |
@@ -462,7 +462,11 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 
 On macOS, `user.groups` holds the account's primary group, the local groups that list the account as a member, and the groups a directory service such as Active Directory or LDAP gives the account, as `getgrouplist()` returns them. A local group the account reaches only through local nested groups is not listed, so a group that nests `everyone` does not change every account. A local group that nests a group of the directory service, directly or through other local groups, as `admin` does with the groups chosen in "Allow administration by", is listed for the accounts that are in that directory group. `group.users` follows the same rule. `user.roles` follows every nested group, as `sudo` does. When the group memberships cannot be read after the accounts were listed, the users and groups inventories are not updated in that scan (an error is logged) and keep their stored values; the next scan reads the directory again. A local group record that cannot be read in a scan is treated as having no members in that scan, so the accounts that list it as a group other than their primary group lose it in `user.groups` and `group.users` (an account whose primary group it is keeps it); a user record that cannot be read only loses the memberships listed by GUID. The accounts and groups stay in the inventory, and these changes are reported as modified, and again when the record reads again. When no group or user record can be read, including when the directory returns none, the memberships count as unreadable.
 
-On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2` database and any session open at scan time, and is `null` where the host records none. `user.auth_failures.count` counts the `btmp` records, including the rotated generation, that are newer than the account's last login, and is `-1` (not collected) where the host keeps no usable record of either; `user.auth_failures.timestamp` is `null` when no failure is counted.
+On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2` database and any session open at scan time, and is `null` where the host records none. `user.auth_failures.count` counts the `btmp` records, including the rotated generation, that are newer than the account's last login, and is `null` (not collected) where the host keeps no usable record of either; `user.auth_failures.timestamp` is `null` when no failure is counted.
+
+Numbers a platform does not provide are `null`, not `0` or `-1`: `user.auth_failures.count` (on macOS an unreadable count is still reported as `0`), `process.pid` when the account has no open session, the `user.password.*_days` fields and `user.password.last_change` and `user.password.last_set_time` when no change date is known. `user.password.last_set_time` is the date of the last password change. On Linux, a shadow change time of `0` ("password must be changed at next login") is reported as no change date. `user.password.last_change` is `null` when the change date is after 2038-01-19T03:14:07Z (it does not fit the indexer integer); `user.password.last_set_time` still carries the date, except on agents with a 32-bit `time_t` (Windows agents and 32-bit Linux), where it is also `null` from that date.
+
+On Windows, `user.group.id` is the account's primary group id, which does not change with local group membership (`null` when the primary group cannot be read, which can happen for domain and roaming accounts), `user.password.status` is `locked` when the account is disabled, `active` when it is enabled and `null` when the account state cannot be read (for example SYSTEM, LOCAL SERVICE, NETWORK SERVICE and domain accounts), `user.shell` is `null` because Windows accounts have no login shell, and `user.home` has its environment variables expanded. `user.is_remote` and `user.is_hidden` are `null` because they are not collected.
 
 ```json
 {
@@ -510,8 +514,9 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "password": {
                 "expiration_date": "2026-10-28T00:00:00.000Z",
                 "hash_algorithm": "y",
-                "inactive_days": -1,
+                "inactive_days": null,
                 "last_change": 1745971200,
+                "last_set_time": "2025-04-30T00:00:00.000Z",
                 "max_days_between_changes": 99999,
                 "min_days_between_changes": 0,
                 "status": "active",
@@ -605,6 +610,11 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
 | `log_file_path` | `log.file.path` |
 | `error_log_file_path` | `error.log.file.path` |
 
+The sample is a systemd unit of a Linux agent. There, `service.id` and `service.name` are the unit name without
+`.service`, `service.state` and `service.sub_state` are the unit's active state and sub-state,
+`process.executable` is the path of the unit file, and `service.type`, `service.start_type`, `service.address`
+and the process fields other than `process.executable` and `process.user.name` are not collected.
+
 ```json
 {
     "collector": "dbsync_services",
@@ -632,11 +642,11 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
         },
         "process": {
             "args": null,
-            "executable": "/usr/bin/wazuh-agent",
+            "executable": "/usr/lib/systemd/system/wazuh-agent.service",
             "group": {
                 "name": null
             },
-            "pid": 1234,
+            "pid": 0,
             "root_directory": null,
             "user": {
                 "name": null
@@ -644,7 +654,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "working_directory": null
         },
         "service": {
-            "address": "/lib/systemd/system/wazuh-agent.service",
+            "address": null,
             "description": "Wazuh agent",
             "enabled": "enabled",
             "exit_code": 0,
@@ -652,23 +662,23 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "frequency": null,
             "id": "wazuh-agent",
             "inetd_compatibility": null,
-            "name": "wazuh-agent.service",
+            "name": "wazuh-agent",
             "object_path": "/org/freedesktop/systemd1/unit/wazuh_2dagent_2eservice",
             "restart": null,
-            "start_type": "auto",
+            "start_type": null,
             "starts": {
                 "on_mount": null,
                 "on_not_empty_directory": null,
                 "on_path_modified": null
             },
-            "state": "running",
+            "state": "active",
             "sub_state": "running",
             "target": {
-                "address": null,
+                "address": "/",
                 "ephemeral_id": "0",
                 "type": null
             },
-            "type": "systemd",
+            "type": null,
             "win32_exit_code": 0
         }
     }
@@ -699,7 +709,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
 | `package_autoupdate` | `package.autoupdate` (boolean) |
 | `package_persistent` | `package.persistent` (boolean) |
 | `package_from_webstore` | `package.from_webstore` (boolean) |
-| `package_installed` | `package.installed` (epoch integer) |
+| `package_installed` | `package.installed` (ISO 8601 date) |
 | `file_hash_sha256` | `file.hash.sha256` |
 
 ```json
@@ -732,7 +742,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "enabled": true,
             "from_webstore": true,
             "id": "cjpalhdlnbpafiamejdnhcphjbkeiagm",
-            "installed": 1710489821000,
+            "installed": "2024-03-15T08:03:41.000Z",
             "name": "uBlock Origin",
             "path": "/home/user/.config/google-chrome/Default/Extensions/cjpalhdlnbpafiamejdnhcphjbkeiagm/1.52.2_0",
             "permissions": [
@@ -785,7 +795,14 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
 Syscollector produces two kinds of events from each detected change:
 
 - **Stateful documents** (the ECS documents described above, without the `collector`/`module`/`event` wrapper) are validated against the index schema, subject to the manager's document limits, and queued in the local sync database. They reach the manager in Agent Sync Protocol sessions sent over the agent's HTTPS connection to remoted, which forwards them to the [Inventory Sync Server](../inventory-sync-server/README.md). It writes them directly to the `wazuh-states-inventory-*` indices of the Wazuh Indexer without going through the engine's rule processing, since they represent inventory state rather than security events. Syscollector's VD sessions (packages, OS and hotfixes) also drive the vulnerability scan.
-- **Stateless events** (the structure shown in [Event Structure](#event-structure)) are written to the agent's local message queue as they are detected, at most `max_eps` per second, with no persistence or retry. They are not subject to document limits. They are not generated for an agent's very first scan when `notify_first_scan` is `no`, nor for a modification where only volatile counters changed (`host.memory.free`/`used`, process `utime`/`stime`, interface packet, byte, error and drop counters).
+- **Stateless events** (the structure shown in [Event Structure](#event-structure)) are written to the agent's local message queue as they are detected, at most `max_eps` per second, with no persistence or retry. They are not subject to document limits. When `notify_first_scan` is `no`, they are not generated for an agent's very first scan, nor for the first completed scan of a table whose collector was off until then (see [`notify_first_scan`](configuration.md#notify_first_scan)), nor for a modification where only volatile counters changed (`host.memory.free`/`used`, process `utime`/`stime`, interface packet, byte, error and drop counters, `package.size`) or only the row checksum changed, as after an upgrade that computes it differently, nor, on the first packages scan after an upgrade, for a `package.installed` that goes from unknown to a date, nor when the only difference is a field the scan no longer returns, such as `host.os.codename`, nor for a modification that leaves every event field as it was, such as an install time stored as epoch seconds by an older agent and now as the same ISO 8601 date. The stateful document is still refreshed in all these cases.
+
+The manager's engine decodes each stateless event and indexes it in the `wazuh-events-v5-system-activity` data
+stream, with `wazuh.integration.name` `wazuh-it-hygiene`. The indexed document keeps the agent's payload as text in
+`event.original`, names the change in `event.action` (for example `package-installed`, `user-modified` or
+`port-opened`: the inventory item and what happened to it) and carries the item in normalized fields such as
+`package.*` or `user.target.*`. The decoders come from the manager's content, so a different content version can add
+or rename fields.
 
 ## Integration
 

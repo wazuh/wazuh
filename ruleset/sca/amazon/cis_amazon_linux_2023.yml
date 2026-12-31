@@ -1936,7 +1936,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:stat -L /boot/grub/grub.cfg -> r:Access:\s*\(0400/-r--------\)\s*Uid:\s*\(\s*\t*0/\s*\t*root\)\s*\t*Gid:\s*\(\s*\t*0/\s*\t*root\)'
+      - 'c:stat -L /boot/grub2/grub.cfg -> r:Access:\s*\(0\d00/-[\w@-][\w@-][\w@-]------\)\s*Uid:\s*\(\s*\t*0/\s*\t*root\)\s*\t*Gid:\s*\(\s*\t*0/\s*\t*root\)'
 
   # 1.5.1 Ensure address space layout randomization (ASLR) is enabled. (Automated) - Not Implemented
   # 1.5.2 Ensure ptrace_scope is restricted. (Automated) - Not Implemented
@@ -4536,7 +4536,8 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'not f:/boot/grub/grub.cfg -> r:^\s*\t*linux && !n:audit=(\d+) compare == 1'
+      - 'c:grubby --info=ALL -> r:^args= && r:\baudit=1\b'
+      - 'not c:grubby --info=ALL -> r:^args= && !r:\baudit=1\b'
 
   # 4.1.1.3 Ensure audit_backlog_limit is sufficient. (Automated)
   - id: 31085
@@ -4600,7 +4601,8 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'not f:/boot/grub/grub.cfg -> r:^\s*\t*linux && !n:audit_backlog_limit=(\d+) compare >= 8192'
+      - 'c:grubby --info=ALL -> r:^args= && n:\baudit_backlog_limit=(\d+) compare >= 8192'
+      - 'not c:grubby --info=ALL -> r:^args= && !n:\baudit_backlog_limit=(\d+) compare >= 8192'
 
   # 4.1.1.4 Ensure auditd service is enabled. (Automated)
   - id: 31086
@@ -6254,7 +6256,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:sh -c "grep -iEh ''^\s*\t*-e 2\s*$'' /etc/audit/rules.d/*.rules | tail -1" -> r:^\s*\t*-e 2\s*$'
+      - 'c:sh -c "grep -iEh ''^[[:space:]]*-e 2[[:space:]]*$'' /etc/audit/rules.d/*.rules | tail -1" -> r:^\s*\t*-e 2\s*$'
 
   # 4.1.3.21 Ensure the running and on disk configuration is the same. (Manual)
   - id: 31106
@@ -6404,7 +6406,7 @@ checks:
     condition: all
     rules:
       - 'f:/etc/audit/auditd.conf -> r:^\s*\t*log_group\s*\t*=\s*\t*adm|^\s*\t*log_group\s*\t*=\s*\t*root'
-      - 'c:sh -c "DIR_NAME=$(awk -F\"=\" ''/^\s*\t*log_file\s*\t*/ {print $2}'' /etc/audit/auditd.conf); stat -c \"%G\" $DIR_NAME" -> r:adm|root'
+      - 'c:sh -c "DIR_NAME=$(awk -F\"=\" ''/^[[:space:]]*log_file[[:space:]]*/ {print $2}'' /etc/audit/auditd.conf); stat -c \"%G\" $DIR_NAME" -> r:adm|root'
 
   # 4.1.4.4 Ensure the audit log directory is 0750 or more restrictive (Automated) - Not Implemented
 
@@ -8219,7 +8221,6 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*AllowUsers\s+[\w@-]+|^\s*AllowGroups\s+[\w@-]+|^\s*DenyUsers\s+[\w@-]+|^\s*DenyGroups\s+[\w@-]+'
-      - 'f:/etc/ssh/sshd_config -> r:^\s*AllowUsers\s+[\w@-]+|^\s*AllowGroups\s+[\w@-]+|^\s*DenyUsers\s+[\w@-]+|^\s*DenyGroups\s+[\w@-]+'
 
   # 5.2.5 Ensure SSH LogLevel is appropriate. (Automated)
   - id: 31137
@@ -8294,7 +8295,6 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*\t*LogLevel\s+INFO|^\s*\t*LogLevel\s+VERBOSE'
-      - 'not f:/etc/ssh/sshd_config -> r:^\s*\t*LogLevel\s+INFO|^\s*\t*LogLevel\s+VERBOSE'
       - 'not f:/etc/ssh/sshd_config -> r:^\s*\t*LogLevel\s+ && !r:INFO|VERBOSE'
 
   # 5.2.6 Ensure SSH PAM is enabled. (Automated)
@@ -8413,7 +8413,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*\t*PermitRootLogin\s+no'
-      - 'f:/etc/ssh/sshd_config -> r:^\s*\t*PermitRootLogin\s+no'
+      - 'not f:/etc/ssh/sshd_config -> r:^\s*\t*PermitRootLogin\s+ && !r:^\s*\t*PermitRootLogin\s+no\b'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> r:^\s*\t*PermitRootLogin\s+ && !r:^\s*\t*PermitRootLogin\s+no\b'
 
   # 5.2.8 Ensure SSH HostbasedAuthentication is disabled. (Automated)
   - id: 31140
@@ -8811,7 +8812,6 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*\t*banner\s*\t*/'
-      - 'f:/etc/ssh/sshd_config -> r:^\s*\t*banner\s*\t*/'
 
   # 5.2.16 Ensure SSH MaxAuthTries is set to 4 or less. (Automated)
   - id: 31148
@@ -8866,8 +8866,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^\s*\t*MaxAuthTries\s*\t*(\d+) compare <= 4'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*MaxAuthTries\s*\t*(\d+) compare <= 4'
       - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*MaxAuthTries\s*\t*(\d+) compare > 4'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*MaxAuthTries\s*\t*(\d+) compare > 4'
 
   # 5.2.17 Ensure SSH MaxStartups is configured. (Automated)
   - id: 31149
@@ -8918,11 +8918,11 @@ checks:
       - 'c:sshd -T -> n:^\s*\t*maxstartups\s+\d+:(\d+):\d+ compare <= 30'
       - 'c:sshd -T -> n:^\s*\t*maxstartups\s+\d+:\d+:(\d+) compare <= 60'
       - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+(\d+):\d+:\d+ compare > 10'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*maxstartups\s+(\d+):\d+:\d+ compare > 10'
       - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+\d+:(\d+):\d+ compare > 30'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*maxstartups\s+\d+:(\d+):\d+ compare > 30'
       - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+\d+:\d+:(\d+) compare > 60'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+(\d+):\d+:\d+ compare <= 10'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+\d+:(\d+):\d+ compare <= 30'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+\d+:\d+:(\d+) compare <= 60'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*maxstartups\s+\d+:\d+:(\d+) compare > 60'
 
   # 5.2.18 Ensure SSH MaxSessions is set to 10 or less. (Automated)
   - id: 31150
@@ -8973,8 +8973,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^\s*\t*maxsessions\s+(\d+) compare <= 10'
-      - 'f:/etc/ssh/sshd_config ->  n:^\s*\t*maxsessions\s+(\d+) compare <= 10'
-      - 'not f:/etc/ssh/sshd_config ->  n:^\s*\t*maxsessions\s+(\d+) compare > 10'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxsessions\s+(\d+) compare > 10'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*maxsessions\s+(\d+) compare > 10'
 
   # 5.2.19 Ensure SSH LoginGraceTime is set to one minute or less. (Automated)
   - id: 31151
@@ -9034,7 +9034,10 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^\s*\t*logingracetime\s*\t*(\d+) compare <= 60 && n:LoginGraceTime\s*\t*(\d+) compare != 0'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*logingracetime\s*\t*(\d+) compare <= 60 && n:LoginGraceTime\s*\t*(\d+) compare != 0'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*logingracetime\s*\t*(\d+) compare > 60'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*logingracetime\s*\t*(\d+) compare > 60'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*logingracetime\s*\t*(\d+) compare == 0'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*logingracetime\s*\t*(\d+) compare == 0'
 
   # 5.2.20 Ensure SSH Idle Timeout Interval is configured. (Automated)
   - id: 31152
@@ -9096,8 +9099,10 @@ checks:
     rules:
       - 'c:sshd -T -> n:^\s*\t*clientaliveinterval\s*\t*(\d+) compare > 0'
       - 'c:sshd -T -> n:^\s*\t*clientalivecountmax\s*\t*(\d+) compare > 0'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*clientaliveinterval\s*\t*(\d+) compare > 0'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*clientalivecountmax\s*\t*(\d+) compare > 0'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*clientaliveinterval\s*\t*(\d+) compare == 0'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*clientaliveinterval\s*\t*(\d+) compare == 0'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*clientalivecountmax\s*\t*(\d+) compare == 0'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*clientalivecountmax\s*\t*(\d+) compare == 0'
 
   ####################################################
   # 5.3 Configure privilege escalation
@@ -9775,8 +9780,8 @@ checks:
     rules:
       - 'f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*deny\s*\t*=\s*\t*(\d+) compare > 5'
       - 'f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*deny\s*\t*=\s*\t*(\d+) compare == 0'
-      - 'not f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*unlock_time\s*\t*=\s*\t*(\d+) compare > 900'
-      - 'not f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*unlock_time\s*\t*=\s*\t*(\d+) compare == 0'
+      - 'f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*unlock_time\s*\t*=\s*\t*(\d+) compare > 0 && n:^\s*\t*unlock_time\s*\t*=\s*\t*(\d+) compare < 900'
+      - 'not f:/etc/security/faillock.conf -> r:^\s*\t*unlock_time\s*\t*='
 
   # 5.5.3 Ensure password reuse is limited. (Automated)
   - id: 31163

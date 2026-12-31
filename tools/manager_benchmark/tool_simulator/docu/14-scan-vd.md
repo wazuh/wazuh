@@ -27,7 +27,7 @@ The same authenticated gateway as `/control` and `/stateful`: `protocol-version:
 `Authorization: Bearer <wazuh-agent+jwt token>` ([04-wire-protocol.md](04-wire-protocol.md)). The
 agent id is the token's verified `sub`; the body
 has no identity field. **agent mode only** — the module's Unix socket has no such route, so a `uds`
-scenario carrying a `scan_vd` step is refused at load time, exactly like an `engine` step is.
+scenario carrying a `scan_vd` step is refused at load time, like a `cacerts` or `enroll_https` step.
 
 ## Request
 

@@ -6443,7 +6443,8 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:sh -c "find /etc/ssh -xdev -type f -name ''ssh_host_*_key.pub'' -exec stat {} \;" -> r:Access:\s*\( && !r:-rw-r--r--'
+      - 'c:sh -c "find /etc/ssh -xdev -type f -name ''ssh_host_*_key.pub'' -exec stat {} +" -> r:Access:\s*\('
+      - 'not c:sh -c "find /etc/ssh -xdev -type f -name ''ssh_host_*_key.pub'' -exec stat {} +" -> r:Access:\s*\( && !r:Access:\s*\(0[0246][04][04]/[\w-]+\)\s+Uid:\s*\(\s*0/\s*root\)\s+Gid:\s*\(\s*0/\s*root\)'
 
   # 4.2.4 Ensure SSH access is limited. (Automated)
   - id: 19111
@@ -7372,8 +7373,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*maxstartups\s+10:30:60'
-      - 'not f:/etc/ssh/sshd_config -> r:^\s*maxstartups\s+(((1\[1-9\]|\[1-9\]\[0-9\]\[0-9\]\+):(\[0-9\]\+):(\[0-9\]\+))|((\[0-9\]\+):(3\[1-9\]|\[4-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+):(\[0-9\]\+))|((\[0-9\]\+):(\[0-9\]\+):(6\[1-9\]|\[7-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+)))'
-      - 'not d:/etc/ssh/sshd_config.d -> r:.*\.conf$ -> r:^\s*maxstartups\s+(((1\[1-9\]|\[1-9\]\[0-9\]\[0-9\]\+):(\[0-9\]\+):(\[0-9\]\+))|((\[0-9\]\+):(3\[1-9\]|\[4-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+):(\[0-9\]\+))|((\[0-9\]\+):(\[0-9\]\+):(6\[1-9\]|\[7-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+)))'
+      - 'not f:/etc/ssh/sshd_config -> r:^\s*maxstartups\s+(((1[1-9]|[1-9][0-9][0-9]+):([0-9]+):([0-9]+))|(([0-9]+):(3[1-9]|[4-9][0-9]|[1-9][0-9][0-9]+):([0-9]+))|(([0-9]+):([0-9]+):(6[1-9]|[7-9][0-9]|[1-9][0-9][0-9]+)))'
+      - 'not d:/etc/ssh/sshd_config.d -> r:.*\.conf$ -> r:^\s*maxstartups\s+(((1[1-9]|[1-9][0-9][0-9]+):([0-9]+):([0-9]+))|(([0-9]+):(3[1-9]|[4-9][0-9]|[1-9][0-9][0-9]+):([0-9]+))|(([0-9]+):([0-9]+):(6[1-9]|[7-9][0-9]|[1-9][0-9][0-9]+)))'
 
   # 4.2.20 Ensure SSH LoginGraceTime is set to one minute or less. (Automated)
   - id: 19127
@@ -7422,8 +7423,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:logingracetime\s*\t*(\d+) compare <= 60 && n:LoginGraceTime\s*\t*(\d+) compare != 0'
-      - 'not f:/etc/ssh/sshd_config -> r:\s*LoginGraceTime\s+(0|6\[1-9\]|\[7-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+|\[^1\]m)'
-      - 'not d:/etc/ssh/sshd_config.d -> r:.*\.conf$ -> r:\s*LoginGraceTime\s+(0|6\[1-9\]|\[7-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+|\[^1\]m)'
+      - 'not f:/etc/ssh/sshd_config -> r:^\s*LoginGraceTime\s+(0|6[1-9]|[7-9][0-9]|[1-9][0-9][0-9]+|[^1]m)'
+      - 'not d:/etc/ssh/sshd_config.d -> r:.*\.conf$ -> r:^\s*LoginGraceTime\s+(0|6[1-9]|[7-9][0-9]|[1-9][0-9][0-9]+|[^1]m)'
 
   # 4.2.21 Ensure SSH MaxSessions is set to 10 or less. (Automated)
   - id: 19128
@@ -7468,8 +7469,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^\s*maxsessions\s+(\d+) compare <= 10'
-      - 'not f:/etc/ssh/sshd_config -> r:^\s*MaxSessions\s+(1\[1-9\]|\[2-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+)'
-      - 'not d:/etc/ssh/sshd_config.d -> r:.*\.conf$ -> r:^\s*MaxSessions\s+(1\[1-9\]|\[2-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+)'
+      - 'not f:/etc/ssh/sshd_config -> r:^\s*MaxSessions\s+(1[1-9]|[2-9][0-9]|[1-9][0-9][0-9]+)'
+      - 'not d:/etc/ssh/sshd_config.d -> r:.*\.conf$ -> r:^\s*MaxSessions\s+(1[1-9]|[2-9][0-9]|[1-9][0-9][0-9]+)'
 
   # 4.2.22 Ensure SSH Idle Timeout Interval is configured. (Automated)
   - id: 19129
@@ -11553,7 +11554,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:sh -c "grep -iEh ''^\s*\t*-e 2\s*$'' /etc/audit/rules.d/*.rules | tail -1" -> r:^\s*\t*-e 2\s*$'
+      - 'c:sh -c "grep -iEh ''^[[:space:]]*-e 2[[:space:]]*$'' /etc/audit/rules.d/*.rules | tail -1" -> r:^\s*\t*-e 2\s*$'
 
   # 5.2.3.21 Ensure the running and on disk configuration is the same. (Manual)
   - id: 19187

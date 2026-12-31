@@ -58,9 +58,11 @@ Generate events during the initial inventory scan.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** When `no`, suppresses events during first scan and only reports changes after baseline establishment. Applies only to the agent's very first scan ever, since installation — it does not reoccur on later restarts.
+- **Note:** When `no`, suppresses events during first scan and only reports changes after baseline establishment. It applies to the agent's very first scan since installation (not to later restarts), and to each table whose collector was disabled until then: the first scan that completes after the collector is enabled fills the table without events, and later scans report changes
 
 ### Inventory Categories
+
+If every category is disabled, the module logs `All collectors are disabled. Exiting...` and does not run. The vulnerability-detection synchronization (`syscollector_vd`) needs `os` and `packages` (and `hotfixes` on Windows) enabled; otherwise it is off and the module logs `Vulnerability Detector synchronization is disabled. OS and packages are required to be enabled.` (on Windows, `OS, packages, and hotfixes are required to be enabled.`): the remaining tables of that group are still sent (as plain inventory, with no vulnerability scan), and no DataContext is built.
 
 #### hardware
 
@@ -101,6 +103,7 @@ Collect open network ports.
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
 - **Note:** Accepts an optional `all` attribute (`yes` or `no`, default `no`). With `no`, only TCP ports in the listening state are collected; with `yes`, TCP ports in every state except `time_wait`, which only holds connections that already closed (for 60 s on Linux) and would be added and removed on every scan. UDP ports are always collected
+- **Note:** On agents deployed as a Docker container, the owning process of a port (`process.pid`, `process.name`) is not reported, because the container lacks the `CAP_SYS_PTRACE` capability needed to inspect other processes' file descriptors. To report it, add `cap_add: [SYS_PTRACE]` to the agent service in `docker-compose.yml`. Do so at your own risk: this capability lets any process in the container read and modify the memory of every other process in it, and if the container shares the host PID namespace (`pid: host`), the memory of host processes too
 
 #### processes
 

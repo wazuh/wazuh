@@ -232,7 +232,7 @@ namespace remoted::control
                 request["agent_id"] = oss.str();
                 const auto requestStr {std::make_shared<const std::string>(request.dump())};
 
-                LOGFN_DEBUG2(logFn(), "Fetching pending tasks for agent %u.", req.id);
+                LOGFN_DEBUG2(logFn(), "Fetching pending tasks for agent %03u.", req.id);
 
                 remoted::downstream::DownstreamRequest downstream;
                 downstream.socketPath = m_taskSocketPath;
@@ -279,11 +279,11 @@ namespace remoted::control
                     incTaskFetchError(m_metrics);
                     if (const auto throttle = connectFailThrottle().record())
                     {
-                        LOGFN_ERROR(logFn(),
-                                    "Failed to reach the task manager socket at %s: %llu failure(s) %s.",
-                                    m_taskSocketPath.c_str(),
-                                    throttle.total,
-                                    throttle.period().c_str());
+                        LOGFN_WARN(logFn(),
+                                   "Failed to reach the task manager socket at %s: %llu failure(s) %s.",
+                                   m_taskSocketPath.c_str(),
+                                   throttle.total,
+                                   throttle.period().c_str());
                     }
                     req.callback(SocketError::Io, {});
                     continue;

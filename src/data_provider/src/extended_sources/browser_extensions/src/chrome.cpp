@@ -19,6 +19,7 @@
 #include <vector>
 #include <string>
 #include "stringHelper.h"
+#include "timeHelper.h"
 #include "wazuhCommon.hpp"
 #include "safe_file_reader.hpp"
 #include "json_field_helpers.hpp"
@@ -158,7 +159,7 @@ namespace chrome
 
             std::string messagesContent;
 
-            if (!browser_extensions::readRegularFile(messagesFilePath.string(), messagesContent, m_currentOwnerUid))
+            if (!browser_extensions::readRegularFile(messagesFilePath.string(), messagesContent, m_currentOwner))
             {
                 return;
             }
@@ -314,7 +315,7 @@ namespace chrome
         return wazuh::hex_encode(hash, length);
     }
 
-    std::string ChromeExtensionsProvider::webkitToUnixTime(std::string webkit_timestamp)
+    std::string ChromeExtensionsProvider::webkitToISO8601(std::string webkit_timestamp)
     {
         try
         {
@@ -330,8 +331,8 @@ namespace chrome
                 return "";
             }
 
-            std::time_t unix_timestamp = (timestamp - 11644473600000000LL) / 1000000;
-            return std::to_string(unix_timestamp);
+            const auto unixTimestamp {std::to_string((timestamp - 11644473600000000LL) / 1000000)};
+            return Utils::rawTimestampToISO8601(std::string_view {unixTimestamp});
         }
         catch (const std::exception& e)
         {
@@ -377,7 +378,7 @@ namespace chrome
 
         extension.from_webstore = getBoolField(value, "from_webstore", false) ? "1" : "0";
         extension.install_time = getStringField(value, "first_install_time");
-        extension.install_timestamp = webkitToUnixTime(extension.install_time);
+        extension.install_timestamp = webkitToISO8601(extension.install_time);
         extension.referenced_identifier = key;
     }
 
@@ -399,7 +400,7 @@ namespace chrome
 
         std::string preferencesContent;
 
-        if (!browser_extensions::readRegularFile(preferencesFilePath, preferencesContent, m_currentOwnerUid))
+        if (!browser_extensions::readRegularFile(preferencesFilePath, preferencesContent, m_currentOwner))
         {
             return ChromeExtensionList();
         }
@@ -459,7 +460,7 @@ namespace chrome
 
                 if (m_fileSystemWrapper->is_directory(extensionPath) &&
                         (!insideProfile || browser_extensions::isPlainDirectoryChain(extensionsDir.string(), relativePath)) &&
-                        browser_extensions::readRegularFile(manifestPath.string(), manifestContent, m_currentOwnerUid))
+                        browser_extensions::readRegularFile(manifestPath.string(), manifestContent, m_currentOwner))
                 {
                     ChromeExtension extension;
 
@@ -514,8 +515,8 @@ namespace chrome
         std::string preferencesContent;
         std::string extraPreferencesContent;
 
-        if (!browser_extensions::readRegularFile(preferencesFilePath, preferencesContent, m_currentOwnerUid) ||
-                !browser_extensions::readRegularFile(securePreferencesFilePath, extraPreferencesContent, m_currentOwnerUid))
+        if (!browser_extensions::readRegularFile(preferencesFilePath, preferencesContent, m_currentOwner) ||
+                !browser_extensions::readRegularFile(securePreferencesFilePath, extraPreferencesContent, m_currentOwner))
         {
             return "";
         }
@@ -626,7 +627,7 @@ namespace chrome
 
                 std::string manifestContent;
 
-                if (browser_extensions::readRegularFile(manifestPath.string(), manifestContent, m_currentOwnerUid))
+                if (browser_extensions::readRegularFile(manifestPath.string(), manifestContent, m_currentOwner))
                 {
                     ChromeExtension extension;
 
@@ -732,7 +733,11 @@ namespace chrome
 
             m_currentUid = m_chromeExtensionsWrapper->getUserId(user.filename().string());
             const std::filesystem::path userHomePath = std::filesystem::path(homePath) / user;
-            m_currentOwnerUid = m_currentUid.empty() ? browser_extensions::homeDirectoryOwner(userHomePath.string()) : m_currentUid;
+#ifdef _WIN32
+            m_currentOwner = m_chromeExtensionsWrapper->getProfileOwner(userHomePath.string());
+#else
+            m_currentOwner = m_currentUid.empty() ? browser_extensions::homeDirectoryOwner(userHomePath.string()) : m_currentUid;
+#endif
 
 #if defined(_WIN32) || defined(_WIN64)
 

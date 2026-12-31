@@ -1,0 +1,47 @@
+- name: cloudwatch_event_too_deep_to_parse_discard_regex
+  description: >
+    CloudWatch with a discard regex sends an event nested too deeply to parse as JSON, and the
+    events around it, instead of stopping the run
+  configuration_parameters:
+    SERVICE_TYPE: cloudwatchlogs
+    LOG_GROUP_NAME: wazuh-cloudwatchlogs-integration-tests
+    REGIONS: us-east-1
+    DISCARD_FIELD: message
+    DISCARD_REGEX: .*drop.*
+    ONLY_LOGS_AFTER: 2023-JUL-03
+  metadata:
+    resource_type: log_group
+    service_type: cloudwatchlogs
+    log_group_name: wazuh-cloudwatchlogs-integration-tests
+    log_stream_name: wazuh-cloudwatchlogs-integration-tests-stream
+    only_logs_after: 2023-JUL-03
+    discard_field: message
+    discard_regex: .*drop.*
+    regions: us-east-1
+    nesting_depth: 10000
+    closed_arrays: false
+    expected_results: 3
+
+- name: cloudwatch_event_too_deep_to_check_discard_field
+  description: >
+    CloudWatch with a discard regex sends a JSON event nested too deeply to check the discard
+    field, and the events around it, instead of stopping the run
+  configuration_parameters:
+    SERVICE_TYPE: cloudwatchlogs
+    LOG_GROUP_NAME: wazuh-cloudwatchlogs-integration-tests
+    REGIONS: us-east-1
+    DISCARD_FIELD: message
+    DISCARD_REGEX: .*drop.*
+    ONLY_LOGS_AFTER: 2023-JUL-03
+  metadata:
+    resource_type: log_group
+    service_type: cloudwatchlogs
+    log_group_name: wazuh-cloudwatchlogs-integration-tests
+    log_stream_name: wazuh-cloudwatchlogs-integration-tests-stream
+    only_logs_after: 2023-JUL-03
+    discard_field: message
+    discard_regex: .*drop.*
+    regions: us-east-1
+    nesting_depth: 1000
+    closed_arrays: true
+    expected_results: 3

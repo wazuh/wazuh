@@ -572,7 +572,10 @@ A: `operator()` returns `false` and the message is dropped. Monitor the return v
 A: Extremely small files cause excessive rotation and disk I/O. The 1 MiB floor is a safety net.
 
 **Q: How is `localtime` thread-safety handled?**
-A: `replacePlaceholders()` is only called from the single worker thread per channel, so the non-reentrant `std::localtime` is safe. Do **not** call it from multiple threads.
+A: It is not. `replacePlaceholders()` calls the non-reentrant `std::localtime`, and it runs in the worker thread of
+its channel and, when a channel is created, in the thread that creates it. Within one channel those calls are
+serialised, but each channel has its own worker thread, so two channels (the engine runs the `file` output channels
+and `event-dumps`) can call it at the same time.
 
 **Q: The store errors don't stop the channel — is that intentional?**
 A: Yes. Store persistence is best-effort. The worst consequence is that a file might not be compressed after a crash, but no data is lost.

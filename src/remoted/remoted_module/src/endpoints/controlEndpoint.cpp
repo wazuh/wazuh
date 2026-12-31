@@ -244,19 +244,19 @@ namespace remoted::endpoints::control
             {
                 remoted::control::StartupData data;
                 data.version = readString(j, "version");
-                LOGFN_DEBUG1(logFn(), "Agent %u: /control startup (version=%s).", id, data.version.c_str());
+                LOGFN_DEBUG1(logFn(), "Agent %03u: /control startup (version=%s).", id, data.version.c_str());
                 handler.handleStartup(id, data, bridgeToResponder(std::move(responder)));
             }
             else if (type == "notify")
             {
                 remoted::control::NotifyData data = parseNotify(j);
                 // DEBUG2 because notify is the hot path (periodic keepalives)
-                LOGFN_DEBUG2(logFn(), "Agent %u: /control notify.", id);
+                LOGFN_DEBUG2(logFn(), "Agent %03u: /control notify.", id);
                 handler.handleNotify(id, data, bridgeToResponder(std::move(responder)));
             }
             else if (type == "shutdown")
             {
-                LOGFN_DEBUG1(logFn(), "Agent %u: /control shutdown.", id);
+                LOGFN_DEBUG1(logFn(), "Agent %03u: /control shutdown.", id);
                 handler.handleShutdown(id, remoted::control::ShutdownData {}, bridgeToResponder(std::move(responder)));
             }
             else
@@ -264,7 +264,7 @@ namespace remoted::endpoints::control
                 if (const auto throttle = unknownTypeThrottle().record())
                 {
                     LOGFN_WARN(logFn(),
-                               "Unknown /control message type '%s' (agent %u): rejected %llu request(s) %s.",
+                               "Unknown /control message type '%s' (agent %03u): rejected %llu request(s) %s.",
                                type.c_str(),
                                id,
                                throttle.total,

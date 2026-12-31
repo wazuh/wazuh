@@ -45,7 +45,7 @@ it would erase why.
 | RF-11 | Answer the indexer purge synchronously so the caller learns whether the documents are gone | **superseded by D3** — authd's ownership ends at the durable row; the purge's own outcome is the task's status, not this daemon's business |
 | RF-12 | Survive a restart without losing work the system has no other record of | partially met — the deletion journal ([the journal](#the-journal), including `last_id`/`last_seq`) and identity journal (RNF-9) are replayed at startup; the identity recovery gaps are listed in [Enrollment](#enrollment) |
 | RF-13 | Expose the enrollment password to workers as the cluster syncs it down | kept (the authpass watcher; fails closed until the file arrives) |
-| RF-14 | Refuse to auto-assign an id past `INT_MAX`, the largest value `client.keys` and the database can store, reject a caller-supplied id above 9999999 (seven digits, so an insertion can never push the counter out of the eight digits agents accept), and store a caller-supplied one in its canonical spelling (`0042` → `042`) | kept (`OS_IsValidAgentInsertID`, `OS_CanonicalAgentInsertID`, `OS_ADDAGENT_ID_EXHAUSTED`) — D9 |
+| RF-14 | Refuse to auto-assign an id past `INT_MAX`, the largest value `client.keys` and the database can store, reject a caller-supplied id above 9999999 (seven digits, so an insertion can never push the counter out of the eight digits agents accept), and store a caller-supplied one in its canonical spelling (`0042` → `042`) | kept, **narrowed by D19**: the automatic counter now stops at `AGENT_ID_MAX` (`99999999`), well below `INT_MAX` (`OS_IsValidAgentInsertID`, `OS_CanonicalAgentInsertID`, `OS_ADDAGENT_ID_EXHAUSTED`) — D9, D19 |
 | RF-15 | Mint and revoke enrollment tokens on the master, mint only for an address the listener certificate names, and consume one use when an agent enrolls with one; list tokens on either node role | kept ([enrollment](#enrollment); `token_cli.c`, `enrollment_token_mint.c`, `enrollment_token_store.c`) — D11 |
 | RF-16 | Return a re-enrollment secret with local-socket enrollments and let those agents rotate their keys under the same id without a deletion | kept (`local_reenroll`, `add_rotate`, `global set-agent-credentials`) — D12; port 1515 does not deliver this secret to the agent |
 
@@ -273,8 +273,8 @@ cleanup can also discard entries that are no longer owed. The rules that follow 
   `client.keys` names another key, which is precisely the crash this exists for. Writing it lets the agent re-enroll with the secret it already holds and heal
   itself. Every rotation kept this way takes its reservation back before the listeners start, so the previous secret cannot authorise a second one meanwhile.
   wazuh-db is not consulted there: its socket does not exist yet when authd starts.
-- **The bound is the admission**: 5000 transitions in flight, past which new ones are refused rather than older ones dropped, and a file above 8 MiB is not loaded
-  at all. There is no `fsync`: what this recovers is a crashed process and an unreachable database, not a power cut.
+- **The bound is the admission** (`IDENTITY_JOURNAL_MAX_ENTRIES`, `IDENTITY_JOURNAL_MAX_BYTES` in `auth.h`), with no `fsync` (D13); the operator-facing
+  limits are in the identity-journal reference linked below.
 
 **Current recovery gaps (implementation, not guarantees):**
 
@@ -325,7 +325,9 @@ Two credentials `/enroll` can carry take their own route through `local_dispatch
 - **A re-enrollment** (`reenroll = {kid, bearer}`, `local_reenroll()`): the row's `reenroll_secret` is
   fetched from wazuh-db *before* `mutex_keys` (invariant 2), `w_reenroll_verify()` judges the bearer
   (`9026`/`9027`/`9028`), and under the lock `OS_DeleteKey(purge = 1)` + `OS_AddNewAgent()` with the
-  same id rotate the entry; `add_rotate()` queues it and the writer runs `wdb_set_agent_credentials()`
+  same id rotate the entry. A read that fails — `wdb_get_agent_info()` returning `NULL` because wazuh-db
+  answered an error or could not be reached — is `9001`, never `9026`: the agent discards its secret only
+  on `9026`, so that code is kept for a query that succeeded and found no row or no valid secret; `add_rotate()` queues it and the writer runs `wdb_set_agent_credentials()`
   — an UPDATE, not an insert. `add_remove()` never runs, so no purge is recorded (D12).
 
 The secret is drawn in `local_add()` before the key (`OS_NewReenrollSecret`), so a CSPRNG failure
@@ -610,12 +612,11 @@ option — see [why an id is never reused](#why-an-id-is-never-reused).
 
 ## Force replacement
 
-The `<force>` sub-block decides whether an enrollment may take over a name or IP that already exists.
-All guards are evaluated together and every one has to allow it. With the defaults (`enabled` yes,
-`key_mismatch` yes, `disconnected_time` 1 h, `after_registration_time` 1 h) the existing agent is
-replaced when it has never connected or the disconnection guard allows it, was registered at least
-an hour ago, and the enrolling agent presents no `key_hash` or a different one. For an agent that has
-connected, the disconnection guard takes the **status** as the verdict and the timestamp only as its
+The `<force>` sub-block decides whether an enrollment may take over a name or IP that already exists;
+every guard has to allow it. The operator-facing guard chain — order, conditions and the reason each
+logs — is the table in
+[the enrollment lifecycle](../../docs/ref/modules/authd/enrollment-lifecycle.md#a-collision-and-what-key_hash-changes).
+In the code, for an agent that has connected, the disconnection guard takes the **status** as the verdict and the timestamp only as its
 measure (`w_auth_check_replace_agent()`): any status other than `disconnected` is refused as *not
 disconnected* — an `active` agent with a stale nonzero `disconnection_time` included — and so is a
 `disconnected` agent whose `disconnection_time` is `0` or younger than the threshold.

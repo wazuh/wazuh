@@ -88,6 +88,7 @@ struct group *w_getgrgid(gid_t gid, struct group *grp,  char *buf, int buflen);
  * @param name Name of the user.
  * @return UID of the user, if found.
  * @retval -1 user not found.
+ * @post errno is never 0 on failure: ENOENT when the lookup worked and the name does not exist.
  */
 uid_t Privsep_GetUser(const char *name) __attribute__((nonnull));
 
@@ -96,6 +97,7 @@ uid_t Privsep_GetUser(const char *name) __attribute__((nonnull));
  * @param name Name of the group.
  * @return GID of the group, if found.
  * @retval -1 group not found.
+ * @post errno is never 0 on failure: ENOENT when the lookup worked and the name does not exist.
  */
 gid_t Privsep_GetGroup(const char *name) __attribute__((nonnull));
 

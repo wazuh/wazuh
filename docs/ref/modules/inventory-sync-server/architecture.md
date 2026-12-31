@@ -38,7 +38,7 @@ flowchart TB
 
     REME -.->|the agent's own HTTP response| CLI
     PIPE -->|bulk / deleteByQuery / updateByQuery / search| IDX[(wazuh-indexer)]
-    LANE -->|"inventory bulk (only if the scan succeeded)"| IDX
+    LANE -->|"inventory bulk (before the scan)"| IDX
     STAT["POST /stats, POST /config\n(through remoted)"] -->|"post to the ordered\nagent-state bucket"| IDX
     PIPE -->|"by-id deletes of the two wazuh-agent-* documents\n(agent-state bucket, one Group)"| IDX
     ORCH -->|its own connector| IDX
@@ -76,7 +76,7 @@ sequenceDiagram
     R->>S: POST /stateful (headers)
     Note over S: admission: in-flight byte budget / connection cap → 503<br/>a session declaring more than the TOTAL budget → 413
     R->>S: body (FlatBuffer)
-    Note over S: Verifier + FullSession type + identity + mode×payload matrix<br/>+ Start list caps + reachable-bytes budget + UTF-8 Start strings<br/>(O(bytes), CPU only — no I/O on the strand)
+    Note over S: Verifier + FullSession type + identity + mode×payload matrix<br/>+ Start string and list caps + reachable-bytes budget + UTF-8 Start strings<br/>+ metadata budget (413) (O(bytes), CPU only — no I/O on the strand)
     alt validation fails
         S-->>R: 400 / 403
     else the agent already has max_sessions_per_agent sessions pending
@@ -334,17 +334,16 @@ by-query (a version conflict, which `conflicts: "proceed"` counts separately) fa
 of passing as success, because with the agent gone nothing would ever overwrite what was missed; a
 version conflict is first retried inside an allowance bounded by the same clock.
 
-Answering at completion is safe because nothing waits on `client.keys` any more: the caller is a
-dispatcher lane built to wait, not authd's key-writing thread (why the earlier admission-answered
-routes were removed is recorded in the developer README's *What replaced what*).
+Answering at completion is safe because nothing waits on `client.keys`: the caller is a
+dispatcher lane built to wait, not authd's key-writing thread.
 
 **Windows this does NOT cover on its own**, both leaving a document behind while still reporting success:
 
 - The **index refresh interval**, for `wazuh-states-*`: a delete-by-query is a search, so documents
-  the agent's last session wrote before the index refreshed are invisible to it. Refreshing each index
-  first closed this, but `_refresh` needs the `indices:admin/refresh` privilege that the manager's
-  least-privilege indexer role does not grant — every deletion failed with `403` — so it was removed
-  pending that privilege. **This is why the deletion is delayed**: authd sets the task's first
+  the agent's last session wrote before the index refreshed are invisible to it. The module does not
+  refresh the indices first: `_refresh` needs the `indices:admin/refresh` privilege, which the
+  manager's least-privilege indexer role does not grant, so every deletion would fail with `403`.
+  **This is why the deletion is delayed**: authd sets the task's first
   attempt `authd.purge_delay` seconds out, so the refresh (and, in a cluster, the worker nodes'
   `client.keys` reload) has already happened by the time the query runs. See
   [authd's architecture](../authd/architecture.md). The by-id half is not exposed to this window.
@@ -508,7 +507,7 @@ by stage:
 
 | Stage | Metrics |
 |---|---|
-| Responses | `sync.requests.total.<code>` — one counter per handler-sent status of the `/stateful` and `_internal` routes (`200/400/403/409/500/503` + an `other` catch-all), counted exactly once at the send site (endpoint rejection, pipeline, or scan lane). Transport-level answers — the contract's `413`, `504`, malformed-HTTP rejections, and the byte-budget/connection-cap 503s — are sent before any handler runs and are **not** in this family |
+| Responses | `sync.requests.total.<code>` — one counter per handler-sent status of the `/stateful` and `_internal` routes (`200/400/403/409/500/503` + an `other` catch-all), counted exactly once at the send site (endpoint rejection, pipeline, or scan lane). Transport-level answers — the declared-size `413`, `504`, malformed-HTTP rejections, and the byte-budget/connection-cap/session-cap 503s — are sent by the shared transport, not a handler, and are **not** in this family |
 | Pipeline | `sync.pipeline.shed.total` (byte-cap refusals), `sync.agent_busy.total` (per-agent cap refusals, pipeline and lane alike), `sync.shard.<i>.depth`/`.bytes` (live gauges per worker shard), `sync.session.duration.bulk`/`.immediate` (enqueue-to-response histograms, µs) |
 | Group commit | `sync.bulk.flushes`, `sync.bulk.bytes.total`, `sync.bulk.sessions.total`, `sync.bulk.sessions.failed`, `sync.bulk.flush.failures.{documents,exhausted,other}` |
 | Indexer requests | `sync.indexer.bulk.requests`, `sync.indexer.bulk.bytes.total`, `sync.indexer.conflict.retries`, `sync.indexer.conflict.exhausted` |

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gtest/gtest.h>
 
+#include <tuple>
+#include <vector>
+
+#include <base/dotPath.hpp>
+
 #include "builders/helperParser.hpp"
 
 using namespace builder::builders;
@@ -202,10 +207,107 @@ TEST_P(ParseHelperTest, parse)
     parserTest<HelperToken>(input, getHelperParser(true), expected, cmpFn);
 }
 
+using EndOfInputT = std::tuple<std::string, std::size_t, bool, Result<std::string>>;
+class ParseEndOfInputTest : public ::testing::TestWithParam<EndOfInputT>
+{
+};
+
+TEST_P(ParseEndOfInputTest, parse)
+{
+    auto [input, start, allowTrailingSpaces, expected] = GetParam();
+    auto result = getEndOfInputParser(allowTrailingSpaces)(input, start);
+    ASSERT_EQ(result.success(), expected.success());
+    ASSERT_EQ(result.index(), expected.index());
+}
+
 using IsDefaultT = std::tuple<std::string, bool>;
 class IsDefaultHelperTest : public ::testing::TestWithParam<IsDefaultT>
 {
 };
+
+namespace
+{
+std::shared_ptr<Reference> parseReference(const std::string& input)
+{
+    auto result = getHelperRefArgParser()(input, 0);
+    if (result.failure() || result.index() != input.size())
+    {
+        throw std::runtime_error("Not a complete reference: " + input);
+    }
+    return std::static_pointer_cast<Reference>(result.value());
+}
+} // namespace
+
+TEST(ReferenceTest, EscapedKeysResolveTheSameKeys)
+{
+    // The event is read through jsonPath() and the schema through DotPath(dotPath()): both must name the same key
+    json::Json event {R"json({
+        "obj": {
+            "Group(s)": "group",
+            "key/part": "slash",
+            "key:part": "colon",
+            "key?part": "question",
+            "key,part": "comma",
+            "key.part": "dot",
+            "key\\part": "backslash",
+            "nodes[0]": {"name": "literal"},
+            "nodes": [{"name": "index"}]
+        },
+        "a\\": {"b": "escaped backslash"}
+    })json"};
+
+    const std::vector<std::tuple<std::string, std::vector<std::string>, std::string>> cases {
+        {R"($obj.Group\(s\))", {"obj", "Group(s)"}, "group"},
+        {R"($obj.key/part)", {"obj", "key/part"}, "slash"},
+        {R"($obj.key:part)", {"obj", "key:part"}, "colon"},
+        {R"($obj.key?part)", {"obj", "key?part"}, "question"},
+        {R"($obj.key\,part)", {"obj", "key,part"}, "comma"},
+        {R"($obj.key\.part)", {"obj", "key.part"}, "dot"},
+        {R"($obj.key\\part)", {"obj", R"(key\part)"}, "backslash"},
+        {R"($obj.nodes\[0\].name)", {"obj", "nodes[0]", "name"}, "literal"},
+        {R"($obj.nodes.0.name)", {"obj", "nodes", "0", "name"}, "index"},
+        {R"($a\\.b)", {R"(a\)", "b"}, "escaped backslash"}};
+
+    for (const auto& [input, keys, value] : cases)
+    {
+        SCOPED_TRACE(input);
+        auto reference = parseReference(input);
+        EXPECT_EQ(DotPath(reference->dotPath()).parts(), keys);
+
+        std::string got;
+        ASSERT_EQ(event.getString(got, reference->jsonPath()), json::RetGet::Success);
+        EXPECT_EQ(got, value);
+    }
+}
+
+TEST(ReferenceTest, StrPrintsAParseableReference)
+{
+    for (const std::string input : {R"($obj.Group\(s\))",
+                                    R"($obj.nodes\[0\].name)",
+                                    R"($obj.key\,part)",
+                                    R"($obj.key\.part)",
+                                    R"($a\\.b)",
+                                    R"($obj.key/part)"})
+    {
+        SCOPED_TRACE(input);
+        auto reference = parseReference(input);
+        EXPECT_EQ(reference->str(), input);
+        EXPECT_EQ(parseReference(reference->str())->dotPath(), reference->dotPath());
+    }
+}
+
+TEST(ReferenceTest, EscapedReferenceInComparison)
+{
+    auto result = getTermParser()(R"($obj.Group\(s\)=='x')", 0);
+    ASSERT_TRUE(result.success());
+    const auto& token = result.value();
+    EXPECT_EQ(token.name, "filter");
+    EXPECT_EQ(token.targetField.dotPath(), "obj.Group(s)");
+    EXPECT_EQ(token.targetField.jsonPath(), "/obj/Group(s)");
+    ASSERT_EQ(token.args.size(), 1);
+    ASSERT_TRUE(token.args[0]->isValue());
+    EXPECT_EQ(std::static_pointer_cast<Value>(token.args[0])->value(), json::Json(R"("x")"));
+}
 
 TEST(ValueTest, StringOnlyValueMatchesJsonStringSerialization)
 {
@@ -367,7 +469,26 @@ INSTANTIATE_TEST_SUITE_P(
                     RefArgT(R"(ref)", makeError<OpArg>("", 0)),
                     RefArgT(R"(\$ref)", makeError<OpArg>("", 0)),
                     RefArgT(R"($ref\.withdot)", makeSuccess<OpArg>(ref("ref\\.withdot"), 13)),
-                    RefArgT(R"($ref\invalidescape)", makeError<OpArg>("", 4))
+                    RefArgT(R"($ref\invalidescape)", makeError<OpArg>("", 4)),
+                    // Escaped characters are part of the key; only "\." and "\\" stay escaped in the stored path
+                    RefArgT(R"($obj.Group\(s\))", makeSuccess<OpArg>(ref("obj.Group(s)"), 15)),
+                    RefArgT(R"($obj.key\,part)", makeSuccess<OpArg>(ref("obj.key,part"), 14)),
+                    RefArgT(R"($obj.nodes\[0\].name)", makeSuccess<OpArg>(ref("obj.nodes[0].name"), 20)),
+                    RefArgT(R"($obj.key\\part)", makeSuccess<OpArg>(ref(R"(obj.key\\part)"), 14)),
+                    RefArgT(R"($a\\.b)", makeSuccess<OpArg>(ref(R"(a\\.b)"), 6)),
+                    // '/', ':' and '?' need no escape
+                    RefArgT(R"($obj.key/part)", makeSuccess<OpArg>(ref("obj.key/part"), 13)),
+                    RefArgT(R"($obj.key:part)", makeSuccess<OpArg>(ref("obj.key:part"), 13)),
+                    RefArgT(R"($obj.key?part)", makeSuccess<OpArg>(ref("obj.key?part"), 13)),
+                    // Unescaped helper syntax ends the reference and is left to the caller
+                    RefArgT(R"($obj.Group(s))", makeSuccess<OpArg>(ref("obj.Group"), 10)),
+                    RefArgT(R"($obj.nodes[0].name)", makeSuccess<OpArg>(ref("obj.nodes"), 10)),
+                    RefArgT(R"($ref))", makeSuccess<OpArg>(ref("ref"), 4)),
+                    RefArgT(R"($ref,x)", makeSuccess<OpArg>(ref("ref"), 4)),
+                    // Only the listed characters can be escaped; no C-style sequences
+                    RefArgT(R"($ref\n)", makeError<OpArg>("", 4)),
+                    RefArgT(R"($ref\)", makeError<OpArg>("", 4)),
+                    RefArgT("$ref\xc3\xa9", makeSuccess<OpArg>(ref("ref"), 4))
 
                         ));
 
@@ -524,11 +645,15 @@ INSTANTIATE_TEST_SUITE_P(
         HelperT(R"(test(arg1, \)\ arg2\)\)\)))",
                 makeSuccess<HelperToken>({.name = "test", .args = {val(R"("arg1")"), val(R"z(") arg2)))")z")}}, 26)),
         HelperT("test(arg1)leftover", makeError<HelperToken>("", 10)),
+        HelperT("test(arg1) ", makeError<HelperToken>("", 10)),
         HelperT("test(arg1, ' , ( ) ' )",
                 makeSuccess<HelperToken>({.name = "test", .args {val(R"("arg1")"), val(R"(" , ( ) ")")}}, 22)),
         HelperT("test(arg1, $ref, ' , ( ) ' , 123)",
                 makeSuccess<HelperToken>(
                     {.name = "test", .args {val(R"("arg1")"), ref("ref"), val(R"(" , ( ) ")"), val("123")}}, 33)),
+        HelperT(R"(test($obj.Group\(s\), $obj.key/part))",
+                makeSuccess<HelperToken>({.name = "test", .args {ref("obj.Group(s)"), ref("obj.key/part")}}, 36)),
+        HelperT(R"(test($obj.Group(s)))", makeError<HelperToken>("", 5)),
         HelperT("has_any_bit(0x10000000000000)",
                 makeSuccess<HelperToken>({.name = "has_any_bit", .args = {val(R"("0x10000000000000")")}}, 29)),
         HelperT("has_any_bit('0x10000000000000')",
@@ -582,6 +707,16 @@ INSTANTIATE_TEST_SUITE_P(
         HelperT("test(null,)", makeSuccess<HelperToken>({.name = "test", .args = {val(R"(null)"), val()}}, 11)),
         HelperT("test(,null)", makeSuccess<HelperToken>({.name = "test", .args = {val(), val(R"(null)")}}, 11)),
         HelperT("test(null, )", makeSuccess<HelperToken>({.name = "test", .args = {val(R"(null)"), val()}}, 12))));
+
+INSTANTIATE_TEST_SUITE_P(Builder,
+                         ParseEndOfInputTest,
+                         testing::Values(EndOfInputT("", 0, false, makeSuccess<std::string>({}, 0)),
+                                         EndOfInputT("abc", 3, false, makeSuccess<std::string>({}, 3)),
+                                         EndOfInputT("abc ", 3, false, makeError<std::string>("", 3)),
+                                         EndOfInputT("abc", 3, true, makeSuccess<std::string>({}, 3)),
+                                         EndOfInputT("abc \t\r\n\f\v", 3, true, makeSuccess<std::string>({}, 9)),
+                                         EndOfInputT("abc  x", 3, true, makeError<std::string>("", 5)),
+                                         EndOfInputT("abc x ", 3, true, makeError<std::string>("", 4))));
 
 INSTANTIATE_TEST_SUITE_P(Builder,
                          IsDefaultHelperTest,

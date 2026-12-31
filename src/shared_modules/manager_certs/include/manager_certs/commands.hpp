@@ -188,7 +188,8 @@ namespace manager_certs
     {
         none,        ///< A complete HTTP 200 whose body stayed under the cap.
         preparation, ///< `curl_easy_init()` or a security `setopt` refused: NOTHING was sent.
-        transfer     ///< The request was made and did not produce a complete 200.
+        transfer,    ///< The request was made and did not produce a complete 200.
+        verification ///< The local bundle did not verify the certificate the master presented.
     };
 
     /// What MasterTransport::get() came back with. `body` and `generation` are meaningless unless

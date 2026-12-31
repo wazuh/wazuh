@@ -40,6 +40,10 @@ LOGTEST_DECODER_UUID = "a1f330f4-8012-48ab-9949-c5d76edaf9b1"
 LOGTEST_INTEG_UUID = "a1f330f4-8012-48ab-9949-c5d76edaf9b2"
 LOGTEST_SPACE = "test"
 
+KVDB_NS_DECODER_UUID = "c7d1a4e2-5b3f-4a86-9e0d-1f2b3c4d5e61"
+KVDB_NS_INTEG_UUID = "c7d1a4e2-5b3f-4a86-9e0d-1f2b3c4d5e62"
+KVDB_NS_KVDB_UUID = "c7d1a4e2-5b3f-4a86-9e0d-1f2b3c4d5e63"
+
 
 # ===================================================================
 #  Generic helpers
@@ -290,7 +294,7 @@ def step_impl(context, policy_name: str):
     delete_policy(policy_name)
 
 
-def _logtest_full_policy() -> dict:
+def _logtest_full_policy(extra_map: Optional[list] = None) -> dict:
     return {
         "policy": {
             "metadata": {"title": "test"},
@@ -310,7 +314,7 @@ def _logtest_full_policy() -> dict:
                     "id": LOGTEST_DECODER_UUID,
                     "name": "decoder/root/0",
                     "enabled": True,
-                    "normalize": [{"map": [{"@timestamp": "now()"}]}],
+                    "normalize": [{"map": [{"@timestamp": "now()"}] + (extra_map or [])}],
                 }
             ],
             "integrations": [
@@ -329,11 +333,11 @@ def _logtest_full_policy() -> dict:
     }
 
 
-def _promote_logtest_policy(client: APIClient) -> Optional[str]:
+def _promote_logtest_policy(client: APIClient, extra_map: Optional[list] = None) -> Optional[str]:
     body = {
         "load_in_tester": True,
         "space": LOGTEST_SPACE,
-        "full_policy": _logtest_full_policy(),
+        "full_policy": _logtest_full_policy(extra_map),
     }
     error, response = client.jsend(body, api_crud.policyValidate_Request(), api_engine.GenericStatus_Response())
     if error is not None:
@@ -344,9 +348,108 @@ def _promote_logtest_policy(client: APIClient) -> Optional[str]:
     return None
 
 
+def _kvdb_document(name: str, key: str, value: str) -> dict:
+    return {
+        "id": KVDB_NS_KVDB_UUID,
+        "metadata": {"title": name},
+        "enabled": True,
+        "content": {key: value},
+    }
+
+
+def _kvdb_namespace_document(kvdb_name: str, key: str, value: str, field: str) -> dict:
+    """A namespace whose only decoder copies the value of `key` in the KVDB to `field`."""
+    return {
+        "policy": {
+            "metadata": {"title": "kvdb lookup"},
+            "enabled": True,
+            "root_decoder": KVDB_NS_DECODER_UUID,
+            "integrations": [KVDB_NS_INTEG_UUID],
+            "filters": [],
+            "enrichments": [],
+            "index_unclassified_events": False,
+            "index_discarded_events": False,
+            "outputs": [],
+        },
+        "resources": {
+            "kvdbs": [_kvdb_document(kvdb_name, key, value)],
+            "decoders": [
+                {
+                    "id": KVDB_NS_DECODER_UUID,
+                    "name": "decoder/root/0",
+                    "enabled": True,
+                    "normalize": [{"map": [{field: f"kvdb_lookup({kvdb_name}, {key})"}]}],
+                }
+            ],
+            "integrations": [
+                {
+                    "id": KVDB_NS_INTEG_UUID,
+                    "metadata": {"title": "integration_kvdb_lookup"},
+                    "enabled": True,
+                    "category": "security",
+                    "decoders": [KVDB_NS_DECODER_UUID],
+                    "kvdbs": [KVDB_NS_KVDB_UUID],
+                }
+            ],
+            "filters": [],
+            "outputs": [],
+        },
+    }
+
+
+@given('a namespace "{space}" with a KVDB "{kvdb_name}" that maps "{key}" to "{value}" and a decoder that copies it to "{field}"')
+def step_impl(context, space: str, kvdb_name: str, key: str, value: str, field: str):
+    # Start from scratch: the namespace may be left from a previous run
+    delete_req = api_crud.namespaceDelete_Request()
+    delete_req.space = space
+    err, _, _ = send_recv(delete_req, api_engine.GenericStatus_Response())
+    assert err is None or "does not exist" in err, f"Error deleting namespace '{space}': {err}"
+
+    req = api_crud.namespaceImport_Request()
+    req.space = space
+    req.jsonContent = json.dumps(_kvdb_namespace_document(kvdb_name, key, value, field))
+    req.force = False
+    err, resp, _ = send_recv(req, api_engine.GenericStatus_Response())
+    assert err is None, f"Error importing namespace '{space}': {err}"
+    assert resp.status == api_engine.OK, f"{resp}"
+
+    def remove_namespace():
+        # The sessions of this namespace go first: the store keeps a namespace that something still uses
+        err, table, _ = send_recv(api_tester.TableGet_Request(), api_tester.TableGet_Response())
+        assert err is None, f"Error listing the tester sessions: {err}"
+        for session in table.sessions:
+            if session.namespaceId != space:
+                continue
+            session_req = api_tester.SessionDelete_Request()
+            session_req.name = session.name
+            err, _, _ = send_recv(session_req, api_engine.GenericStatus_Response())
+            assert err is None, f"Error deleting session '{session.name}': {err}"
+        err, _, _ = send_recv(delete_req, api_engine.GenericStatus_Response())
+        assert err is None, f"Error deleting namespace '{space}': {err}"
+
+    context.add_cleanup(remove_namespace)
+
+
+@when('I upsert the KVDB "{kvdb_name}" of namespace "{space}" mapping "{key}" to "{value}"')
+def step_impl(context, kvdb_name: str, space: str, key: str, value: str):
+    req = api_crud.resourcePost_Request()
+    req.space = space
+    req.type = "kvdb"
+    req.jsonContent.CopyFrom(ParseDict(_kvdb_document(kvdb_name, key, value), Struct()))
+    err, resp, _ = send_recv(req, api_engine.GenericStatus_Response())
+    assert err is None, f"Error upserting KVDB '{kvdb_name}' in '{space}': {err}"
+    assert resp.status == api_engine.OK, f"{resp}"
+
+
 @when("I validate a full policy with load_in_tester enabled")
 def step_impl(context):
     err = _promote_logtest_policy(api_client)
+    assert err is None, f"{err}"
+
+
+@when('I validate a full policy that maps "{field}" to the integer {value:d} with load_in_tester enabled')
+def step_impl(context, field: str, value: int):
+    err = _promote_logtest_policy(api_client, [{field: value}])
     assert err is None, f"{err}"
 
 
@@ -357,6 +460,19 @@ def step_impl(context, count: int):
         errors = list(pool.map(lambda _: _promote_logtest_policy(APIClient(SOCKET_PATH)), range(count)))
     failures = [e for e in errors if e is not None]
     assert not failures, f"{len(failures)}/{count} concurrent promotes failed: {failures}"
+
+
+@when('I send the event "{message}" to logtest')
+def step_impl(context, message: str):
+    body = {
+        "queue": 1,
+        "location": "any->SomeModule",
+        "event": message,
+        "trace_level": "NONE",
+        "space": LOGTEST_SPACE,
+    }
+    error, context.result, context.raw_output = send_recv_json(body, api_tester.PublicRunPost_Request(), api_tester.RunPost_Response())
+    assert error is None, f"{error}"
 
 
 @when("I request logtest cleanup")
@@ -524,6 +640,24 @@ def step_impl(context, session_name: str):
     error, context.result, _ = send_recv(
         request, api_engine.GenericStatus_Response()
     )
+
+
+@then('the output field "{path}" should be the integer {value:d}')
+def step_impl(context, path: str, value: int):
+    field = context.raw_output
+    for key in path.split('.'):
+        assert isinstance(field, dict) and key in field, f"'{path}' is not in the output: {context.raw_output}"
+        field = field[key]
+    assert type(field) is int and field == value, f"'{path}' is {field!r}, expected the integer {value}"
+
+
+@then('the output field "{path}" should be "{value}"')
+def step_impl(context, path: str, value: str):
+    field = context.raw_output
+    for key in path.split('.'):
+        assert isinstance(field, dict) and key in field, f"'{path}' is not in the output: {context.raw_output}"
+        field = field[key]
+    assert field == value, f"'{path}' is {field!r}, expected {value!r}"
 
 
 @then('I should receive an error response')

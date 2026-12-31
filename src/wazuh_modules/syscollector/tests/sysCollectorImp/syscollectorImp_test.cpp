@@ -130,7 +130,7 @@ void populateTestDb()
 #define EXPECT_CALL_GROUPS_JSON R"([{"group_description": null, "group_id": 1, "group_id_signed": 1, "group_is_hidden": 0, "group_name": "daemon", "group_users": "daemon,pollinate,vboxadd", "group_uuid": null }])"
 #define EXPECT_CALL_USERS_JSON R"([{"host_ip":"192.168.0.84","login_status":0,"login_tty":"pts/0","login_type":"user","process_pid":"129870","user_auth_failed_count":0,"user_auth_failed_timestamp":0,"user_created":0,"user_full_name":"root","user_group_id":0,"user_group_id_signed":0,"user_groups":"root,adm,sudo","user_home":"/root","user_id":0,"user_is_hidden":0,"user_is_remote":1,"user_last_login":"1749605216","user_name":"root","user_password_expiration_date":-1,"user_password_hash_algorithm":"y","user_password_inactive_days":-1,"user_password_last_change":1745971200.0,"user_password_max_days_between_changes":99999,"user_password_min_days_between_changes":0,"user_password_status":"active","user_password_warning_days_before_expiration":7,"user_roles":"sudo","user_shell":"/bin/bash","user_type":null,"user_uid_signed":0,"user_uuid":null}])"
 #define EXPECT_CALL_SERVICES_JSON R"([{"service_id":"wazuh-agent","service_name":"Wazuh Agent","service_description":"Monitors system activity","service_state":"running","service_sub_state":"subState","service_start_type":"auto","service_type":"type","process_pid":1234,"service_exit_code":0,"service_win32_exit_code":0,"process_executable":"/usr/bin/wazuh-agent","service_address":"/lib/systemd/system/wazuh-agent.service","user_name":"root","service_enabled":"enabled","service_following":"following","service_object_path":"objectPath","service_target_ephemeral_id":0,"service_target_type":"jobType","service_target_address":"jobPath","file_path":"sourcePath"}])"
-#define EXPECT_CALL_BROWSER_EXTENSIONS_JSON R"([{"browser_name":"chrome","user_id":"S-1-5-21-1234567890-987654321-1122334455-1001","package_name":"uBlock Origin","package_id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","package_version_":"1.52.2","package_description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","package_vendor":"Raymond Hill","package_build_version":"","package_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","browser_profile_name":"Default","browser_profile_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","package_reference":"https://clients2.google.com/service/update2/crx","package_permissions":"[\\\"activeTab\\\",\\\"storage\\\",\\\"tabs\\\",\\\"webNavigation\\\"]","package_type":"extension","package_enabled":1,"package_visible":0,"package_autoupdate":1,"package_persistent":0,"package_from_webstore":1,"browser_profile_referenced":1,"package_installed":"1710489821000","file_hash_sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234","scan_time":"2020/12/28 21:49:50"}])"
+#define EXPECT_CALL_BROWSER_EXTENSIONS_JSON R"([{"browser_name":"chrome","user_id":"S-1-5-21-1234567890-987654321-1122334455-1001","package_name":"uBlock Origin","package_id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","package_version_":"1.52.2","package_description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","package_vendor":"Raymond Hill","package_build_version":"","package_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","browser_profile_name":"Default","browser_profile_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","package_reference":"https://clients2.google.com/service/update2/crx","package_permissions":"[\\\"activeTab\\\",\\\"storage\\\",\\\"tabs\\\",\\\"webNavigation\\\"]","package_type":"extension","package_enabled":1,"package_visible":0,"package_autoupdate":1,"package_persistent":0,"package_from_webstore":1,"browser_profile_referenced":1,"package_installed":"2024-03-15T08:03:41.000Z","file_hash_sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234","scan_time":"2020/12/28 21:49:50"}])"
 
 const auto expected_dbsync_hwinfo
 {
@@ -186,7 +186,7 @@ const auto expected_dbsync_groups
 };
 const auto expected_dbsync_users
 {
-    R"({"collector":"dbsync_users","data":{"event":{"changed_fields":[],"type":"created"},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":1745971200.0,"max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}},"module":"inventory"})"
+    R"({"collector":"dbsync_users","data":{"event":{"changed_fields":[],"type":"created"},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":null,"last_change":1745971200.0,"last_set_time":"2025-04-30T00:00:00.000Z","max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}},"module":"inventory"})"
 };
 const auto expected_dbsync_services
 {
@@ -194,7 +194,7 @@ const auto expected_dbsync_services
 };
 const auto expected_dbsync_browser_extensions
 {
-    R"({"collector":"dbsync_browser_extensions","data":{"browser":{"name":"chrome","profile":{"name":"Default","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","referenced":true}},"event":{"changed_fields":[],"type":"created"},"file":{"hash":{"sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234"}},"package":{"autoupdate":true,"build_version":null,"description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","enabled":true,"from_webstore":true,"id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","installed":1710489821000,"name":"uBlock Origin","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","permissions":["[\\\"activeTab\\\"","\\\"storage\\\"","\\\"tabs\\\"","\\\"webNavigation\\\"]"],"persistent":false,"reference":"https://clients2.google.com/service/update2/crx","type":"extension","vendor":"Raymond Hill","version":"1.52.2","visible":false},"user":{"id":"S-1-5-21-1234567890-987654321-1122334455-1001"}},"module":"inventory"})"
+    R"({"collector":"dbsync_browser_extensions","data":{"browser":{"name":"chrome","profile":{"name":"Default","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","referenced":true}},"event":{"changed_fields":[],"type":"created"},"file":{"hash":{"sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234"}},"package":{"autoupdate":true,"build_version":null,"description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","enabled":true,"from_webstore":true,"id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","installed":"2024-03-15T08:03:41.000Z","name":"uBlock Origin","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","permissions":["[\\\"activeTab\\\"","\\\"storage\\\"","\\\"tabs\\\"","\\\"webNavigation\\\"]"],"persistent":false,"reference":"https://clients2.google.com/service/update2/crx","type":"extension","vendor":"Raymond Hill","version":"1.52.2","visible":false},"user":{"id":"S-1-5-21-1234567890-987654321-1122334455-1001"}},"module":"inventory"})"
 };
 
 void SyscollectorImpTest::SetUp()
@@ -247,6 +247,7 @@ void SyscollectorImpTest::TearDown()
 };
 
 using ::testing::_;
+using ::testing::Invoke;
 using ::testing::Return;
 
 class CallbackMock
@@ -411,7 +412,7 @@ static const auto expectedPersistGroup
 };
 static const auto expectedPersistUser
 {
-    R"({"checksum":{"hash":{"sha1":"953afad272bd71146fd17507337d5b9e891f215a"}},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":1745971200.0,"max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}})"
+    R"({"checksum":{"hash":{"sha1":"953afad272bd71146fd17507337d5b9e891f215a"}},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":null,"last_change":1745971200.0,"last_set_time":"2025-04-30T00:00:00.000Z","max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}})"
 };
 static const auto expectedPersistService
 {
@@ -419,7 +420,7 @@ static const auto expectedPersistService
 };
 static const auto expectedPersistBrowserExtension
 {
-    R"({"browser":{"name":"chrome","profile":{"name":"Default","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","referenced":true}},"checksum":{"hash":{"sha1":"5c01aa0a10c0347b5373039e38518a506515ba58"}},"file":{"hash":{"sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234"}},"package":{"autoupdate":true,"build_version":null,"description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","enabled":true,"from_webstore":true,"id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","installed":1710489821000,"name":"uBlock Origin","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","permissions":["[\\\"activeTab\\\"","\\\"storage\\\"","\\\"tabs\\\"","\\\"webNavigation\\\"]"],"persistent":false,"reference":"https://clients2.google.com/service/update2/crx","type":"extension","vendor":"Raymond Hill","version":"1.52.2","visible":false},"user":{"id":"S-1-5-21-1234567890-987654321-1122334455-1001"}})"
+    R"({"browser":{"name":"chrome","profile":{"name":"Default","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","referenced":true}},"checksum":{"hash":{"sha1":"b70caf57029c4baac73477f9210b15baf57d8112"}},"file":{"hash":{"sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234"}},"package":{"autoupdate":true,"build_version":null,"description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","enabled":true,"from_webstore":true,"id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","installed":"2024-03-15T08:03:41.000Z","name":"uBlock Origin","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","permissions":["[\\\"activeTab\\\"","\\\"storage\\\"","\\\"tabs\\\"","\\\"webNavigation\\\"]"],"persistent":false,"reference":"https://clients2.google.com/service/update2/crx","type":"extension","vendor":"Raymond Hill","version":"1.52.2","visible":false},"user":{"id":"S-1-5-21-1234567890-987654321-1122334455-1001"}})"
 };
 
 TEST_F(SyscollectorImpTest, defaultCtor)
@@ -2874,13 +2875,12 @@ static std::string portSummary(const nlohmann::json& doc)
            std::to_string(doc.at("process").at("pid").get<int64_t>());
 }
 
-// Lowercase hex of the SHA-1, written here rather than with a library helper so the expected IDs
+// Lowercase hex of the SHA-1, written here rather than with a library helper so the expected values
 // do not depend on the helper the code under test uses.
-static std::string portsHashId(const std::string& primaryKey)
+static std::string sha1Hex(const std::string& content)
 {
-    const std::string key {std::string {"dbsync_ports:"} + primaryKey};
     Utils::HashData hash(Utils::HashType::Sha1);
-    hash.update(key.c_str(), key.size());
+    hash.update(content.c_str(), content.size());
 
     std::string hex;
     char byteHex[3];
@@ -2892,6 +2892,11 @@ static std::string portsHashId(const std::string& primaryKey)
     }
 
     return hex;
+}
+
+static std::string portsHashId(const std::string& primaryKey)
+{
+    return sha1Hex(std::string {"dbsync_ports:"} + primaryKey);
 }
 
 TEST_F(SyscollectorImpTest, PortsWithoutInodeReportEverySessionAndProcess)
@@ -3324,6 +3329,62 @@ TEST_F(SyscollectorImpTest, sanitizeJsonValuesReplacesInvalidUtf8)
                                           "",
                                           "",
                                           3600, true, false, false, false, false, true, true, false, false, false, false, false, false, true);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+}
+
+TEST_F(SyscollectorImpTest, usersWindowsNotCollectedFlagsAreStoredAndReportedAsNull)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(
+                                                            R"([{"host_ip":" ","login_status":0,"login_tty":" ","login_type":" ","process_pid":-1,"user_auth_failed_count":-1,"user_auth_failed_timestamp":" ","user_created":" ","user_full_name":"Administrator","user_group_id":513,"user_group_id_signed":513,"user_groups":"Administrators","user_home":"C:\\Users\\Administrator","user_id":500,"user_is_hidden":-1,"user_is_remote":-1,"user_last_login":" ","user_name":"Administrator","user_password_expiration_date":" ","user_password_hash_algorithm":" ","user_password_inactive_days":-1,"user_password_last_change":1745971200,"user_password_max_days_between_changes":-1,"user_password_min_days_between_changes":-1,"user_password_status":"active","user_password_warning_days_before_expiration":-1,"user_roles":" ","user_shell":" ","user_type":"local","user_uid_signed":500,"user_uuid":"S-1-5-21-1-2-3-500"}])"_json));
+
+    CallbackMock wrapper;
+    std::function<void(const std::string&)> callbackData
+    {
+        [&wrapper](const std::string & data)
+        {
+            wrapper.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    const std::string expectedFlags {R"("is_hidden":null,"is_remote":null)"};
+
+    EXPECT_CALL(wrapper, callbackMock(testing::HasSubstr(expectedFlags))).Times(1);
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, testing::HasSubstr(expectedFlags), testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackData, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackData,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, true, false, false, true);
 
             Syscollector::instance().start();
         }
@@ -5736,6 +5797,258 @@ TEST_F(SyscollectorImpTest, packageSizeZeroIsReportedAsNull)
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
 }
 
+TEST_F(SyscollectorImpTest, browserExtensionEpochInstallTimeIsReportedAsISO8601)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // Older agents stored epoch seconds, which the index reads as milliseconds (a 1970 date).
+    // A value that is neither epoch seconds nor ISO 8601 (including milliseconds) is sent as null.
+    auto extensionsJson = nlohmann::json::parse(EXPECT_CALL_BROWSER_EXTENSIONS_JSON);
+    extensionsJson.at(0)["package_installed"] = "1710489821";
+    auto malformed = extensionsJson.at(0);
+    // Each row needs its own primary key (browser, user, profile, name, version)
+    malformed["package_name"] = "Malformed install time";
+    malformed["package_id"] = "malformedinstalltime";
+    malformed["package_path"] = "C:\\malformed";
+    malformed["package_installed"] = "abc";
+    extensionsJson.push_back(malformed);
+    auto milliseconds = extensionsJson.at(0);
+    milliseconds["package_name"] = "Milliseconds install time";
+    milliseconds["package_id"] = "millisecondsinstalltime";
+    milliseconds["package_path"] = "C:\\milliseconds";
+    milliseconds["package_installed"] = "1710489821000";
+    extensionsJson.push_back(milliseconds);
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(extensionsJson));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            if (index == "wazuh-states-inventory-browser-extensions")
+            {
+                auto jsonData = nlohmann::json::parse(data);
+
+                if (jsonData["package"]["id"] == "malformedinstalltime" || jsonData["package"]["id"] == "millisecondsinstalltime")
+                {
+                    EXPECT_TRUE(jsonData["package"]["installed"].is_null());
+                }
+                else
+                {
+                    EXPECT_EQ(jsonData["package"]["installed"], "2024-03-15T08:03:41.000Z");
+                }
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-browser-extensions"), testing::_, testing::_)).Times(3);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, false, false, true, false);
+
+            // Initialize sync protocol to enable schema validation
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    // Reset factory after test
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+// An older agent stored the extension install time as epoch seconds. The same date collected now in
+// ISO 8601 refreshes the state document without a stateless event; a real change is still reported.
+TEST_F(SyscollectorImpTest, extensionInstallTimeStoredAsEpochRaisesNoChangeEventAfterUpgrade)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // Only read from the scan thread, and only switched while no instance is running.
+    bool upgraded{false};
+
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(testing::Invoke(
+                                                                        [&upgraded]()
+    {
+        auto unchanged = nlohmann::json::parse(EXPECT_CALL_BROWSER_EXTENSIONS_JSON)[0];
+        unchanged["package_installed"] = upgraded ? "2024-03-15T08:03:41.000Z" : "1710489821";
+
+        // Also disabled while the agent was down.
+        auto disabled = unchanged;
+        disabled["package_name"] = "Disabled extension";
+        disabled["package_enabled"] = upgraded ? 0 : 1;
+
+        return nlohmann::json::array({unchanged, disabled});
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, users()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, services()).Times(0);
+
+    std::mutex eventsMutex;
+    std::map<std::string, std::vector<nlohmann::json>> stateful;
+    std::map<std::string, std::vector<nlohmann::json>> stateless;
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&eventsMutex, &stateful](const std::string&, Operation_t, const std::string & index, const std::string & data, uint64_t)
+        {
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateful[index].push_back(nlohmann::json::parse(data));
+        }
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &stateless](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateless[parsed.at("collector").get<std::string>()].push_back(parsed);
+        }
+    };
+
+    // One agent run on the on-disk database: a single scan, then stop once it has ended.
+    const auto runAgent
+    {
+        [&]()
+        {
+            std::mutex endedMutex;
+            std::condition_variable endedCv;
+            bool ended {false};
+            std::function<void(const modules_log_level_t, const std::string&)> logCallback
+            {
+                [&endedMutex, &endedCv, &ended](const modules_log_level_t, const std::string & log)
+                {
+                    if (log == "Ending browser extensions scan")
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock{endedMutex};
+                            ended = true;
+                        }
+                        endedCv.notify_all();
+                    }
+                }
+            };
+
+            std::thread t
+            {
+                [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &logCallback]()
+                {
+                    Syscollector::instance().init(spInfoWrapper,
+                                                  callbackDataDelta,
+                                                  callbackDataPersist,
+                                                  logCallback,
+                                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                                  "",
+                                                  "",
+                                                  3600, true, false, false, false, false, false, false, false, false, false, false, false, true, false);
+
+                    Syscollector::instance().start();
+                }
+            };
+
+            bool scanEnded {false};
+            {
+                std::unique_lock<std::mutex> lock{endedMutex};
+                scanEnded = endedCv.wait_for(lock, std::chrono::seconds(30), [&ended]()
+                {
+                    return ended;
+                });
+            }
+
+            // The scan thread keeps the scan mutex until it waits on the interval, so this stop cannot be missed.
+            if (scanEnded)
+            {
+                Syscollector::instance().lockScanMutex();
+                Syscollector::instance().unlockScanMutex();
+            }
+
+            Syscollector::instance().destroy();
+
+            if (t.joinable())
+            {
+                t.join();
+            }
+
+            // The first destroy() can skip closing the database while a scan holds its mutex.
+            Syscollector::instance().destroy();
+
+            EXPECT_TRUE(scanEnded);
+        }
+    };
+
+    runAgent();
+    upgraded = true;
+    runAgent();
+
+    // Both rows are refreshed in the state document, now with the ISO 8601 value stored.
+    const auto& docs = stateful["wazuh-states-inventory-browser-extensions"];
+    ASSERT_EQ(docs.size(), 4u);
+
+    for (const auto& doc : docs)
+    {
+        EXPECT_EQ(doc["package"]["installed"], "2024-03-15T08:03:41.000Z");
+    }
+
+    // notifyOnFirstScan is disabled, so the first run reports nothing. After the restart only the
+    // disabled extension is reported, and its install time is not among the changes.
+    const auto& events = stateless["dbsync_browser_extensions"];
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0]["data"]["package"]["name"], "Disabled extension");
+    EXPECT_EQ(events[0]["data"]["event"]["type"], "modified");
+    EXPECT_EQ(events[0]["data"]["event"]["changed_fields"], R"(["package.enabled"])"_json);
+}
+
 TEST_F(SyscollectorImpTest, serviceArrayFieldsDecodeJsonArrayStrings)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
@@ -6499,6 +6812,951 @@ TEST_F(SyscollectorImpTest, colonJoinedMembersAreResentSplitAfterUpgrade)
     EXPECT_EQ(userEvents[0]["data"]["event"]["type"], "modified");
     EXPECT_EQ(userEvents[0]["data"]["event"]["changed_fields"], R"(["user.groups"])"_json);
     EXPECT_EQ(userEvents[0]["data"]["user"]["previous"]["groups"], R"(["root:adm:sudo"])"_json);
+}
+
+// A user value of -1 means the platform does not provide the number; it must be reported as null
+// instead of as a real pid, count or number of days.
+TEST_F(SyscollectorImpTest, usersNotCollectedNumbersAreReportedAsNull)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Invoke([]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_USERS_JSON);
+        data[0]["process_pid"] = -1;
+        data[0]["user_group_id"] = -1;
+        data[0]["user_group_id_signed"] = -1;
+        data[0]["user_auth_failed_count"] = -1;
+        data[0]["user_password_inactive_days"] = -1;
+        data[0]["user_password_max_days_between_changes"] = -1;
+        data[0]["user_password_min_days_between_changes"] = -1;
+        data[0]["user_password_warning_days_before_expiration"] = -1;
+        data[0]["user_password_status"] = "locked";
+        return data;
+    }));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            auto jsonData = nlohmann::json::parse(data);
+
+            if (index == "wazuh-states-inventory-users")
+            {
+                EXPECT_TRUE(jsonData["process"]["pid"].is_null());
+                EXPECT_TRUE(jsonData["user"]["group"]["id"].is_null());
+                EXPECT_TRUE(jsonData["user"]["group"]["id_signed"].is_null());
+                EXPECT_TRUE(jsonData["user"]["auth_failures"]["count"].is_null());
+                EXPECT_TRUE(jsonData["user"]["password"]["inactive_days"].is_null());
+                EXPECT_TRUE(jsonData["user"]["password"]["max_days_between_changes"].is_null());
+                EXPECT_TRUE(jsonData["user"]["password"]["min_days_between_changes"].is_null());
+                EXPECT_TRUE(jsonData["user"]["password"]["warning_days_before_expiration"].is_null());
+                EXPECT_EQ(jsonData["user"]["password"]["status"], "locked");
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-users"), testing::_, testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, true, false, false, false);
+
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+// Linux shadow 0 ("must change at next login") means no change date.
+TEST_F(SyscollectorImpTest, usersWithoutPasswordChangeDateReportNullLastChangeAndLastSetTime)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Invoke([]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_USERS_JSON);
+        data[0]["user_password_last_change"] = 0;
+        return data;
+    }));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            auto jsonData = nlohmann::json::parse(data);
+
+            if (index == "wazuh-states-inventory-users")
+            {
+                EXPECT_TRUE(jsonData["user"]["password"]["last_change"].is_null());
+                EXPECT_TRUE(jsonData["user"]["password"]["last_set_time"].is_null());
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-users"), testing::_, testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, true, false, false, false);
+
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+TEST_F(SyscollectorImpTest, usersWithPasswordChangeAtInt32MaxKeepLastChange)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Invoke([]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_USERS_JSON);
+        data[0]["user_password_last_change"] = 2147483647;
+        return data;
+    }));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            auto jsonData = nlohmann::json::parse(data);
+
+            if (index == "wazuh-states-inventory-users")
+            {
+                EXPECT_EQ(jsonData["user"]["password"]["last_change"], 2147483647);
+                EXPECT_EQ(jsonData["user"]["password"]["last_set_time"], "2038-01-19T03:14:07.000Z");
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-users"), testing::_, testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, true, false, false, false);
+
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+TEST_F(SyscollectorImpTest, usersWithPasswordChangeAboveInt32MaxReportNullLastChange)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Invoke([]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_USERS_JSON);
+        data[0]["user_password_last_change"] = 2147483648LL;
+        return data;
+    }));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            auto jsonData = nlohmann::json::parse(data);
+
+            if (index == "wazuh-states-inventory-users")
+            {
+                EXPECT_TRUE(jsonData["user"]["password"]["last_change"].is_null());
+
+                if (sizeof(std::time_t) == 4)
+                {
+                    // No date is representable with a 32-bit time_t.
+                    EXPECT_TRUE(jsonData["user"]["password"]["last_set_time"].is_null());
+                }
+                else
+                {
+                    EXPECT_EQ(jsonData["user"]["password"]["last_set_time"], "2038-01-19T03:14:08.000Z");
+                }
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-users"), testing::_, testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, true, false, false, false);
+
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+TEST_F(SyscollectorImpTest, usersWithPasswordChangeAboveUint32MaxReportNullDates)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Invoke([]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_USERS_JSON);
+        data[0]["user_password_last_change"] = 4294967296LL;
+        return data;
+    }));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            auto jsonData = nlohmann::json::parse(data);
+
+            if (index == "wazuh-states-inventory-users")
+            {
+                EXPECT_TRUE(jsonData["user"]["password"]["last_change"].is_null());
+                EXPECT_TRUE(jsonData["user"]["password"]["last_set_time"].is_null());
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-users"), testing::_, testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, true, false, false, false);
+
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+TEST_F(SyscollectorImpTest, usersDeltaReportsNotCollectedNumbersAsNull)
+{
+    const auto data = nlohmann::json::parse(R"({"process_pid":-1,"user_auth_failed_count":"-1","user_password_inactive_days":-1,"user_password_max_days_between_changes":30})");
+
+    const auto ecs = Syscollector::instance().ecsUsersData(data, false);
+
+    EXPECT_TRUE(ecs.at("process").at("pid").is_null());
+    EXPECT_TRUE(ecs.at("user").at("auth_failures").at("count").is_null());
+    EXPECT_TRUE(ecs.at("user").at("password").at("inactive_days").is_null());
+    EXPECT_EQ(ecs.at("user").at("password").at("max_days_between_changes"), 30);
+    EXPECT_FALSE(ecs.at("user").contains("name"));
+    EXPECT_FALSE(ecs.at("user").at("password").contains("last_change"));
+}
+
+// An unknown account state (" ", e.g. Windows SYSTEM) must be reported as a null status.
+TEST_F(SyscollectorImpTest, usersWithUnknownPasswordStatusReportNullStatus)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Invoke([]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_USERS_JSON);
+        data[0]["user_password_status"] = " ";
+        return data;
+    }));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            auto jsonData = nlohmann::json::parse(data);
+
+            if (index == "wazuh-states-inventory-users")
+            {
+                EXPECT_TRUE(jsonData["user"]["password"]["status"].is_null());
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-users"), testing::_, testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, true, false, false, false);
+
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+// Lowercase hex SHA-1 of a row's dump, the checksum formula of 5.0.x agents (size included).
+static std::string legacyRowChecksum(const nlohmann::json& row)
+{
+    return sha1Hex(row.dump());
+}
+
+// Sets the install time version for one test, and restores the build's own when the test ends.
+struct PackagesInstallTimeVersionGuard
+{
+    explicit PackagesInstallTimeVersionGuard(int64_t version)
+    {
+        Syscollector::instance().setPackagesInstallTimeVersion(version);
+    }
+
+    ~PackagesInstallTimeVersionGuard()
+    {
+        Syscollector::instance().setPackagesInstallTimeVersion(Syscollector::PACKAGES_INSTALL_TIME_VERSION);
+    }
+};
+
+// A row stored by an older agent whose checksum was computed another way, but whose columns are
+// unchanged, must refresh its state document without a stateless event. So must an install time the
+// older agent did not collect, but only on that first scan: later, a date lost and found again is
+// reported both ways. A real change made while the agent was down must still be reported.
+TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChangeEvent)
+{
+    // A build that collects install times 5.0.x did not.
+    const PackagesInstallTimeVersionGuard installTimeVersion {1};
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const auto unchangedPackage = nlohmann::json::parse(
+                                      R"({"architecture":"amd64","category":"x11","name":"xserver-xorg","priority":"optional","size":4558446240,"source":"xorg","version_":"1:7.7+19ubuntu14","type":"deb","path":" "})");
+    const auto changedPackageBefore = nlohmann::json::parse(
+                                          R"({"architecture":"amd64","category":"web","name":"curl","priority":"optional","size":520192,"source":"curl","version_":"8.5.0-2ubuntu10","type":"deb","path":" "})");
+    auto changedPackageAfter = changedPackageBefore;
+    changedPackageAfter["priority"] = "important";
+    // Its size, a volatile column, also moved since the older agent's last scan.
+    const auto resizedPackageBefore = nlohmann::json::parse(
+                                          R"({"architecture":"amd64","category":"libs","name":"libc6","priority":"required","size":13592576,"source":"glibc","version_":"2.39-0ubuntu8","type":"deb","path":" "})");
+    auto resizedPackageAfter = resizedPackageBefore;
+    resizedPackageAfter["size"] = 13600768;
+    // An install time the older agent did not collect (dpkg, Homebrew, npm, pypi).
+    const auto untimedPackageBefore = nlohmann::json::parse(
+                                          R"({"architecture":"amd64","category":"utils","name":"tree","priority":"optional","size":104448,"source":"tree","version_":"2.1.1-2ubuntu3","type":"deb","path":" ","installed":" "})");
+    // Its install time as collected from the upgrade on; switched only while no instance is running.
+    std::string treeInstalled {"2024-03-15T08:03:41.000Z"};
+
+    // Only read from the scan thread, and only switched while no instance is running.
+    bool upgraded{false};
+
+    EXPECT_CALL(*spInfoWrapper, packages(_)).WillRepeatedly(testing::Invoke(
+                                                                [&](std::function<void(nlohmann::json&)> callback)
+    {
+        auto first = unchangedPackage;
+        callback(first);
+        auto second = upgraded ? changedPackageAfter : changedPackageBefore;
+        callback(second);
+        auto third = upgraded ? resizedPackageAfter : resizedPackageBefore;
+        callback(third);
+        auto fourth = untimedPackageBefore;
+
+        if (upgraded)
+        {
+            fourth["installed"] = treeInstalled;
+        }
+
+        callback(fourth);
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(testing::Invoke(
+                                                             []()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_GROUPS_JSON);
+        // The fixture's nulls never match the stored row; providers send " " for missing values.
+        data[0]["group_description"] = " ";
+        data[0]["group_uuid"] = " ";
+        return data;
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, users()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, services()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).Times(0);
+
+    std::mutex eventsMutex;
+    std::map<std::string, std::vector<nlohmann::json>> stateful;
+    std::map<std::string, std::vector<nlohmann::json>> stateless;
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&eventsMutex, &stateful](const std::string&, Operation_t, const std::string & index, const std::string & data, uint64_t)
+        {
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateful[index].push_back(nlohmann::json::parse(data));
+        }
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &stateless](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateless[parsed.at("collector").get<std::string>()].push_back(parsed);
+        }
+    };
+
+    // One agent run on the on-disk database: a single scan (the interval is never reached), then
+    // stop once both scans have ended.
+    const auto runAgent
+    {
+        [&]()
+        {
+            std::mutex endedMutex;
+            std::condition_variable endedCv;
+            std::set<std::string> ended;
+            std::function<void(const modules_log_level_t, const std::string&)> logCallback
+            {
+                [&endedMutex, &endedCv, &ended](const modules_log_level_t, const std::string & log)
+                {
+                    if (log == "Ending packages scan" || log == "Ending groups scan")
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock{endedMutex};
+                            ended.insert(log);
+                        }
+                        endedCv.notify_all();
+                    }
+                }
+            };
+
+            std::thread t
+            {
+                [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &logCallback]()
+                {
+                    Syscollector::instance().init(spInfoWrapper,
+                                                  callbackDataDelta,
+                                                  callbackDataPersist,
+                                                  logCallback,
+                                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                                  "",
+                                                  "",
+                                                  3600, true, false, false, false, true, false, false, false, false, true, false, false, false, false);
+
+                    Syscollector::instance().start();
+                }
+            };
+
+            bool bothEnded {false};
+            {
+                std::unique_lock<std::mutex> lock{endedMutex};
+                bothEnded = endedCv.wait_for(lock, std::chrono::seconds(30), [&ended]()
+                {
+                    return ended.size() == 2;
+                });
+            }
+
+            // The scan thread keeps the scan mutex until it waits on the interval, so this stop cannot be missed.
+            if (bothEnded)
+            {
+                Syscollector::instance().lockScanMutex();
+                Syscollector::instance().unlockScanMutex();
+            }
+
+            Syscollector::instance().destroy();
+
+            if (t.joinable())
+            {
+                t.join();
+            }
+
+            // The first destroy() can skip closing the database while a scan holds its mutex.
+            Syscollector::instance().destroy();
+
+            EXPECT_TRUE(bothEnded);
+        }
+    };
+
+    runAgent();
+
+    // What a 5.0.x agent left on disk: the same columns under a checksum computed another way.
+    const auto unchangedLegacyChecksum {legacyRowChecksum(unchangedPackage)};
+    {
+        sqlite3* db {nullptr};
+        ASSERT_EQ(SQLITE_OK, sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &db, SQLITE_OPEN_READWRITE, nullptr));
+        execSql(db, "UPDATE dbsync_packages SET checksum = '" + unchangedLegacyChecksum + "' WHERE name = 'xserver-xorg';");
+        execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(changedPackageBefore) + "' WHERE name = 'curl';");
+        execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(resizedPackageBefore) + "' WHERE name = 'libc6';");
+        execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(untimedPackageBefore) + "' WHERE name = 'tree';");
+        // A 5.0.x agent never collected every install time.
+        execSql(db, "DELETE FROM table_metadata WHERE table_name = 'packages_install_time_version';");
+        execSql(db, "UPDATE dbsync_groups SET checksum = 'checksum-computed-by-an-older-agent';");
+        sqlite3_close(db);
+    }
+
+    upgraded = true;
+    runAgent();
+
+    // Every row is refreshed in the state document, so it carries the checksum the agent now computes.
+    const auto& packageDocs = stateful["wazuh-states-inventory-packages"];
+    ASSERT_EQ(packageDocs.size(), 8u);
+    const auto unchangedDoc {std::find_if(packageDocs.begin() + 4, packageDocs.end(), [](const nlohmann::json & doc)
+    {
+        return doc["package"]["name"] == "xserver-xorg";
+    })};
+    ASSERT_NE(unchangedDoc, packageDocs.end());
+    EXPECT_NE((*unchangedDoc)["checksum"]["hash"]["sha1"], unchangedLegacyChecksum);
+    ASSERT_EQ(stateful["wazuh-states-inventory-groups"].size(), 2u);
+
+    // notifyOnFirstScan is disabled, so the first run reports nothing. After the restart only the
+    // real change is reported; the rows whose checksum alone differs, and the newly collected install
+    // time, are not.
+    EXPECT_TRUE(stateless["dbsync_groups"].empty());
+    const auto& packageEvents = stateless["dbsync_packages"];
+    ASSERT_EQ(packageEvents.size(), 1u);
+    EXPECT_EQ(packageEvents[0]["data"]["event"]["type"], "modified");
+    EXPECT_EQ(packageEvents[0]["data"]["package"]["name"], "curl");
+    EXPECT_EQ(packageEvents[0]["data"]["event"]["changed_fields"], R"(["package.priority"])"_json);
+    EXPECT_EQ(packageEvents[0]["data"]["package"]["previous"]["priority"], "optional");
+
+    // The stored checksums are now the current ones, so a further scan finds nothing to refresh or report.
+    runAgent();
+    EXPECT_EQ(stateful["wazuh-states-inventory-packages"].size(), 8u);
+    EXPECT_EQ(stateful["wazuh-states-inventory-groups"].size(), 2u);
+    EXPECT_EQ(stateless["dbsync_packages"].size(), 1u);
+    EXPECT_TRUE(stateless["dbsync_groups"].empty());
+
+    // From then on the install time is tracked like any column: lost in one scan and found again in
+    // the next, both moves are reported.
+    treeInstalled = " ";
+    runAgent();
+    treeInstalled = "2024-03-15T08:03:41.000Z";
+    runAgent();
+    EXPECT_EQ(stateful["wazuh-states-inventory-packages"].size(), 10u);
+    ASSERT_EQ(packageEvents.size(), 3u);
+
+    for (std::size_t index = 1; index < packageEvents.size(); ++index)
+    {
+        EXPECT_EQ(packageEvents[index]["data"]["package"]["name"], "tree");
+        EXPECT_EQ(packageEvents[index]["data"]["event"]["changed_fields"], R"(["package.installed"])"_json);
+    }
+
+    EXPECT_TRUE(packageEvents[1]["data"]["package"]["installed"].is_null());
+    EXPECT_EQ(packageEvents[2]["data"]["package"]["installed"], "2024-03-15T08:03:41.000Z");
+}
+
+// A packages scan that runs to the end ends the install time mute even when DBSync could not write
+// one of its rows, or a row failing on every scan would keep later install time changes unreported.
+TEST_F(SyscollectorImpTest, installTimeMuteEndsAfterPackagesScanWithRowError)
+{
+    // Starts as a build that collects no install time beyond 5.0.x.
+    PackagesInstallTimeVersionGuard installTimeVersion {0};
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const auto untimedPackage = nlohmann::json::parse(
+                                    R"({"architecture":"amd64","category":"utils","name":"tree","priority":"optional","size":104448,"source":"tree","version_":"2.1.1-2ubuntu3","type":"deb","path":" ","installed":" "})");
+    // Switched only while no instance is running.
+    std::string treeInstalled {" "};
+    bool withRowError {false};
+
+    EXPECT_CALL(*spInfoWrapper, packages(_)).WillRepeatedly(testing::Invoke(
+                                                                [&](std::function<void(nlohmann::json&)> callback)
+    {
+        auto tree = untimedPackage;
+        tree["installed"] = treeInstalled;
+        callback(tree);
+
+        if (withRowError)
+        {
+            // What DBSync's pipeline reports for a row whose write threw. Not a row it really fails
+            // to write: an exception thrown through the scan aborts this binary on Windows.
+            Syscollector::instance().notifyChange(DB_ERROR, nlohmann::json {{"exception", "disk I/O error"}}, PACKAGES_TABLE);
+        }
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json::array()));
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, users()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, services()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).Times(0);
+
+    std::mutex eventsMutex;
+    std::vector<nlohmann::json> packageEvents;
+    std::atomic<int> rowErrors {0};
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [](const std::string&, Operation_t, const std::string&, const std::string&, uint64_t) {}
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &packageEvents](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+
+            if (parsed.at("collector") == "dbsync_packages")
+            {
+                std::lock_guard<std::mutex> lock{eventsMutex};
+                packageEvents.push_back(parsed);
+            }
+        }
+    };
+
+    const auto runAgent
+    {
+        [&]()
+        {
+            std::mutex endedMutex;
+            std::condition_variable endedCv;
+            std::set<std::string> ended;
+            std::function<void(const modules_log_level_t, const std::string&)> logCallback
+            {
+                [&endedMutex, &endedCv, &ended, &rowErrors](const modules_log_level_t level, const std::string & log)
+                {
+                    if (LOG_ERROR == level && log.find("disk I/O error") != std::string::npos)
+                    {
+                        ++rowErrors;
+                    }
+
+                    if (log == "Ending packages scan" || log == "Ending groups scan")
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock{endedMutex};
+                            ended.insert(log);
+                        }
+                        endedCv.notify_all();
+                    }
+                }
+            };
+
+            std::thread t
+            {
+                [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &logCallback]()
+                {
+                    Syscollector::instance().init(spInfoWrapper,
+                                                  callbackDataDelta,
+                                                  callbackDataPersist,
+                                                  logCallback,
+                                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                                  "",
+                                                  "",
+                                                  3600, true, false, false, false, true, false, false, false, false, true, false, false, false, false);
+
+                    Syscollector::instance().start();
+                }
+            };
+
+            bool bothEnded {false};
+            {
+                std::unique_lock<std::mutex> lock{endedMutex};
+                bothEnded = endedCv.wait_for(lock, std::chrono::seconds(30), [&ended]()
+                {
+                    return ended.size() == 2;
+                });
+            }
+
+            // The scan thread keeps the scan mutex until it waits on the interval, so this stop cannot be missed.
+            if (bothEnded)
+            {
+                Syscollector::instance().lockScanMutex();
+                Syscollector::instance().unlockScanMutex();
+            }
+
+            Syscollector::instance().destroy();
+
+            if (t.joinable())
+            {
+                t.join();
+            }
+
+            // The first destroy() can skip closing the database while a scan holds its mutex.
+            Syscollector::instance().destroy();
+
+            EXPECT_TRUE(bothEnded);
+        }
+    };
+
+    runAgent();
+
+    // That build records no version, so a later build collecting more still mutes its first dates.
+    {
+        sqlite3* db {nullptr};
+        ASSERT_EQ(SQLITE_OK, sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &db, SQLITE_OPEN_READONLY, nullptr));
+        const auto versionRows {selectSql(db, "SELECT last_sync_time FROM table_metadata WHERE table_name = 'packages_install_time_version';")};
+        sqlite3_close(db);
+        EXPECT_TRUE(versionRows.empty());
+    }
+
+    // The upgraded agent collects the install time while one row fails on every scan.
+    Syscollector::instance().setPackagesInstallTimeVersion(1);
+    withRowError = true;
+    treeInstalled = "2024-03-15T08:03:41.000Z";
+    runAgent();
+    EXPECT_GT(rowErrors.load(), 0);
+    EXPECT_TRUE(packageEvents.empty());
+
+    // From then on the install time is tracked: lost in one scan and found again in the next, both
+    // moves are reported.
+    treeInstalled = " ";
+    runAgent();
+    treeInstalled = "2024-03-15T08:03:41.000Z";
+    runAgent();
+    ASSERT_EQ(packageEvents.size(), 2u);
+
+    for (const auto& event : packageEvents)
+    {
+        EXPECT_EQ(event["data"]["package"]["name"], "tree");
+        EXPECT_EQ(event["data"]["event"]["changed_fields"], R"(["package.installed"])"_json);
+    }
 }
 
 // Windows reports interface_mtu as 4294967295 (UINT32_MAX) when the MTU is not available;
