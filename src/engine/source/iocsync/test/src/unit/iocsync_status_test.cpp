@@ -113,11 +113,12 @@ std::size_t countRecords(const base::test::LogCapture& capture, logging::Level l
     return count;
 }
 
-/// The sync of hash_md5 was cut short by a stop: one abort INFO holding every text of @p fragments, no WARNING of
-/// a failed step, no ERROR, and the type reported FAILED.
+/// The sync of hash_md5, the first of @p numTypes types, was cut short by a stop: one abort INFO holding every text
+/// of @p fragments, no WARNING of a failed step, no ERROR, and the type reported FAILED.
 void expectOnlyTheAbort(const IocSync& sync,
                         const base::test::LogCapture& capture,
-                        const std::vector<std::string>& fragments)
+                        const std::vector<std::string>& fragments,
+                        std::size_t numTypes = 1)
 {
     const std::string_view abortLine {"[IOC::Sync] Synchronization aborted for IOC type 'hash_md5' by the shutdown: "};
 
@@ -137,7 +138,7 @@ void expectOnlyTheAbort(const IocSync& sync,
     }
 
     const auto status = sync.getIocStatus();
-    ASSERT_EQ(status.size(), 1U);
+    ASSERT_EQ(status.size(), numTypes);
     EXPECT_EQ(status[0].status, base::SyncStatus::FAILED);
 }
 
@@ -947,6 +948,55 @@ INSTANTIATE_TEST_SUITE_P(
                         "",
                         abortedByTheShutdown({"by the shutdown: Failed to download IOCs to database 'iocsync_hash_md5_",
                                               "': indexer connector shutting down"})},
+        EscalationCase {
+            "StopDuringDownloadOfTheFirstType",
+            "oldhash",
+            TWO_REMOTE_1,
+            TWO_REMOTE_2,
+            2,
+            [](CauseContext& c)
+            {
+                // One download: the strict mocks refuse a second one for the type that follows
+                expectTypesReached(c);
+                EXPECT_CALL(c.kvdb, add(StartsWith("iocsync_hash_md5_"))).Times(1);
+                EXPECT_CALL(c.indexer, streamIocsByType(_, _, _, _))
+                    .WillOnce(
+                        [&sync = c.sync](auto&&...) -> std::optional<std::size_t>
+                        {
+                            sync.requestShutdown();
+                            throw std::runtime_error("indexer connector shutting down");
+                        });
+                EXPECT_CALL(c.kvdb, remove(StartsWith("iocsync_hash_md5_"))).Times(1);
+            },
+            1,
+            "",
+            [](IocSync& sync, const base::test::LogCapture& capture)
+            {
+                expectOnlyTheAbort(sync, capture, {"': indexer connector shutting down"}, 2);
+
+                // The cycle ends at the next type, after the abort of the one in flight
+                const std::string_view cycleAbort {"[IOC::Sync] Synchronization aborted during IOC type iteration"};
+                EXPECT_EQ(countRecords(capture, logging::Level::Info, cycleAbort), 1U);
+                std::optional<std::size_t> typeAbortAt;
+                std::optional<std::size_t> cycleAbortAt;
+                const auto records = capture.records();
+                for (std::size_t i = 0; i < records.size(); ++i)
+                {
+                    const auto& message = records[i].message;
+                    EXPECT_EQ(message.find("'url_domain'"), std::string::npos) << message;
+                    if (message.find("aborted for IOC type 'hash_md5' by the shutdown") != std::string::npos)
+                    {
+                        typeAbortAt = i;
+                    }
+                    else if (message.find(cycleAbort) != std::string::npos)
+                    {
+                        cycleAbortAt = i;
+                    }
+                }
+                ASSERT_TRUE(typeAbortAt.has_value());
+                ASSERT_TRUE(cycleAbortAt.has_value());
+                EXPECT_LT(*typeAbortAt, *cycleAbortAt);
+            }},
         EscalationCase {"StopDuringEnsureTarget",
                         "oldhash",
                         ONE_REMOTE_1,
