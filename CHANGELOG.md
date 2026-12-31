@@ -76,6 +76,7 @@
 | [#42511](https://github.com/wazuh/wazuh/issues/42511) | Fixed FIM skipping new files for a whole scan cycle when the file database was full at `file_limit` and the same scan freed room by removing stale entries, such as deleted files or a directory dropped from the configuration. |
 | [#40975](https://github.com/wazuh/wazuh/issues/40975) | Fixed FIM `report_changes` events missing the content diff for the first change after an agent restart. |
 | [#42513](https://github.com/wazuh/wazuh/issues/42513) | Fixed agents never applying group files over 64 MiB in total: the limit is now 1 GiB, set by `agent.https_config_max_download_bytes`, and the agent logs a warning when it is exceeded. |
+| [#42476](https://github.com/wazuh/wazuh/issues/42476) | Fixed the Linux ports inventory cutting the process name at its first `)`. |
 | [#42522](https://github.com/wazuh/wazuh/issues/42522) | Fixed SCA stopping for good when none of its policy files loads at a scan. |
 | [#43167](https://github.com/wazuh/wazuh/issues/43167) | Fixed the enrollment from the Windows agent GUI and `wazuh-agent-auth.exe` failing with a token that embeds the CA when `<agent_name>` is not set. The agent now enrolls with the computer's host name. |
 | [#42937](https://github.com/wazuh/wazuh/issues/42937) | Fixed macOS unified log collection stopping until the agent restarted when the `log` process reported an error and stopped twice in a row. It is now started again every 10 minutes. |

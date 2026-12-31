@@ -31,6 +31,7 @@
 #include "network/networkFamilyDataAFactory.h"
 #include "ports/portLinuxWrapper.h"
 #include "ports/portImpl.h"
+#include "ports/portProcessNameLinux.h"
 #include "packages/berkeleyRpmDbHelper.h"
 #include "packages/packageLinuxDataRetriever.h"
 #include "linuxInfoHelper.h"
@@ -419,20 +420,8 @@ ProcessInfo portProcessInfo(const std::string& procPath, const std::unordered_se
     ProcessInfo ret;
     auto getProcessName = [](const std::string & filePath) -> std::string
     {
-        // Get stat file content.
-        std::string processInfo { UNKNOWN_VALUE };
         const file_io::FileIOUtils ioUtils;
-        const std::string statContent {ioUtils.getFileContent(filePath)};
-
-        const auto openParenthesisPos {statContent.find("(")};
-        const auto closeParenthesisPos {statContent.find(")")};
-
-        if (openParenthesisPos != std::string::npos && closeParenthesisPos != std::string::npos)
-        {
-            processInfo = statContent.substr(openParenthesisPos + 1, closeParenthesisPos - openParenthesisPos - 1);
-        }
-
-        return processInfo;
+        return processNameFromStat(ioUtils.getFileContent(filePath));
     };
 
     auto findInode = [](const std::string & filePath) -> int64_t
