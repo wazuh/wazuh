@@ -50,12 +50,16 @@ void *read_fullcommand(logreader *lf, int *rc, int drop_it) {
         size_t len = cmd_size + (cut ? max_read : n);
         str[len] = '\0';
 
-        if (str[len - 1] == '\n') {
-            str[len - 1] = '\0';
-        } else if (cut && (p = strrchr(str + cmd_size, '\n')) != NULL) {
-            /* Output cut by the buffer: drop the partial last line */
-            *p = '\0';
+        /* Output cut by the buffer: drop the partial last line */
+        if (cut && str[len - 1] != '\n' && (p = strrchr(str + cmd_size, '\n')) != NULL) {
+            len = p - str;
         }
+
+        /* Trim trailing \n and \r from the output only; the header's \n stays */
+        while (len > cmd_size && (str[len - 1] == '\n' || str[len - 1] == '\r')) {
+            len--;
+        }
+        str[len] = '\0';
 
         mdebug2("Reading command message: '%s'", str);
 
@@ -68,9 +72,12 @@ void *read_fullcommand(logreader *lf, int *rc, int drop_it) {
                 continue;
             }
 
-            if (p[0] == '\n' && p[1] == '\n') {
+            /* Compare with the last kept char so runs of empty lines (and \r\n\r\n) collapse */
+            if (p[0] == '\n' && n > 0 && strfinal[n - 1] == '\n') {
                 p++;
+                continue;
             }
+
             strfinal[n] = *p;
             n++;
             p++;
