@@ -101,7 +101,7 @@ checks:
 | description | Yes       | String           | Any string                   | Brief description   |
 | references  | No        | Array of strings | Any string                   | Reference links     |
 
-The agent only reads `policy.id` when it loads the file; a policy file needs a `policy` object and a `checks` list to be loaded. The other fields are part of the policy data, which is checked against the `wazuh-states-sca` schema before it is synchronized.
+The agent only reads `policy.id` when it loads the file; a policy file needs a `policy` object with an `id` and a `checks` list to be loaded. The `id` must be a non-empty string, so a number must be quoted (`id: "1001"`). The other fields are part of the policy data, which is checked against the `wazuh-states-sca` schema before it is synchronized.
 
 ---
 

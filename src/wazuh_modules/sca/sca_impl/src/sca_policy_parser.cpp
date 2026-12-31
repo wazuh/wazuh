@@ -157,9 +157,21 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
         {
             const auto& policyNode = m_jsonDocument["policy"];
 
-            if (policyNode.contains("id") && policyNode["id"].is_string())
+            // Policies are stored by id. A policy without one cannot be stored, and would stop the synchronization of
+            // the policies loaded after it. An id that is not a string would be stored as an empty one, shared by every
+            // policy with such an id.
+            if (const auto idNode = policyNode.find("id"); idNode != policyNode.end() && idNode->is_string())
             {
-                policyId = policyNode["id"].get<std::string>();
+                policyId = idNode->get<std::string>();
+            }
+
+            if (policyId.empty())
+            {
+                LoggingHelper::getInstance().log(LOG_ERROR,
+                                                 "Policy file '" + m_filename.string() +
+                                                 "' does not contain a valid policy id: it must be a non-empty string, "
+                                                 "and a number must be quoted");
+                return nullptr;
             }
 
             LoggingHelper::getInstance().log(LOG_DEBUG, "Policy parsed.");

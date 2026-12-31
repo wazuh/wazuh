@@ -11,6 +11,8 @@
 #include <memory>
 #include <json.hpp>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 /// @brief Default DBSync queue size
@@ -62,7 +64,11 @@ class SCAPolicyLoader
         /// maps:
         ///   - modifiedPoliciesMap: maps policy ID to the JSON data of the created, modified or deleted policy
         ///   - modifiedChecksMap: maps check ID to the JSON data of the created, modified or deleted check
-        void SyncPoliciesAndReportDelta(const nlohmann::json& data, const CreateEventsFunc& createEvents) const;
+        /// @param keepAbsentPolicies Whether the stored policies that are not in data keep their rows, and those of
+        /// their checks, instead of being deleted
+        void SyncPoliciesAndReportDelta(const nlohmann::json& data,
+                                        const CreateEventsFunc& createEvents,
+                                        const bool keepAbsentPolicies = false) const;
 
     protected:
         /// @brief Normalizes the structure of a JSON object.
@@ -91,13 +97,23 @@ class SCAPolicyLoader
         /// @brief Synchronizes with the DBSync and returns a map of modified policies and checks
         /// @param data SCA policies and checks
         /// @param tableName DBSync table name
+        /// @param rowsToKeep Primary keys of the stored rows to leave untouched although they are not in data
         /// @returns a map of modified policies and checks
         std::unordered_map<std::string, nlohmann::json> SyncWithDBSync(const nlohmann::json& data,
-                                                                       const std::string& tableName) const;
+                                                                       const std::string& tableName,
+                                                                       const nlohmann::json& rowsToKeep) const;
+
+        /// @brief Gets the stored policies that are not in data, and their checks
+        /// @param data SCA policies and checks
+        /// @returns the primary keys of the policies and of the checks, as arrays of {"id": <id>}
+        std::pair<nlohmann::json, nlohmann::json> GetAbsentPolicies(const nlohmann::json& data) const;
 
         std::shared_ptr<IFileSystemWrapper> m_fileSystemWrapper;
 
         std::vector<sca::PolicyData> m_customPoliciesPaths;
+
+        /// @brief Whether the file of an enabled policy does not exist
+        bool m_enabledPolicyMissing {false};
 
         std::shared_ptr<IDBSync> m_dBSync;
 };

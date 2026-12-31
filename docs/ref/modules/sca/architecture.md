@@ -251,7 +251,12 @@ When all SCA policies are removed from configuration while the module remains en
 |----------|--------|
 | **All policies removed** | DataClean sent to manager → sync and SCA databases deleted → module exits |
 | **Partial removal** | DBSync generates delete events → module continues with remaining policies |
+| **Some policies fail to load at a scan** (an enabled policy file fails to parse or is missing while others load) | Stored policies that are not loaded at that scan keep their results, with a warning → no delete events for them until every enabled policy loads |
 | **No policy loads at a scan** (every enabled policy file fails to parse or is missing) | Scan skipped with a warning → results and databases kept → next attempt one interval later |
+
+A policy id is only known once its file is parsed, so the agent does not know which stored policy a failed file belongs to. While an enabled policy file fails to load, a policy removed from the configuration therefore keeps its results too, and is deleted at the first scan where every enabled policy loads. The checks that a policy that does load no longer has are deleted as usual, including a check that is skipped because it is not valid.
+
+A policy file that does not exist when the agent starts is dropped while the configuration is read, so it is not part of the policy list and counts as removed.
 
 ### Flow
 

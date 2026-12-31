@@ -9,6 +9,8 @@
 #include <filesystem_wrapper.hpp>
 
 #include <algorithm>
+#include <tuple>
+#include <unordered_set>
 
 #include "logging_helper.hpp"
 
@@ -32,6 +34,7 @@ SCAPolicyLoader::SCAPolicyLoader(const std::vector<sca::PolicyData>& policies,
             else
             {
                 LoggingHelper::getInstance().log(LOG_WARNING, "Policy file does not exist: " + policy.path);
+                m_enabledPolicyMissing = m_enabledPolicyMissing || policy.isEnabled;
             }
         }
 
@@ -48,6 +51,7 @@ std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int
     nlohmann::json policiesAndChecks;
     policiesAndChecks["policies"] = nlohmann::json::array();
     policiesAndChecks["checks"] = nlohmann::json::array();
+    bool policyFailed = m_enabledPolicyMissing;
 
     for (const auto& pol : m_customPoliciesPaths)
     {
@@ -66,11 +70,13 @@ std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int
                 else if (!parser.SkippedAsDuplicate())
                 {
                     LoggingHelper::getInstance().log(LOG_WARNING, "Failed to parse policy from  " + pol.path);
+                    policyFailed = true;
                 }
             }
             catch (const std::exception& e)
             {
                 LoggingHelper::getInstance().log(LOG_WARNING, "Failed to parse policy from  " + pol.path + ": " + e.what());
+                policyFailed = true;
             }
         }
         else
@@ -81,7 +87,10 @@ std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int
 
     if (!policiesAndChecks["policies"].empty() && !policiesAndChecks["checks"].empty())
     {
-        SyncPoliciesAndReportDelta(policiesAndChecks, createEvents);
+        // A policy that is still configured but did not load has not been removed. Its id is inside the file that
+        // failed and usually cannot be read, so the stored policies it may be are all kept until every enabled policy
+        // loads.
+        SyncPoliciesAndReportDelta(policiesAndChecks, createEvents, policyFailed);
     }
     else
     {
@@ -91,14 +100,36 @@ std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int
     return policies;
 }
 
-void SCAPolicyLoader::SyncPoliciesAndReportDelta(const nlohmann::json& data, const CreateEventsFunc& createEvents) const
+void SCAPolicyLoader::SyncPoliciesAndReportDelta(const nlohmann::json& data,
+                                                 const CreateEventsFunc& createEvents,
+                                                 const bool keepAbsentPolicies) const
 {
+    nlohmann::json policiesToKeep = nlohmann::json::array();
+    nlohmann::json checksToKeep = nlohmann::json::array();
+
+    if (keepAbsentPolicies && m_dBSync)
+    {
+        try
+        {
+            std::tie(policiesToKeep, checksToKeep) = GetAbsentPolicies(data);
+        }
+        catch (const std::exception& e)
+        {
+            // Synchronizing without knowing which rows to keep would delete them.
+            LoggingHelper::getInstance().log(
+                LOG_ERROR,
+                std::string("Failed to read the stored policies, policy changes are not synchronized at this scan: ") +
+                e.what());
+            return;
+        }
+    }
+
     std::unordered_map<std::string, nlohmann::json> modifiedPoliciesMap;
     std::unordered_map<std::string, nlohmann::json> modifiedChecksMap;
 
     if (data.contains("policies") && data.at("policies").is_array())
     {
-        modifiedPoliciesMap = SyncWithDBSync(data["policies"], SCA_POLICY_TABLE_NAME);
+        modifiedPoliciesMap = SyncWithDBSync(data["policies"], SCA_POLICY_TABLE_NAME, policiesToKeep);
     }
     else
     {
@@ -108,7 +139,7 @@ void SCAPolicyLoader::SyncPoliciesAndReportDelta(const nlohmann::json& data, con
 
     if (data.contains("checks") && data.at("checks").is_array())
     {
-        modifiedChecksMap = SyncWithDBSync(data["checks"], SCA_CHECK_TABLE_NAME);
+        modifiedChecksMap = SyncWithDBSync(data["checks"], SCA_CHECK_TABLE_NAME, checksToKeep);
 
         for (auto& check : modifiedChecksMap)
         {
@@ -180,8 +211,62 @@ void SCAPolicyLoader::SyncPoliciesAndReportDelta(const nlohmann::json& data, con
     createEvents(std::move(modifiedPoliciesMap), std::move(modifiedChecksMap));
 }
 
+std::pair<nlohmann::json, nlohmann::json> SCAPolicyLoader::GetAbsentPolicies(const nlohmann::json& data) const
+{
+    const auto getString = [](const nlohmann::json & row, const char* field)
+    {
+        const auto it = row.find(field);
+        return it != row.end() && it->is_string() ? it->get<std::string>() : std::string {};
+    };
+
+    std::unordered_set<std::string> loadedPolicyIds;
+
+    for (const auto& policy : data.at("policies"))
+    {
+        loadedPolicyIds.insert(getString(policy, "id"));
+    }
+
+    nlohmann::json policies = nlohmann::json::array();
+    nlohmann::json checks = nlohmann::json::array();
+    std::string policyNames;
+
+    auto policyQuery = SelectQuery::builder().table(SCA_POLICY_TABLE_NAME).columnList({"id"}).build();
+    m_dBSync->selectRows(policyQuery.query(),
+                         [&](ReturnTypeCallback result, const nlohmann::json & row)
+    {
+        const auto id = getString(row, "id");
+
+        if (result == SELECTED && loadedPolicyIds.count(id) == 0)
+        {
+            policies.push_back({{"id", id}});
+            policyNames += (policyNames.empty() ? "'" : ", '") + id + "'";
+        }
+    });
+
+    // The checks that a loaded policy no longer has are not kept: they are deleted as usual.
+    auto checkQuery = SelectQuery::builder().table(SCA_CHECK_TABLE_NAME).columnList({"id", "policy_id"}).build();
+    m_dBSync->selectRows(checkQuery.query(),
+                         [&](ReturnTypeCallback result, const nlohmann::json & row)
+    {
+        if (result == SELECTED && loadedPolicyIds.count(getString(row, "policy_id")) == 0)
+        {
+            checks.push_back({{"id", getString(row, "id")}});
+        }
+    });
+
+    if (!policies.empty())
+    {
+        LoggingHelper::getInstance().log(LOG_WARNING,
+                                         "Not every enabled SCA policy could be loaded. The current results of the "
+                                         "policies missing from this scan are kept: " + policyNames + ".");
+    }
+
+    return {std::move(policies), std::move(checks)};
+}
+
 std::unordered_map<std::string, nlohmann::json> SCAPolicyLoader::SyncWithDBSync(const nlohmann::json& data,
-                                                                                const std::string& tableName) const
+                                                                                const std::string& tableName,
+                                                                                const nlohmann::json& rowsToKeep) const
 {
     static std::unordered_map<std::string, nlohmann::json> modifiedDataMap;
     modifiedDataMap.clear();
@@ -255,6 +340,19 @@ std::unordered_map<std::string, nlohmann::json> SCAPolicyLoader::SyncWithDBSync(
             input["options"]["return_old_data"] = true;
 
             txn.syncTxnRow(input);
+
+            if (!rowsToKeep.empty())
+            {
+                // Closing the transaction deletes every row that was not synchronized in it. Synchronizing only the
+                // primary key marks the row as present without changing it or reporting an event.
+                nlohmann::json keepInput;
+                keepInput["table"] = tableName;
+                keepInput["data"] = rowsToKeep;
+                keepInput["options"]["update_only"] = true;
+
+                txn.syncTxnRow(keepInput);
+            }
+
             txn.getDeletedRows(callback);
         }
 
