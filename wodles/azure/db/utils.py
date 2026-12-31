@@ -205,6 +205,63 @@ def update_ingestion_cursor(md5_hash: str, ingestion_times: list, times: list):
         sys.exit(1)
 
 
+def get_processed_event_keys(md5_hash: str) -> set:
+    """Get the keys of the Graph entries already sent for a query.
+
+    Parameters
+    ----------
+    md5_hash : str
+        md5 value of the query.
+
+    Returns
+    -------
+    set
+        The keys of the entries already sent.
+    """
+    try:
+        return orm.get_processed_event_keys(md5=md5_hash)
+    except orm.AzureORMError as e:
+        logging.error(f'Error trying to obtain the processed events from {orm.GraphProcessedEvent.__tablename__}: {e}')
+        sys.exit(1)
+
+
+def save_processed_event(md5_hash: str, event_key: str, event_date: str):
+    """Store a Graph entry as already sent for a query.
+
+    Parameters
+    ----------
+    md5_hash : str
+        md5 value of the query.
+    event_key : str
+        Key of the entry.
+    event_date : str
+        Date of the entry.
+    """
+    logging.debug(f'Storing the Graph entry "{event_key}" as already sent for "{md5_hash}"')
+    try:
+        orm.add_processed_event(md5=md5_hash, event_key=event_key, event_date=event_date)
+    except orm.AzureORMError as e:
+        logging.error(f'Error storing the processed event into {orm.GraphProcessedEvent.__tablename__}: {e}')
+        sys.exit(1)
+
+
+def remove_processed_events_before(md5_hash: str, event_date: str):
+    """Remove the Graph entries already sent for a query that are older than the given date.
+
+    Parameters
+    ----------
+    md5_hash : str
+        md5 value of the query.
+    event_date : str
+        Entries older than this date are removed.
+    """
+    try:
+        orm.delete_processed_events_before(md5=md5_hash, event_date=event_date)
+    except orm.AzureORMError as e:
+        logging.error(f'Error removing the processed events from {orm.GraphProcessedEvent.__tablename__}: {e}')
+        sys.exit(1)
+
+
 def get_processed_bytes(md5_hash: str, container: str, blob: str, creation_time: str) -> Optional[int]:
     """Get the number of bytes already processed from a blob.
 

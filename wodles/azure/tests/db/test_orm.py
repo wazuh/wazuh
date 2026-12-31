@@ -47,6 +47,7 @@ def teardown_db():
     [
         {
             'graph': ['md5', 'query', 'min_processed_date', 'max_processed_date'],
+            'graph_processed_event': ['md5', 'event_key', 'event_date'],
             'log_analytics': ['md5', 'query', 'min_processed_date', 'max_processed_date'],
             'log_analytics_ingestion': ['md5', 'ingestion_time', 'time_generated'],
             'storage': ['md5', 'query', 'min_processed_date', 'max_processed_date'],
@@ -146,10 +147,44 @@ def test_create_db_adds_missing_tables(teardown_db):
 
     orm.create_db()
 
-    assert {'storage_blob_offset', 'log_analytics_ingestion'} <= set(inspect(orm.engine).get_table_names())
+    assert {'storage_blob_offset', 'log_analytics_ingestion', 'graph_processed_event'} <= \
+        set(inspect(orm.engine).get_table_names())
     assert orm.get_row(table=orm.Storage, md5='md5').max_processed_date == date
     assert orm.get_row(table=orm.LogAnalytics, md5='md5').max_processed_date == date
     assert orm.get_ingestion_cursor(md5='md5') is None
+    assert orm.get_processed_event_keys(md5='md5') == set()
+
+
+def test_processed_events(create_and_teardown_db):
+    """Test the Graph entries already sent can be stored, retrieved and removed once they're too old."""
+    assert orm.get_processed_event_keys(md5='md5') == set()
+
+    orm.add_processed_event(md5='md5', event_key='old', event_date='2022-06-15T09:59:59Z')
+    # Azure trims the trailing zeros of the fraction, so this date is older than the threshold below as a date,
+    # although it isn't as text
+    orm.add_processed_event(md5='md5', event_key='trimmed', event_date='2022-06-15T10:00:00.1Z')
+    orm.add_processed_event(md5='md5', event_key='kept', event_date='2022-06-15T10:00:00.12Z')
+    orm.add_processed_event(md5='md5', event_key='kept', event_date='2022-06-15T10:00:00.12Z')
+    orm.add_processed_event(md5='other', event_key='old', event_date='2022-06-15T09:59:59Z')
+
+    assert orm.get_processed_event_keys(md5='md5') == {'old', 'trimmed', 'kept'}
+    assert orm.get_processed_event_keys(md5='other') == {'old'}
+
+    orm.delete_processed_events_before(md5='md5', event_date='2022-06-15T10:00:00.12Z')
+
+    assert orm.get_processed_event_keys(md5='md5') == {'kept'}
+    assert orm.get_processed_event_keys(md5='other') == {'old'}
+
+
+def test_processed_events_ko(create_and_teardown_db):
+    """Ensure the processed event functions fail when using an invalid database."""
+    orm.Base.metadata.drop_all(orm.engine)
+    with pytest.raises(orm.AzureORMError):
+        orm.get_processed_event_keys(md5='md5')
+    with pytest.raises(orm.AzureORMError):
+        orm.add_processed_event(md5='md5', event_key='key', event_date='2022-06-15T10:00:00Z')
+    with pytest.raises(orm.AzureORMError):
+        orm.delete_processed_events_before(md5='md5', event_date='2022-06-15T10:00:00Z')
 
 
 def test_blob_offset(create_and_teardown_db):

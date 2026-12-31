@@ -72,6 +72,15 @@ class StorageBlobOffset(Base):
     processed_bytes = Column(Integer, nullable=False)
 
 
+class GraphProcessedEvent(Base):
+    """Entry already sent for each Graph query, so a later run that asks again for the entries around the newest
+    date processed, to collect the ones Graph returns late, doesn't send them again."""
+    __tablename__ = 'graph_processed_event'
+    md5 = Column(Text, primary_key=True)
+    event_key = Column(Text, primary_key=True)
+    event_date = Column(Text, nullable=False)
+
+
 class LogAnalyticsIngestion(Base):
     """Ingestion time and TimeGenerated of the last record processed for each Log Analytics query, in the order the
     results are sorted, so later runs also get the records ingested after a run with an older TimeGenerated."""
@@ -217,6 +226,80 @@ def update_row(table: Base, md5: str, min_date: str, max_date: str, query: str =
         if query:
             row_data['query'] = query
         session.execute(update(table).where(table.md5 == md5).values(row_data))
+        session.commit()
+    except (IntegrityError, OperationalError, StatementError) as e:
+        session.rollback()
+        raise AzureORMError(str(e))
+
+
+def get_processed_event_keys(md5: str) -> set:
+    """Get the keys of the Graph entries already sent for a query.
+
+    Parameters
+    ----------
+    md5 : str
+        md5 value of the query.
+
+    Returns
+    -------
+    set
+        The keys of the entries already sent.
+
+    Raises
+    ------
+    AzureORMError
+    """
+    try:
+        return set(session.scalars(select(GraphProcessedEvent.event_key).filter_by(md5=md5)).all())
+    except (IntegrityError, OperationalError, AttributeError) as e:
+        raise AzureORMError(str(e))
+
+
+def add_processed_event(md5: str, event_key: str, event_date: str):
+    """Store a Graph entry as already sent for a query.
+
+    Parameters
+    ----------
+    md5 : str
+        md5 value of the query.
+    event_key : str
+        Key of the entry.
+    event_date : str
+        Date of the entry, to remove it once no later run asks for it again.
+
+    Raises
+    ------
+    AzureORMError
+    """
+    try:
+        session.merge(GraphProcessedEvent(md5=md5, event_key=event_key, event_date=event_date))
+        session.commit()
+    except (IntegrityError, OperationalError, StatementError) as e:
+        session.rollback()
+        raise AzureORMError(str(e))
+
+
+def delete_processed_events_before(md5: str, event_date: str):
+    """Delete the Graph entries already sent for a query that are older than the given date.
+
+    Parameters
+    ----------
+    md5 : str
+        md5 value of the query.
+    event_date : str
+        Entries older than this date are deleted. The dates are compared as dates, not as text, because Azure
+        trims the trailing zeros of the fraction.
+
+    Raises
+    ------
+    AzureORMError
+    """
+    try:
+        threshold = parse(event_date, fuzzy=True)
+        rows = session.scalars(select(GraphProcessedEvent).filter_by(md5=md5)).all()
+        for row in rows:
+            if parse(row.event_date, fuzzy=True) < threshold:
+                session.delete(row)
         session.commit()
     except (IntegrityError, OperationalError, StatementError) as e:
         session.rollback()
