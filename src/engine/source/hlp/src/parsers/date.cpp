@@ -46,13 +46,36 @@ SemParser getSemParser(std::string_view targetField,
     return [targetField, fds, outputLocale, abbrev = std::move(abbrev), name, offset](
                std::string_view, bool enableTrace) -> std::variant<hlp::parser::Mapper, base::Error>
     {
-        // if no year is parsed, we add our current year
+        // If no year is parsed (for example a syslog timestamp such as "Jan  1 00:00:05"), fill in the
+        // year that puts the timestamp closest to now. Always using the current year would put a
+        // "Jan  1" line received just before New Year a year in the past, and a "Dec 31" line received
+        // just after it a year in the future.
         date::year_month_day ymd = fds.ymd;
         if (!fds.ymd.year().ok())
         {
-            auto now = date::floor<date::days>(std::chrono::system_clock::now());
-            auto ny = date::year_month_day {now}.year();
-            ymd = ny / fds.ymd.month() / fds.ymd.day();
+            const auto now = date::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
+            const auto currentYear = date::year_month_day {date::floor<date::days>(now)}.year();
+
+            bool found = false;
+            std::chrono::milliseconds bestDiff {};
+            for (const int delta : {-1, 0, 1})
+            {
+                const auto candidate = (currentYear + date::years {delta}) / fds.ymd.month() / fds.ymd.day();
+                if (!candidate.ok())
+                {
+                    // For example February 29 in a year that is not a leap year
+                    continue;
+                }
+                const auto candidateTime = date::sys_days(candidate)
+                                           + date::floor<std::chrono::milliseconds>(fds.tod.to_duration()) - offset;
+                const auto diff = candidateTime > now ? candidateTime - now : now - candidateTime;
+                if (!found || diff < bestDiff)
+                {
+                    found = true;
+                    bestDiff = diff;
+                    ymd = candidate;
+                }
+            }
         }
 
         // Milliseconds are the precision of the output. A nanosecond time point only holds the years 1677 to 2262,
