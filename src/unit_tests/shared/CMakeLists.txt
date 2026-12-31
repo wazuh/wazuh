@@ -533,6 +533,11 @@ foreach(counter RANGE ${count})
         target_compile_definitions(${test_name} PRIVATE CLIENT)
     endif()
 
+    # test_validate_op includes validate_op.c, whose internal options file checks depend on CLIENT.
+    if("${test_name}" STREQUAL "test_validate_op" AND ${TARGET} STREQUAL "agent")
+        target_compile_definitions(${test_name} PRIVATE CLIENT)
+    endif()
+
     if(${TARGET} STREQUAL "manager")
         target_link_libraries(
             ${test_name}
