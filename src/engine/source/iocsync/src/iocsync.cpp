@@ -449,11 +449,7 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
         }
         catch (const std::exception& e)
         {
-            const auto error = detail::summarizeError(e.what());
-            if (!countTypeFailure(dbState, kvdbiocPtr, error))
-            {
-                LOG_WARNING("[IOC::Sync] Failed to download IOCs for type '{}': {}", dbState.getIocType(), error);
-            }
+            logTypeFailure(dbState, kvdbiocPtr, "Failed to download IOCs for type", detail::summarizeError(e.what()));
             return TypeSyncResult::FAILED;
         }
 
@@ -472,12 +468,8 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
             {
                 LOG_WARNING("[IOC::Sync] Failed to rollback temporary database '{}': {}", tempDBName, ex.what());
             }
-            const auto error = detail::summarizeError(e.what());
-            if (!countTypeFailure(dbState, kvdbiocPtr, error))
-            {
-                LOG_WARNING(
-                    "[IOC::Sync] Failed to ensure target database for IOC type '{}': {}", dbState.getIocType(), error);
-            }
+            logTypeFailure(
+                dbState, kvdbiocPtr, "Failed to ensure target database for IOC type", detail::summarizeError(e.what()));
             return TypeSyncResult::FAILED;
         }
 
@@ -498,12 +490,8 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
                             tempDBName,
                             ex.what());
             }
-            const auto error = detail::summarizeError(e.what());
-            if (!countTypeFailure(dbState, kvdbiocPtr, error))
-            {
-                LOG_WARNING(
-                    "[IOC::Sync] Failed to hot-swap database for IOC type '{}': {}", dbState.getIocType(), error);
-            }
+            logTypeFailure(
+                dbState, kvdbiocPtr, "Failed to hot-swap database for IOC type", detail::summarizeError(e.what()));
             return TypeSyncResult::FAILED;
         }
 
@@ -530,13 +518,29 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
     }
     catch (const std::exception& e)
     {
-        const auto error = detail::summarizeError(e.what());
-        if (!countTypeFailure(dbState, kvdbiocPtr, error))
-        {
-            LOG_WARNING(
-                "[IOC::Sync] Failed to synchronize database for IOC type '{}': {}", dbState.getIocType(), error);
-        }
+        logTypeFailure(
+            dbState, kvdbiocPtr, "Failed to synchronize database for IOC type", detail::summarizeError(e.what()));
         return TypeSyncResult::FAILED;
+    }
+}
+
+void IocSync::logTypeFailure(SyncedIOCDatabase& dbState,
+                             const std::shared_ptr<ioc::kvdb::IKVDBManager>& kvdbiocPtr,
+                             std::string_view failure,
+                             std::string_view error)
+{
+    // After a stop request every error of the type is reported as the interruption, although only the download
+    // reacts to a stop: a local step that fails at that moment is not told apart
+    if (m_shutdownRequested.load(std::memory_order_relaxed))
+    {
+        LOG_INFO(
+            "[IOC::Sync] Synchronization aborted for IOC type '{}' by the shutdown: {}", dbState.getIocType(), error);
+        return;
+    }
+
+    if (!countTypeFailure(dbState, kvdbiocPtr, error))
+    {
+        LOG_WARNING("[IOC::Sync] {} '{}': {}", failure, dbState.getIocType(), error);
     }
 }
 

@@ -106,7 +106,8 @@ private:
      * @brief Count a sync attempt of one IOC type that left it without fresh data.
      *
      * Does nothing while a shutdown is requested. When the count reaches the escalation threshold it logs the ERROR
-     * that names what IOC detection for the type uses meanwhile; the caller logs its usual WARNING otherwise.
+     * that names what IOC detection for the type uses meanwhile; the caller logs its usual WARNING otherwise
+     * (logTypeFailure() does both for an error of the type).
      *
      * @param dbState State of the IOC type that failed
      * @param kvdbiocPtr KVDB IOC manager, to tell whether a previous version is still served
@@ -116,6 +117,23 @@ private:
     bool countTypeFailure(SyncedIOCDatabase& dbState,
                           const std::shared_ptr<ioc::kvdb::IKVDBManager>& kvdbiocPtr,
                           std::string_view error);
+
+    /**
+     * @brief Log a sync attempt of one IOC type that ended in an error, and count it.
+     *
+     * After a shutdown request the error is treated as an interruption, whichever step it comes from: it logs the
+     * abort at INFO and counts nothing. Otherwise it counts the failure and logs the escalation ERROR at the
+     * threshold, or @p failure as a WARNING.
+     *
+     * @param dbState State of the IOC type that failed
+     * @param kvdbiocPtr KVDB IOC manager, to tell whether a previous version is still served
+     * @param failure What failed, as the WARNING reads up to the type name ("Failed to download IOCs for type")
+     * @param error Short reason of the failure
+     */
+    void logTypeFailure(SyncedIOCDatabase& dbState,
+                        const std::shared_ptr<ioc::kvdb::IKVDBManager>& kvdbiocPtr,
+                        std::string_view failure,
+                        std::string_view error);
 
     /**
      * @brief Count a sync cycle that failed before reaching any IOC type, for every type.

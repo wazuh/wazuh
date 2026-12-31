@@ -631,6 +631,9 @@ grep wazuh-manager-analysisd /var/wazuh-manager/logs/wazuh-manager.log | grep -E
    more than 240 s after the last request that went through, the type fails as in item 5; a stop of the manager
    ends the wait at once. Retries that recur on every cycle mean the indexer is short of memory for the page
    size: lower `analysisd.ioc_indexer_connector_sync_batch_size` or give the indexer more heap.
+8. `[IOC::Sync] Synchronization aborted for IOC type '<type>' by the shutdown: <error>` is logged at INFO when the
+   manager is stopped while an IOC type is being synchronized: it is not counted as a failure, nothing partial is
+   kept, and the type is synchronized again after the next start. `<error>` is what interrupted the type.
 
 ## See also
 
