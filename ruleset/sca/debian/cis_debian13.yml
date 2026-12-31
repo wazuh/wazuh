@@ -8724,7 +8724,7 @@ checks:
     rules:
       - 'f:/etc/login.defs -> n:^\s*\t*PASS_MAX_DAYS\s*\t*(\d+) compare <= 365'
       - 'f:/etc/login.defs -> n:^\s*\t*PASS_MAX_DAYS\s*\t*(\d+) compare > 0'
-      - 'not f:/etc/shadow -> !r:^[\w@-]+:[*!+-]: && n:^[\w@-]+:\S*:\d*:\d*:(\d+) compare > 365'
+      - 'not f:/etc/shadow -> n:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:(\d+): compare > 365'
 
   # 5.4.1.2 Ensure minimum password days is configured. (Manual)
   - id: 42145
@@ -8800,7 +8800,7 @@ checks:
     condition: all
     rules:
       - 'f:/etc/login.defs -> n:^\s*\t*PASS_MIN_DAYS\s*\t*(\d+) compare >= 1'
-      - 'not f:/etc/shadow -> n:^[\w@-]+:\$.*:\d+:(\d+): compare == 0'
+      - 'not f:/etc/shadow -> n:^[\w@-]+:\$[^:]+:[^:]*:(\d+): compare == 0'
 
   # 5.4.1.3 Ensure password expiration warning days is configured. (Automated)
   - id: 42146
