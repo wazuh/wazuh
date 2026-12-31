@@ -106,8 +106,11 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
                                 -Wl,--wrap,OS_IsValidIP -Wl,--wrap,exit -Wl,--wrap,os_read_agent_profile \
                                 ${DEBUG_OP_WRAPPERS}")
 
+list(APPEND client-agent_names "test_uninstall_auth")
+list(APPEND client-agent_flags "-Wl,--wrap,isatty -Wl,--wrap,package_uninstall_validation ${DEBUG_OP_WRAPPERS}")
+
 list(APPEND client-agent_names "test_startup_gate")
-list(APPEND client-agent_flags "-Wl,--wrap,OS_SHA256_File ${DEBUG_OP_WRAPPERS}")
+list(APPEND client-agent_flags "-Wl,--wrap,OS_SHA256_File -Wl,--wrap,time -Wl,--wrap,w_get_monotonic_time ${DEBUG_OP_WRAPPERS}")
 
 # POSIX-only: agcom_main() is the agent's local socket server. Own binary, so wrapping close and
 # accept does not reach the other client-agent tests.
@@ -222,13 +225,14 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
                                 -Wl,--wrap,hc_create -Wl,--wrap,hc_start -Wl,--wrap,hc_destroy \
                                 -Wl,--wrap,hc_set_agent_identity -Wl,--wrap,hc_submit_event \
                                 -Wl,--wrap,wmcom_send -Wl,--wrap,ag_send_syscheck \
-                                -Wl,--wrap,hc_set_config_hash -Wl,--wrap,hc_enroll \
+                                -Wl,--wrap,hc_config_apply_failed -Wl,--wrap,hc_enroll \
                                 -Wl,--wrap,try_enroll_to_server \
                                 -Wl,--wrap,CreateThread -Wl,--wrap,sleep -Wl,--wrap,getpid \
                                 -Wl,--wrap,w_agentd_state_update -Wl,--wrap,getDefine_Int \
                                 -Wl,--wrap,getDefine_Int_default \
                                 -Wl,--wrap,w_copy_file -Wl,--wrap,UnmergeFiles -Wl,--wrap,cldir_ex_ignore \
                                 -Wl,--wrap,IsFile -Wl,--wrap,rename_ex -Wl,--wrap,time \
+                                -Wl,--wrap,w_get_monotonic_time \
                                 -Wl,--wrap,startup_gate_mark_download_pending \
                                 -Wl,--wrap,startup_gate_clear_download_pending \
                                 -Wl,--wrap,wfopen -Wl,--wrap,w_fopen_nofollow -Wl,--wrap,unlink \
@@ -237,6 +241,11 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
                                 -Wl,--wrap,w_agentd_populate_metadata \
                                 -Wl,--wrap,startup_gate_release_from_https_apply \
                                 -Wl,--wrap,startup_gate_is_ready \
+                                -Wl,--wrap,startup_gate_tasks_ready \
+                                -Wl,--wrap,startup_gate_release_for_tasks \
+                                -Wl,--wrap,startup_gate_note_reload_dispatched \
+                                -Wl,--wrap,startup_gate_note_reload_not_dispatched \
+                                -Wl,--wrap,startup_gate_reload_in_progress \
                                 -Wl,--wrap,os_delwait -Wl,--wrap,os_setwait \
                                 -Wl,--wrap,OS_SHA256_File \
                                 -Wl,--wrap,task_registry_check_and_record \

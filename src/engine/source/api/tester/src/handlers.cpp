@@ -594,17 +594,15 @@ adapter::RouteHandler sessionDelete(const std::shared_ptr<::router::ITesterAPI>&
 
         auto [tester, protoReq] = adapter::getRes(result);
 
-        // Validate request
-        auto name = tryGetProperty<ResponseType, base::Name>(
-            true, [&protoReq]() { return base::Name(protoReq.name()); }, "name", "name");
-        if (adapter::isError(name))
+        // The entry is looked up by the name exactly as sent
+        if (protoReq.name().empty())
         {
-            res = adapter::getErrorResp(name);
+            res = adapter::userErrorResponse<ResponseType>("Invalid name: Name cannot be empty");
             return;
         }
 
         // Delete the session
-        auto error = tester->deleteTestEntry(adapter::getRes(name));
+        auto error = tester->deleteTestEntry(protoReq.name());
         if (base::isError(error))
         {
             res = adapter::userErrorResponse<ResponseType>(error.value().message);
@@ -667,17 +665,15 @@ adapter::RouteHandler sessionReload(const std::shared_ptr<::router::ITesterAPI>&
 
         auto [tester, protoReq] = adapter::getRes(result);
 
-        // Validate the params request
-        auto name = tryGetProperty<ResponseType, base::Name>(
-            true, [&protoReq]() { return base::Name(protoReq.name()); }, "name", "name");
-        if (adapter::isError(name))
+        // The entry is looked up by the name exactly as sent
+        if (protoReq.name().empty())
         {
-            res = adapter::getErrorResp(name);
+            res = adapter::userErrorResponse<ResponseType>("Invalid name: Name cannot be empty");
             return;
         }
 
         // Execute the command
-        const auto& getResult = tester->reloadTestEntry(adapter::getRes(name));
+        const auto& getResult = tester->reloadTestEntry(protoReq.name());
         if (base::isError(getResult))
         {
             res = adapter::userErrorResponse<ResponseType>(base::getError(getResult).message);

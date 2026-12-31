@@ -128,8 +128,8 @@ class IOrchestratorAPI : public IRouterAPI, public ITesterAPI {};
 | `deleteTestEntry(name)` | Remove a test session |
 | `getTestEntry(name)` / `getTestEntries()` | Query test session metadata |
 | `reloadTestEntry(name)` | Rebuild the test environment |
-| `renameTestEntry(from, to)` | Rename a test session |
-| `replaceTestEntry(from, to)` | Atomically replace session `to` with `from`; returns the replaced entry, if any |
+| `renameTestEntry(from, to)` | Rename a test session; `to` must be a valid entry name |
+| `replaceTestEntry(from, to)` | Atomically replace session `to` with `from`; returns the replaced entry, if any. `to` must be a valid entry name |
 | `extractTestEntry(name)` | Atomically remove a test session and return it, if it existed |
 | `ingestTest(event, options)` | Process a test event (async via future) |
 | `ingestTest(event, options, callback)` | Process a test event (callback-based) |
@@ -144,6 +144,7 @@ class IOrchestratorAPI : public IRouterAPI, public ITesterAPI {};
 - **`prod::Entry`**: Runtime state — adds sync status, state, lastUpdate, hash
 - **`test::EntryPost`**: Creation parameters — name, namespace, lifetime, optional description
 - **`test::Entry`**: Runtime state — adds sync status, state, lastUse, hash
+- **Entry names**: a route or a session is named with 1 to 255 letters, digits, `_` and `-` (`validateEntryName`, `MAX_ENTRY_NAME_LENGTH`). Both `EntryPost::validate()` apply the rule, so `postEntry` and `postTestEntry` refuse any other name, and `renameTestEntry` / `replaceTestEntry` apply it to the destination name. Entries restored from the store at start-up are not checked: one saved under another name keeps loading and is still found by its exact name.
 - **`test::Options`**: Test configuration — environment name, trace level (`NONE`/`ASSET_ONLY`/`ALL`; assets cannot be set with `NONE`), asset filter set
 - **`test::Output`**: Test result — processed event + per-asset trace data
 
@@ -170,6 +171,15 @@ The write lock (`m_syncMutex`) is held for the full snapshot → build → publi
 ### Multi-Worker Replication
 
 Every route mutation (add, remove, rebuild, priority change, hot swap) is replicated across **all** N router workers via `forEachRouterWorker()`. This ensures every worker thread processes the same set of routes. After mutations, the configuration is persisted to the Store.
+
+During a shutdown a production route mutation (`postEntry`, `deleteEntry`, `reloadEntry`, `changeEntryPriority`, `hotSwapNamespace`) either commits or is refused:
+
+- `requestShutdown()` sets the shutdown flag, stops the workers and then, under the write lock (`m_syncMutex`), releases the workers and the Store.
+- A mutation reads the flag once it holds the write lock. If it is set, it returns `Orchestrator has been shutdown` without touching a worker or the Store (`hotSwapNamespace` returns `Router is not available` when its entry lookup already sees the flag).
+- A mutation admitted before the flag was set runs to the end and persists the configuration, also when the shutdown starts meanwhile: the workers and the Store are released only under the lock it holds. A success therefore means the mutation was applied to every worker and its Store write was issued: a shutdown never skips it. The result of that write is not checked, so a Store failure is not reported to the caller.
+- A hot swap checks the flag again before each worker, because every swap builds an environment. When it stops there it returns `Hot swap aborted: orchestrator shutting down` and does not write the Store: the workers already swapped keep the new namespace in memory, the stored table keeps the old one.
+
+Callers that commit their own state after a route mutation (for example `cmsync`, which deletes the previous namespace) can rely on the returned error to roll back when the router refuses or aborts a mutation; they are not told about a failed Store write.
 
 ### Event Queue Contention Monitoring
 

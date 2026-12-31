@@ -5,7 +5,10 @@
 """Verify a rejected parameter is reported by naming the violated constraint, without jsonschema's
 exception text: neither the submitted value nor the subschema that rejected it."""
 
+from os import path
+
 import pytest
+from wazuh.core import common
 
 import api.validator  # noqa: F401  registers the specification's custom formats
 from api.parameter_validator import WazuhParameterValidator
@@ -26,6 +29,10 @@ from api.parameter_validator import WazuhParameterValidator
      "Invalid value for query parameter 'order': must be one of: asc, desc"),
     ('groups_list', {'type': 'array', 'items': {'type': 'string', 'format': 'group_names'}}, ['\x00'],
      "Invalid value for query parameter 'groups_list': must match the 'group_names' format"),
+    ('file_path', {'type': 'string', 'format': 'wpk_path'}, '/root/agent.wpk',
+     "Invalid value for query parameter 'file_path': must name a .wpk file directly in "
+     f"{path.join(common.WAZUH_PATH, 'var', 'upgrade')}, whose name has only ASCII letters, digits, '.', '_' and '-' "
+     "and does not start with a dot"),
     ('agent_list', {'type': 'array', 'minItems': 1, 'items': {'type': 'string'}}, [],
      "Invalid value for query parameter 'agent_list': must contain at least 1 item"),
     ('select', {'type': 'array', 'maxItems': 2, 'items': {'type': 'string'}}, ['a', 'b', 'c'],

@@ -45,6 +45,9 @@ namespace remoted::control
          */
         std::string getConfigHash(const std::string& mergedMgPath);
 
+        /**
+         * Drop the cached hash of @p mergedMgPath. A hash that is being computed for it is not cached either.
+         */
         void invalidateConfigHash(const std::string& mergedMgPath);
 
         void stop();

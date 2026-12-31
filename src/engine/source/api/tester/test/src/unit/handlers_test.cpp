@@ -285,6 +285,41 @@ INSTANTIATE_TEST_SUITE_P(
                     "reque\n^");
             },
             [](auto&) {}),
+        // A name outside the grammar of new entries is looked up as sent
+        HandlerT(
+            []()
+            {
+                eEngine::tester::SessionDelete_Request protoReq;
+                protoReq.set_name("qa5r sp");
+                return createRequest<eEngine::tester::SessionDelete_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionDelete(tester); },
+            []()
+            {
+                eEngine::GenericStatus_Response protoRes;
+                protoRes.set_status(eEngine::ReturnStatus::OK);
+                return userResponse<eEngine::GenericStatus_Response>(protoRes);
+            },
+            [](auto& mock)
+            {
+                EXPECT_CALL(mock, deleteTestEntry(std::string {"qa5r sp"})).WillOnce(testing::Return(base::noError()));
+            }),
+        // A trailing slash is part of the name
+        HandlerT(
+            []()
+            {
+                eEngine::tester::SessionDelete_Request protoReq;
+                protoReq.set_name("qa5r/");
+                return createRequest<eEngine::tester::SessionDelete_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionDelete(tester); },
+            []()
+            { return userErrorResponse<eEngine::GenericStatus_Response>("The 'qa5r/' environment does not exist."); },
+            [](auto& mock)
+            {
+                EXPECT_CALL(mock, deleteTestEntry(std::string {"qa5r/"}))
+                    .WillOnce(testing::Return(base::Error {"The 'qa5r/' environment does not exist."}));
+            }),
         // Invalid name
         HandlerT(
             []()
@@ -344,6 +379,41 @@ INSTANTIATE_TEST_SUITE_P(
                     "reque\n^");
             },
             [](auto&) {}),
+        // A name outside the grammar of new entries is looked up as sent
+        HandlerT(
+            []()
+            {
+                eEngine::tester::SessionReload_Request protoReq;
+                protoReq.set_name("qa5r.dot");
+                return createRequest<eEngine::tester::SessionReload_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionReload(tester); },
+            []()
+            {
+                eEngine::GenericStatus_Response protoRes;
+                protoRes.set_status(eEngine::ReturnStatus::OK);
+                return userResponse<eEngine::GenericStatus_Response>(protoRes);
+            },
+            [](auto& mock)
+            {
+                EXPECT_CALL(mock, reloadTestEntry(std::string {"qa5r.dot"})).WillOnce(testing::Return(base::noError()));
+            }),
+        // A trailing slash is part of the name
+        HandlerT(
+            []()
+            {
+                eEngine::tester::SessionReload_Request protoReq;
+                protoReq.set_name("qa5r/");
+                return createRequest<eEngine::tester::SessionReload_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionReload(tester); },
+            []()
+            { return userErrorResponse<eEngine::GenericStatus_Response>("The 'qa5r/' environment does not exist."); },
+            [](auto& mock)
+            {
+                EXPECT_CALL(mock, reloadTestEntry(std::string {"qa5r/"}))
+                    .WillOnce(testing::Return(base::Error {"The 'qa5r/' environment does not exist."}));
+            }),
         // Invalid name
         HandlerT(
             []()

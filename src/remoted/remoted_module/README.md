@@ -1,7 +1,8 @@
 # remoted module (C++ worker bridge)
 
 A self-contained C++17 module that `remoted` launches in its own thread, receiving a
-configuration struct to initialize itself. It mirrors the pattern `modulesd` uses for
+configuration struct to initialize itself. It builds as a shared library,
+`libremoted_module.so` (installed under `lib/`), that `wazuh-manager-remoted` links directly. It mirrors the pattern `modulesd` uses for
 `inventory_sync_server` / `vulnerability_scanner`, but integrates via **direct link**
 instead of `dlopen`, and passes configuration as a **typed C struct** instead of
 a serialized `cJSON`.
@@ -14,6 +15,8 @@ directory is C++, and the only file remoted's C sources include is
 
 ```
 remoted_module/
+├── CMakeLists.txt                  # the module library; test/ only when UNIT_TEST is on
+├── remoted_module.map              # linker version script: keeps the vendored asio's symbols local
 ├── include/                        # public surface (the only C↔C++ contact)
 │   ├── remoted_module.h            # C-ABI: config struct + start/stop + TLS helpers (see Contract)
 │   └── remotedModule.hpp           # public C++ Singleton facade
@@ -59,7 +62,8 @@ remoted_module/
 │   ├── enrollment/                 # ns remoted::enrollment — POST /enroll, bridges to authd (see below)
 │   └── downstream/                 # ns remoted::downstream — async UDS forwarding + limiter (see below);
 │                                   #   forwarderMetrics.hpp = remoted.forwarder.* failure catalog
-├── test/unit/                      # GoogleTest tests (C-ABI black-box + HTTP server + auth + gateway)
+├── test/                           # CMakeLists.txt (remoted_module_utest) + unit/: GoogleTest tests
+│                                   #   (C-ABI black-box + HTTP server + auth + gateway, see Tests)
 └── tools/                          # CLIs for an installed manager; dependencies in requirements.txt
     ├── wire_jwt.py                 # the shared bearer minter every sender imports; --self-test
     │                               #   reproduces the frozen vectors the C++ side is pinned to
@@ -913,7 +917,7 @@ sequenceDiagram
 
 The wire contract of the three messages (request and response bodies, which response members are
 always present, the version rules, every status and `error` code) is operator-facing and lives in
-[HTTPS Agent API: Control endpoint](https://github.com/wazuh/wazuh/blob/5.0.1/docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control).
+[HTTPS Agent API: Control endpoint](../../../docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control).
 What the handler does for each, by code path:
 
 1. **`startup`** (`ControlHandler::handleStartup()`): `isValidVersion()` and, with
@@ -1130,7 +1134,8 @@ provide a second, independent way of detecting changes. If `inotify_init1` fails
 watcher does not start — the process keeps running without change detection
 (`mergedMgWatcher.cpp:39-54,105-119`). When a watched `.mg` file changes, it calls back to invalidate
 that path's entry in `HashCache` (`invalidateConfigHash()`), which marks agents in that group for
-config invalidation on their next lookup.
+config invalidation on their next lookup. The same call makes `HashCache` discard a hash of that path
+that is still being computed, so a hash read before the change is never cached.
 
 #### HashCache (`hashCache.hpp/.cpp`)
 
@@ -1138,11 +1143,16 @@ Two independent, unbounded caches, each guarded by its own `std::shared_mutex`
 (`hashCache.cpp`, the member block at the end) — there is no shared lock and no size-based eviction between them:
 - `m_settingsHash` — the SHA-256 of the manager's static settings (limits + cluster), a single value
   computed once on first request and cached for the life of the process, under `m_settingsMutex`.
-- `m_configCache` — `std::unordered_map<std::string, std::string>` from a resolved `merged.mg`
+- `m_configCache` — `std::unordered_map<std::string, ConfigEntry>` from a resolved `merged.mg`
   path (absolute under `/etc/wazuh-manager/shared/` for one group, relative to the installation
-  directory under `var/multigroups/` for several) to its SHA-256, one entry per group set, under `m_configMutex`. Entries grow with the
-  number of distinct group sets seen and are removed only by `MergedMgWatcher` calling
-  `invalidateConfigHash()` when the underlying file changes — never by an entry count or age limit.
+  directory under `var/multigroups/` for several) to its SHA-256 (empty when nothing is cached) and a
+  generation, the number of times that path was invalidated, under `m_configMutex`. The file is hashed
+  with no lock held, so a hash can finish after the file changed: `getConfigHash()` notes the
+  generation before reading and stores the result only if it is unchanged; otherwise it answers with
+  the hash another call cached since, or with its own without storing it. `invalidateConfigHash()`,
+  called by `MergedMgWatcher` when the underlying file changes, empties the hash and raises the
+  generation. It never removes the entry, so there is one per path looked up or invalidated — no entry
+  count or age limit drops them.
 
 #### VdClient (`common/vdClient.hpp/.cpp`)
 
@@ -1156,7 +1166,7 @@ this client never blocks a concurrent caller behind a slow VD module).
 The HTTP endpoint registration. Parses the JSON body (validates it's an object with a `"type"` field),
 extracts the agent ID from the authenticated request, and dispatches to the appropriate
 `ControlHandler` method. Its statuses and `error` codes are listed in
-[HTTPS Agent API: Control endpoint, Error handling](https://github.com/wazuh/wazuh/blob/5.0.1/docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control);
+[HTTPS Agent API: Control endpoint, Error handling](../../../docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control);
 `invalid_host_info` is decided by the parser, which flags `NotifyData::hostMalformed`.
 
 Every version written to wazuh-db goes through `canonicalVersion()` (`controlTypes.hpp`), so
@@ -1251,7 +1261,9 @@ All errors use `LogThrottle` (90-second windows) to avoid log flooding:
   `tmConcurrency`), requests queued via `std::queue` + mutex + CV; `WazuhDBClient` adds a reaper that
   fails expired queued requests
 - **ControlHandler**: stateless (all state in registry + clients), thread-safe via client APIs
-- **HashCache**: two independent `std::shared_mutex` (one for `m_settingsHash`, one for `m_configCache`)
+- **HashCache**: two independent `std::shared_mutex` (one for `m_settingsHash`, one for `m_configCache`);
+  a `merged.mg` is hashed outside the lock, and its path's generation keeps a hash read before an
+  invalidation out of the cache
 
 The HTTP handler threads call `ControlHandler` concurrently; the handler coordinates via the registry
 and clients, which are all thread-safe internally.
@@ -1319,7 +1331,7 @@ ID, and dispatches to `ScanVdHandler::handleVdScan()`. Maps each `ScanVdOutcome`
 carrying VD's own `error` member verbatim whatever VD's status (or `vd_unreachable` / `vd_error`
 when the relay leg itself failed), `InvalidAgent` → `400`. The codes an operator meets, request-shape
 errors included, are in
-[HTTPS Agent API: Scan endpoint, Error handling](https://github.com/wazuh/wazuh/blob/5.0.1/docs/ref/modules/remoted/https-events-api.md#scan-endpoint-post-scanvd).
+[HTTPS Agent API: Scan endpoint, Error handling](../../../docs/ref/modules/remoted/https-events-api.md#scan-endpoint-post-scanvd).
 
 Body cap is 4 KiB (`kMaxScanVdBodySize`), far tighter than `/control`'s 64 KiB — a scan request only
 ever carries `type` and `feed_offset`.
@@ -1489,7 +1501,8 @@ shared-key verifier (which accepts no `kid` at all) when it is on
 
 - **Client certificate** — purely a property of the HTTPS listener's `ClientVerificationMode`
   (`Certificate` or `Full`). When set, the TLS handshake validates the agent's client certificate
-  against `root-ca.pem` **before the request ever reaches a handler** — `EnrollmentAuthenticator`
+  against the listener's client CA (`<remote><https><ca>`, default
+  `/etc/wazuh-manager/certs/root-ca.pem`) **before the request ever reaches a handler** — `EnrollmentAuthenticator`
   is never even consulted for this; it has no notion of a client certificate at all. Mirrors
   authd's own `agent_ca`/`ssl_verify_host` mode.
 - **Bearer (`Authorization: Bearer <wazuh-enroll+jwt>`)** — a JWT of the closed enroll profile
@@ -1776,7 +1789,7 @@ keeps a worker's authd inside the forward long after this module answered the ag
 why the `add` carries `deadline_ms` instead of relying on the two sides' timeouts agreeing — the
 master discards what can no longer be delivered. The retry loop itself does not re-check the
 deadline between attempts; doing so means changing `w_send_clustered_message`, which three other
-callers share (tracked in issue #41445).
+callers share.
 
 **Fixed: this retry no longer serializes behind authd's local-socket dispatch.** `run_local_server`
 (`os_auth/src/local-server.c`) used to be a plain accept→recv→dispatch→send→close loop with no
@@ -1845,7 +1858,7 @@ mapping is `httpStatusForAuthdError()`; 9026/9027/9028 (a re-enrollment bearer f
 are instead folded by `reenrollmentRejection()` into the uniform `401` of `authErrorResponse()`, never
 authd's code or text. Every status and code an agent can receive, the non-authd ones (`-1`, `-2`,
 `401`, `413`, `415`, `429`, `403`) included, is in
-[HTTPS Agent API: Enrollment endpoint, Error handling](https://github.com/wazuh/wazuh/blob/5.0.1/docs/ref/modules/remoted/https-events-api.md#enrollment-endpoint-post-enroll).
+[HTTPS Agent API: Enrollment endpoint, Error handling](../../../docs/ref/modules/remoted/https-events-api.md#enrollment-endpoint-post-enroll).
 
 `9013`/`9016` map to `503` rather than `429`: both are server-side conditions an operator resolves
 (raise `max_agents`, fix the cluster link), not something the caller can fix by slowing down — `429`
@@ -3214,8 +3227,9 @@ caches the answer),
 derived from real os-release strings like `15-SP7`, `12 (bookworm)`, `2023` and `9.4 (Plow)`; latency observed only on successful round trips),
 `taskClient_test.cpp` (the request body is the zero-padded agent id with no `action` member; a
 stall maps to `Timeout`, not `Io`; the destructor drains), `hashCache_test.cpp` (the multigroup
-`sha256[:32]` directory rule, and **an empty hash is never cached** — the fresh-install poisoning
-bug), `mergedMgWatcher_test.cpp` (fires for `merged.mg` only — never `agent.conf`/`shared.conf` —
+`sha256[:32]` directory rule, **an empty hash is never cached** — the fresh-install poisoning
+bug — and a hash still being computed when its path is invalidated is not cached, with the call held
+on a FIFO placed at the hashed path), `mergedMgWatcher_test.cpp` (fires for `merged.mg` only — never `agent.conf`/`shared.conf` —
 including arrival by rename, and auto-watches group directories created after startup),
 `groupSelector_test.cpp` (the CSV is joined verbatim in wdb order, duplicates and empties included,
 because that exact string *is* the hashed directory name) and
@@ -3559,7 +3573,8 @@ which documents the proxy behaviour exercised by the lab.
 
 `docs/ref/modules/remoted/agent-api-reference.html` is a 638-byte ReDoc shell that loads
 `agent-api.yaml` **in the browser** (CDN bundle `redoc@2.5.2`): editing the yaml is the whole change,
-there is no generated artifact to rebuild and no tool to install (`redocly` is not part of the
-environment). From the repository root, validate the yaml (with PyYAML available:
-`python3 -c "import yaml; yaml.safe_load(open('docs/ref/modules/remoted/agent-api.yaml'))"`)
-and run the docs build from `docs/` (`cd docs && sh build.sh`); that is all.
+there is no generated artifact to rebuild (`redocly` is not part of the environment). From the
+repository root, validate the yaml the way the docs lane does (`5_testbuild_docs.yml`, which
+`build.sh` does not repeat): `python3 -m pip install openapi-spec-validator==0.7.1` once, then
+`openapi-spec-validator docs/ref/modules/remoted/agent-api.yaml`; and run the docs build from
+`docs/` (`cd docs && sh build.sh`); that is all.

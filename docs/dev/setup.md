@@ -39,7 +39,7 @@ Install the required packages and enable the GCC toolset:
 
 ```bash
 dnf install make cmake gcc-toolset-13-gcc-c++ gcc-toolset-13-gcc procps
-dnf install autoconf automake libtool perl-core libxcrypt-compat   # manager: build from sources
+dnf install autoconf automake libtool perl-core libxcrypt-compat   # optional: manager dependencies built from sources
 dnf install checkpolicy policycoreutils    # optional: agent SELinux policy
 scl enable gcc-toolset-13 bash
 
@@ -49,7 +49,7 @@ dnf config-manager --enable crb
 dnf install libcmocka-devel
 ```
 
-On RHEL 9 the default manager build (`make deps`, then `make`) does not link today: the precompiled C++ libraries need a newer libstdc++ (`GLIBCXX_3.4.32`) than the system one (`GLIBCXX_3.4.29`). Build the manager with its dependencies [from sources](build-sources.md#build-the-dependencies-from-sources) instead. `autoconf`, `automake`, `libtool` and `perl-core` are needed by that build. `libxcrypt-compat` is needed only by `install.sh` after it, not by the running manager.
+The precompiled C++ dependencies of the manager are built with GCC 14 and need its `libstdc++` (`GLIBCXX_3.4.32`), which is newer than the one of RHEL 9 (`GLIBCXX_3.4.29`). `make deps` downloads that library with them (`gcc-runtime`, see [Build External Dependencies](build-external-dependencies.md)) and the build links and installs it in place of the system one, so the default manager build (`make deps`, then `make`) works with the first line of packages above. `autoconf`, `automake`, `libtool` and `perl-core` are needed only to build the dependencies [from sources](build-sources.md#build-the-dependencies-from-sources). `libxcrypt-compat` is needed only by `install.sh` after that build, not by the running manager.
 
 ### Windows Agent Build Requirements
 

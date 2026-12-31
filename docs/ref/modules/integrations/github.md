@@ -52,7 +52,7 @@ Configure the GitHub module in the agent's `ossec.conf`, inside `<ossec_config>`
 | `only_future_events` | No | `yes` | `yes`: when the module starts, events older than the start are not collected. `no`: collection resumes from the last event collected before the agent stopped (the module keeps that position across restarts). |
 | `interval` | No | `1m` | Time between API queries: a number with an optional unit `s`, `m`, `h`, `d` or `w` (seconds when none). |
 | `time_delay` | No | `30s` | Each query only asks for events older than this delay, to allow for GitHub API propagation. Same units as `interval`. |
-| `curl_max_size` | No | `1M` | Maximum size of an HTTP response: a number with an optional unit `B`, `K`, `M` or `G` (bytes when none). Minimum `1K`. |
+| `curl_max_size` | No | `1M` | Maximum size of an HTTP response: a number with an optional unit `B`, `K`, `M` or `G` (bytes when none). Minimum `1K`. A page of events larger than this is skipped, and the rest of the time window is still collected, with the warning `Skipped a page of audit events of organization '<org>' and event type '<type>' between '<from>' and '<to>': it is larger than curl_max_size (<n> bytes).` |
 | `api_auth` | Yes | — | Authentication configuration section. At least one is required; several can be defined for several organizations. |
 | `org_name` | Yes | — | GitHub organization name. Cannot be empty. |
 | `api_token` | Yes | — | GitHub personal access token with `read:audit_log` permission. Cannot be empty. |

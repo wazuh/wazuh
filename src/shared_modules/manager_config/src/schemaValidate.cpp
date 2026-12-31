@@ -147,6 +147,10 @@ namespace manager_config::detail
                     message += "; booleans are yes/no";
                 }
             }
+            else if (keyword == "not")
+            {
+                message = "value not allowed (does not satisfy 'not')";
+            }
             else if (keyword == "required")
             {
                 message = "missing mandatory option (does not satisfy 'required')";

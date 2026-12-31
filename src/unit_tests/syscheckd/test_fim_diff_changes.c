@@ -1616,8 +1616,13 @@ void test_fim_registry_value_diff_create_compress_refused(void **state) {
     expect_quota_update();
     expect_quota_update();
 
-    // The source was refused: the stored snapshot is dropped, as for a file, instead of being diffed later.
+    // The source was refused: the stored snapshot is dropped, with a warning, as for a file, instead of being diffed
+    // later.
     expect_fim_diff_create_compress_file("queue/diff/tmp/2345-1/[x64] " KEY_NAME_HASHED VALUE_NAME_HASHED, "queue/diff/tmp/2345-1/tmp-entry.gz", -2);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "(6987): The stored copy of 'HKEY_LOCAL_MACHINE\\Software\\Classes\\batfile\\valuename' was "
+                  "removed: the file cannot be opened as a monitored file is, so its content changes are not "
+                  "reported.");
     expect_fim_diff_delete_compress_folder(COMPRESS_FOLDER_REG, 0, 0, 0);
 
     expect_tmp_folder_removal();
@@ -1840,6 +1845,75 @@ void test_fim_registry_value_diff_utf16_REG_MULTI_SZ(void **state) {
     free(diff_str);
 }
 #endif
+
+static void expect_snapshot_exists(int ret) {
+    expect_string(__wrap_IsFile, file, COMPRESS_FILE);
+    will_return(__wrap_IsFile, ret);
+}
+
+void test_fim_file_diff_baseline_wrong_initialize(void **state) {
+    const directory_t configuration = { .diff_size_limit = 0 };
+
+    expect_initialize_file_diff_data(GENERIC_PATH, 0);
+
+    fim_file_diff_baseline(GENERIC_PATH, &configuration);
+}
+
+void test_fim_file_diff_baseline_snapshot_exists(void **state) {
+    const directory_t configuration = { .diff_size_limit = 1024 };
+
+    expect_initialize_file_diff_data(GENERIC_PATH, 1);
+    expect_path_lock();
+    expect_snapshot_exists(0);
+    expect_path_unlock();
+    expect_tmp_folder_removal();
+
+    fim_file_diff_baseline(GENERIC_PATH, &configuration);
+}
+
+void test_fim_file_diff_baseline_too_big_file(void **state) {
+    const directory_t configuration = { .diff_size_limit = 0 };
+
+    expect_initialize_file_diff_data(GENERIC_PATH, 1);
+    expect_path_lock();
+    expect_snapshot_exists(-1);
+    expect_fim_diff_check_limits(GENERIC_PATH, COMPRESS_FOLDER, 1);
+    expect_path_unlock();
+    expect_tmp_folder_removal();
+
+    fim_file_diff_baseline(GENERIC_PATH, &configuration);
+}
+
+void test_fim_file_diff_baseline_create_compress_fail(void **state) {
+    const directory_t configuration = { .diff_size_limit = 1024 };
+
+    expect_initialize_file_diff_data(GENERIC_PATH, 1);
+    expect_path_lock();
+    expect_snapshot_exists(-1);
+    expect_fim_diff_check_limits(GENERIC_PATH, COMPRESS_FOLDER, 0);
+    expect_fim_diff_create_compress_file(GENERIC_PATH, COMPRESS_TMP_FILE, -1);
+    expect_any(__wrap__mwarn, formatted_msg);
+    expect_path_unlock();
+    expect_tmp_folder_removal();
+
+    fim_file_diff_baseline(GENERIC_PATH, &configuration);
+}
+
+void test_fim_file_diff_baseline_stored(void **state) {
+    const directory_t configuration = { .diff_size_limit = 1024 };
+
+    expect_initialize_file_diff_data(GENERIC_PATH, 1);
+    expect_path_lock();
+    expect_snapshot_exists(-1);
+    expect_fim_diff_check_limits(GENERIC_PATH, COMPRESS_FOLDER, 0);
+    expect_fim_diff_create_compress_file(GENERIC_PATH, COMPRESS_TMP_FILE, 0);
+    expect_mkdir_ex(COMPRESS_FOLDER, 0);
+    expect_save_compress_file(COMPRESS_TMP_FILE, COMPRESS_FILE, 0);
+    expect_path_unlock();
+    expect_tmp_folder_removal();
+
+    fim_file_diff_baseline(GENERIC_PATH, &configuration);
+}
 
 void test_fim_file_diff_wrong_initialize(void **state) {
     const char *filename = GENERIC_PATH;
@@ -2843,6 +2917,13 @@ int main(void) {
 #endif
         cmocka_unit_test_setup_teardown(test_fim_file_diff_generate_diff_str_too_long, setup_gen_diff_str, teardown_free_gen_diff_str),
         cmocka_unit_test(test_fim_file_diff_generate_timeout),
+
+        // fim_file_diff_baseline
+        cmocka_unit_test(test_fim_file_diff_baseline_wrong_initialize),
+        cmocka_unit_test(test_fim_file_diff_baseline_snapshot_exists),
+        cmocka_unit_test(test_fim_file_diff_baseline_too_big_file),
+        cmocka_unit_test(test_fim_file_diff_baseline_create_compress_fail),
+        cmocka_unit_test(test_fim_file_diff_baseline_stored),
 
         // fim_diff_process_delete_file
         // fim_diff_create_tmp_folder

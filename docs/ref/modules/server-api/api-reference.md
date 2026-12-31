@@ -72,7 +72,7 @@ curl -k -X GET "https://localhost:55000/?pretty=true" \
     "api_version": "5.0.4",
     "revision": "alpha0",
     "license_name": "GPL 2.0",
-    "license_url": "https://github.com/wazuh/wazuh/blob/v5.0.0-rc3/LICENSE",
+    "license_url": "https://github.com/wazuh/wazuh/blob/v5.0.4-alpha0/LICENSE",
     "hostname": "wazuh-manager",
     "timestamp": "2026-02-20T12:00:00Z"
   },
@@ -603,12 +603,12 @@ specification's `PermissionDeniedResponse`:
 ```json
 {
   "title": "Permission Denied",
-  "detail": "Permission denied: Resource type: *:*",
+  "detail": "Permission denied: Resource type: *:*, action: cluster:status",
   "remediation": "Please, make sure you have permissions to execute the current request. For more information on how to set up permissions, please visit https://documentation.wazuh.com/5.0/user-manual/api/rbac/configuration.html",
   "error": 4000,
   "dapi_errors": {
     "unknown-node": {
-      "error": "Permission denied: Resource type: *:*"
+      "error": "Permission denied: Resource type: *:*, action: cluster:status"
     }
   }
 }

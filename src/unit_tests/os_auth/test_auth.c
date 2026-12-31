@@ -96,7 +96,12 @@ static void expect_pass_file_open_fail(void) {
     expect_string(__wrap_wfopen, path, AUTHD_PASS);
     expect_string(__wrap_wfopen, mode, "r");
     will_return(__wrap_wfopen, NULL);
+    errno = ENOENT;   /* the wfopen() wrapper leaves errno alone */
 }
+
+#define UNREADABLE_MSG "Unable to read authentication password from '" AUTHD_PASS "': Permission denied. " \
+                       "The wazuh-manager group must be able to read it, for example with owner " \
+                       "root:wazuh-manager and mode 660."
 
 /* tests */
 
@@ -309,6 +314,18 @@ static void test_w_authd_load_password_unreadable_is_fatal(void **state) {
     expect_assert_failure(w_authd_load_password(AUTHD_PASS, &generated));
 }
 
+/* A file that exists but cannot be opened is a read error, never a reason to generate (and overwrite) one. */
+static void test_w_authd_load_password_open_denied_is_fatal(void **state) {
+    bool generated = false;
+
+    expect_pass_file_open_fail();
+    errno = EACCES;
+    expect_string(__wrap__merror_exit, formatted_msg, UNREADABLE_MSG);
+
+    expect_assert_failure(w_authd_load_password(AUTHD_PASS, &generated));
+    assert_false(generated);
+}
+
 /* w_authd_check_password_file (the -t check of the master's start) */
 
 static void test_w_authd_check_password_file_valid(void **state) {
@@ -320,7 +337,6 @@ static void test_w_authd_check_password_file_valid(void **state) {
 /* Absent: the start generates it, so -t has nothing to refuse. */
 static void test_w_authd_check_password_file_absent(void **state) {
     expect_pass_file_open_fail();
-    errno = ENOENT;   /* the wfopen() wrapper leaves errno alone */
 
     assert_int_equal(w_authd_check_password_file(AUTHD_PASS), 0);
 }
@@ -328,7 +344,7 @@ static void test_w_authd_check_password_file_absent(void **state) {
 static void test_w_authd_check_password_file_unreadable(void **state) {
     expect_pass_file_open_fail();
     errno = EACCES;
-    expect_string(__wrap__merror, formatted_msg, "Invalid password provided in '" AUTHD_PASS "'.");
+    expect_string(__wrap__merror, formatted_msg, UNREADABLE_MSG);
 
     assert_int_equal(w_authd_check_password_file(AUTHD_PASS), -1);
 }
@@ -511,6 +527,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_authd_load_password_minimum_is_accepted, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_w_authd_load_password_spaces_only_is_fatal, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_w_authd_load_password_unreadable_is_fatal, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_authd_load_password_open_denied_is_fatal, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_w_authd_check_password_file_valid, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_w_authd_check_password_file_absent, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_w_authd_check_password_file_unreadable, test_setup, test_teardown),

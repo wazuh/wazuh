@@ -733,7 +733,7 @@ int main(int argc, char* argv[])
 
         // Crud Service
         {
-            cmCrudService = std::make_shared<cm::crud::CrudService>(cmStore, builder);
+            cmCrudService = std::make_shared<cm::crud::CrudService>(cmStore, builder, kvdbManager);
             LOG_INFO("Content Manager CRUD Service initialized");
         }
 

@@ -33,11 +33,11 @@ Variables shared by every test (ports, the test user and password, endpoints) ar
 The environment is described by `env/docker-compose.yml` and is composed of **12 containers**:
 
 - 3 Wazuh managers forming a cluster: `wazuh-master`, `wazuh-worker1` and `wazuh-worker2`, whose port `55000` is
-  published on host ports `55000`, `55001` and `55002`.
+  published on host ports `25000`, `25001` and `25002`.
 - 4 Wazuh agents (`wazuh-agent1` to `wazuh-agent4`) built from the same branch as the managers.
 - 4 old Wazuh agents (`wazuh-agent5` to `wazuh-agent8`), installed from the 4.x package repository at version
   `4.14.1` (`env/base/agent/old.Dockerfile`).
-- 1 HAProxy load balancer, `haproxy-lb`, that publishes `1514`, `1515` and the API as host port `55010`.
+- 1 HAProxy load balancer, `haproxy-lb`, that publishes `1514`, `1515` and the API as host port `25010`.
 
 The managers and the new agents are built from the GitHub tarball of the **current branch**, or of the branch, tag or
 commit set in the `WAZUH_BRANCH` environment variable (`https://github.com/wazuh/wazuh/tarball/<branch>`), not from
@@ -87,8 +87,8 @@ Besides the module and RBAC files, three files check what every endpoint shares:
 - `test_ratelimit_endpoints.tavern.yaml`: login blocking and request rate limits, with the
   `ratelimit` overlay's `api.yaml`. Limits count per client address: failed requests go to
   `master_port`, whose only other traffic is `conftest.py`'s successful login, and authenticated
-  requests go through HAProxy (`balanced_port`). HAProxy's own health check sends an
-  unauthenticated request through it every 5 seconds, so its address cannot carry the failed ones.
+  requests go through HAProxy (`balanced_port`). The HAProxy container's Docker health check (`env/base/haproxy-lb/Dockerfile`)
+  sends an unauthenticated request through it every 5 seconds, so its address cannot carry the failed ones.
 
 `conftest.py` copies `env/configurations/base` and then `env/configurations/<module>` into the
 environment, `<module>` being the module word of the file name (the second word, or the fourth for a

@@ -1129,7 +1129,7 @@ def test_key_deterministic(key_repo):
     reference = deps.keys(document, deps.REPO)
     entries = {e["name"]: e for e in document["entries"]}
     expected = sorted(f"{deps.ref(entries[n], k)} {h}" for n, (k, h) in reference.items())
-    assert len(expected) == 49
+    assert len(expected) == 50
     for seed in ("1", "2"):
         result = subprocess.run([sys.executable, str(SCRIPT), "key"], capture_output=True, text=True, cwd=repo,
                                 env=dict(os.environ, PYTHONHASHSEED=seed))
@@ -1242,7 +1242,7 @@ def test_key_external_outside_the_blocks(key_repo):
     text = path.read_text(encoding="utf-8")
     path.write_text(text.replace("include(ExternalProject)\n", "include(ExternalProject)\nset(EDITED 1)\n", 1),
                     encoding="utf-8")
-    built = {e["name"] for e in document["entries"] if e.get("built", True)} - {"libbpf-bootstrap"}
+    built = {e["name"] for e in document["entries"] if e.get("built", True)} - deps.NO_BUILD_BLOCK
     assert changed(before, deps.keys(document, repo)) == built
 
 
@@ -1256,7 +1256,7 @@ def test_key_external_misnamed_block_stays_outside(key_repo):
                                  "set(X 1)\n# deps-entry nosuchlib: end\n", 1), encoding="utf-8")
     before = deps.keys(document, repo)
     edit_external_block(repo, "nosuchlib")
-    built = {e["name"] for e in document["entries"] if e.get("built", True)} - {"libbpf-bootstrap"}
+    built = {e["name"] for e in document["entries"] if e.get("built", True)} - deps.NO_BUILD_BLOCK
     assert changed(before, deps.keys(document, repo)) == built
 
 
@@ -1288,7 +1288,7 @@ def test_external_blocks_cover_the_file():
     assert sorted(unmarked) == sorted(outside + "".join(blocks.values()))
     assert all(block in unmarked for block in blocks.values())
     inventory = deps.load(deps.DEFAULT_INVENTORY)["entries"]
-    built = {e["name"] for e in inventory if e.get("built", True)} - {"libbpf-bootstrap", "cpython"}
+    built = {e["name"] for e in inventory if e.get("built", True)} - deps.NO_BUILD_BLOCK - {"cpython"}
     assert built <= set(blocks) and deps.WAZUHEXT_BLOCK in blocks
     assert set(blocks) - {deps.WAZUHEXT_BLOCK} <= {e["name"] for e in inventory}
 
@@ -1396,7 +1396,7 @@ def test_key_common_recipe(spec, key_repo, monkeypatch):
         # Raising KEY_EPOCH rebuilds every entry, including the ones without a recipe.
         expected = {e["name"] for e in document["entries"]}
     else:
-        expected = built - {"libbpf-bootstrap"}
+        expected = built - deps.NO_BUILD_BLOCK
     assert changed(before, deps.keys(document, repo)) == expected
 
 
@@ -1478,7 +1478,7 @@ def test_key_keeps_lines_that_are_not_comments(rel, old, new, expected, key_repo
     text = path.read_text(encoding="utf-8")
     assert text.startswith(old) if old.startswith("#!") else old in text
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
-    built = {e["name"] for e in document["entries"] if e.get("built", True)} - {"libbpf-bootstrap"}
+    built = {e["name"] for e in document["entries"] if e.get("built", True)} - deps.NO_BUILD_BLOCK
     assert changed(before, deps.keys(document, repo)) == (built if expected is None else expected)
 
 
@@ -1538,6 +1538,7 @@ def test_key_ignores_unused_cmake_modules(key_repo):
     ("src/Makefile#cpython-recipe", {"cpython"}),
     ("packages/externals/ebpf/build_ebpf.sh", {"libbpf-bootstrap"}),
     ("src/syscheckd/src/ebpf/src/modern.bpf.c", {"libbpf-bootstrap"}),
+    ("packages/externals/runtime/build_gcc_runtime.sh", {"gcc-runtime"}),
     ("framework/cpython/custom/Setup.local", {"cpython"}),
     ("framework/.python-version", {"cpython"}),
 ])
@@ -1615,7 +1616,7 @@ def test_lock_roundtrip(tmp_path):
     assert run("lock", "--output", str(lock)).returncode == 0
     assert lock.read_text(encoding="utf-8") == first
     lines = first.splitlines()
-    assert len(lines) == 50 and lines[0].startswith("#")
+    assert len(lines) == 51 and lines[0].startswith("#")
     names = [line.split()[0].removeprefix("DEP_REF_") for line in lines[1:]]
     assert names == sorted(names)
 
@@ -1709,7 +1710,7 @@ def test_key_paths_literal():
         "framework/requirements.txt", "packages/externals/build_external.sh", "packages/externals/builder-images.json",
         "packages/externals/consolidate.sh", "packages/externals/dependencies.json", "packages/externals/ebpf/build_ebpf.sh",
         "packages/externals/generate_external.sh", "packages/externals/overlay/**", "packages/externals/patches/**",
-        "src/CMakeLists.txt", "src/Makefile", "src/cmake/WazuhExternalFlags.cmake", "src/external/CMakeLists.txt",
+        "packages/externals/runtime/build_gcc_runtime.sh", "src/CMakeLists.txt", "src/Makefile", "src/cmake/WazuhExternalFlags.cmake", "src/external/CMakeLists.txt",
         "src/syscheckd/src/ebpf/src/modern.bpf.c"])
 
 
@@ -1895,6 +1896,93 @@ def test_make_libbpf_precompiled_unchanged(tmp_path):
     assert f"{pool.as_uri()}/{LOCK_REFS['libbpf-bootstrap']}/linux/amd64/libbpf-bootstrap.tar.gz" in result.stdout
 
 
+def gcc_runtime_ref(pool, glibcxx="GLIBCXX_3.4.33"):
+    """Publish a gcc-runtime whose libstdc++.so.6 names `glibcxx` as its newest version."""
+    where = pool / LOCK_REFS["gcc-runtime"] / "linux/amd64"
+    where.mkdir(parents=True)
+    tarball(where / "gcc-runtime.tar.gz", {"gcc-runtime/libstdc++.so.6": f"\0GLIBCXX_3.4\0GLIBCXX_3.4.9\0{glibcxx}\0".encode(),
+                                           "gcc-runtime/libgcc_s.so.1": b"gcc_s"})
+
+
+@needs_make_pool
+def test_make_gcc_runtime(tmp_path):
+    pool = tmp_path / "pool"
+    gcc_runtime_ref(pool)
+    result, external = make_src(tmp_path, pool, "external/gcc-runtime.tar.gz", "TARGET=manager")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Dependency gcc-runtime installed successfully" in result.stdout
+    assert [p.name for p in external.iterdir()] == ["gcc-runtime"]
+    assert sorted(p.name for p in (external / "gcc-runtime").iterdir()) == ["libgcc_s.so.1", "libstdc++.so.6"]
+    again, _ = make_src(tmp_path, tmp_path / "nowhere", "external/gcc-runtime.tar.gz", "TARGET=manager")
+    assert again.returncode == 0 and again.stdout == "", again.stdout + again.stderr
+    assert "gcc-runtime" in run_make_print(tmp_path, "EXTERNAL_RES", "TARGET=manager").split()
+    assert "gcc-runtime" not in run_make_print(tmp_path, "EXTERNAL_RES", "TARGET=agent").split()
+
+
+@needs_make_pool
+def test_make_gcc_runtime_not_published(tmp_path):
+    """Like every precompiled tarball, it never fails `make deps`: the build goes on with the runtime of the host."""
+    (tmp_path / "pool").mkdir()
+    result, external = make_src(tmp_path, tmp_path / "pool", "external/gcc-runtime.tar.gz", "TARGET=manager")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "[!] Dependency gcc-runtime is not available for linux/amd64" in result.stdout
+    assert not list(external.iterdir())
+
+
+@needs_make_pool
+def test_make_src_only_skips_gcc_runtime(tmp_path):
+    pool = tmp_path / "pool"
+    gcc_runtime_ref(pool)
+    result, external = make_src(tmp_path, pool, "external/gcc-runtime.tar.gz", "TARGET=manager", "EXTERNAL_SRC_ONLY=yes")
+    assert result.returncode == 0 and result.stdout == "", result.stdout + result.stderr
+    assert not list(external.iterdir())
+
+
+def run_make_print(tmp_path, variable, *extra, path=None):
+    env = dict(os.environ, PATH=f"{path}:{os.environ['PATH']}") if path else None
+    result = subprocess.run(["make", "-s", "-C", str(tmp_path / "src"), f"print-{variable}", *extra],
+                            capture_output=True, text=True, timeout=60, env=env)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+@needs_make_pool
+@pytest.mark.parametrize("host,target,used", [
+    ("GLIBCXX_3.4.29", "manager", True), ("GLIBCXX_3.4.9", "manager", True), ("GLIBCXX_3.4.33", "manager", False),
+    ("GLIBCXX_3.4.34", "manager", False), ("GLIBCXX_3.4.29", "agent", False), ("GLIBCXX_3.4.29", "server", True)])
+def test_make_gcc_runtime_only_over_an_older_host(host, target, used, tmp_path):
+    """The delivered runtime is linked and installed only where the libstdc++ of the host compiler is older."""
+    pool = tmp_path / "pool"
+    gcc_runtime_ref(pool)
+    result, external = make_src(tmp_path, pool, "external/gcc-runtime.tar.gz", "TARGET=manager")
+    assert result.returncode == 0, result.stdout + result.stderr
+    host_dir = tmp_path / "host"
+    host_dir.mkdir()
+    (host_dir / "libstdc++.so.6").write_bytes(f"\0GLIBCXX_3.4\0{host}\0GLIBCXX_3.4.10\0".encode())
+    (host_dir / "libgcc_s.so.1").write_bytes(b"host gcc_s")
+    bin_dir = fake_tools(tmp_path / "bin", {"g++": f'echo {shlex.quote(str(host_dir))}/"${{1#--print-file-name=}}"'})
+    values = {name: run_make_print(tmp_path, name, f"TARGET={target}", "LDFLAGS=-g", path=bin_dir)
+              for name in ("USE_GCC_RUNTIME", "libstdc++_path", "libgcc_s_path", "LDFLAGS")}
+    where = external / "gcc-runtime" if used else host_dir
+    assert values == {"USE_GCC_RUNTIME": "yes" if used else "", "libstdc++_path": str(where / "libstdc++.so.6"),
+                      "libgcc_s_path": str(where / "libgcc_s.so.1"),
+                      "LDFLAGS": f"-L{external / 'gcc-runtime'} -g" if used else "-g"}
+    # A sub-make reads the Makefile again with the exported value: the directory is not added twice.
+    nested = run_make_print(tmp_path, "LDFLAGS", f"TARGET={target}", f"LDFLAGS={values['LDFLAGS']}", path=bin_dir)
+    assert nested == values["LDFLAGS"]
+
+
+def test_gcc_runtime_version_pin(tmp_path):
+    script = tmp_path / "packages/externals/runtime/build_gcc_runtime.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text('#!/bin/sh\nGCC_VERSION="14.2.0"\n')
+    result = errors(doc(entry("gcc-runtime", version="14.3.0")), repo_root=tmp_path)
+    assert result == ["gcc-runtime: `version` is '14.3.0' but packages/externals/runtime/build_gcc_runtime.sh pins '14.2.0'"]
+    assert errors(doc(entry("gcc-runtime", version="14.2.0")), repo_root=tmp_path) == []
+    real = next(e for e in deps.load(deps.DEFAULT_INVENTORY)["entries"] if e["name"] == "gcc-runtime")
+    assert f'GCC_VERSION="{real["version"]}"' in (deps.REPO / "packages/externals/runtime/build_gcc_runtime.sh").read_text()
+
+
 def geo_export(tmp_path, indent=2):
     """A file:// Cloud manifest and the two gzipped databases it lists; indent 2 is the layout the Cloud serves."""
     cloud = tmp_path / "cloud"
@@ -2018,7 +2106,7 @@ def pool_mirror(root, **inputs_hash):
                                                ({"curl": "0" * 64}, "inputs_hash differs")], ids=["ok", "missing", "hash"])
 def test_pool_check(override, expected, tmp_path):
     document, pool = pool_mirror(tmp_path, **override)
-    assert len(document["entries"]) == 49
+    assert len(document["entries"]) == 50
     result = deps.pool_check(document, pool)
     if expected is None:
         assert result == []
@@ -2222,9 +2310,9 @@ def test_workflow_images_by_version_tag(tmp_path):
         docker_jobs += 1
         pulls = [i for i, step in enumerate(steps) if step["run"] and "pull_builder_image.sh" in step["run"]]
         assert pulls and pulls[0] < runs_docker[0], name
-    assert docker_jobs == 4
-    cpython = jobs(text)["cpython"]
-    assert 'echo "image: ${BUILDER_IMAGE}" >> "${out}/toolchain/cpython-${{ matrix.architecture }}.txt"' in cpython
+    assert docker_jobs == 5
+    for name in ("cpython", "gcc-runtime"):
+        assert f'echo "image: ${{BUILDER_IMAGE}}" >> "${{out}}/toolchain/{name}-${{{{ matrix.architecture }}}}.txt"' in jobs(text)[name]
 
     repository = run("builder-image", "linux", "manager", "amd64").stdout.strip()
     image = f"{repository}:{json.loads((deps.REPO / 'VERSION.json').read_text())['version']}"
@@ -2381,11 +2469,14 @@ def test_build_workflow_plan_outputs(tmp_path):
     check = jobs(EXTERNALS_WORKFLOW.read_text(encoding="utf-8"))["check"]
     outputs = re.search(r"^    outputs:\n((?:      .*\n)+)", check, re.M).group(1)
     assert dict(re.findall(r"^      (\w+): \$\{\{ steps\.plan\.outputs\.(\w+) \}\}$", outputs, re.M)) == \
-        {name: name for name in ("missing", "legs", "ebpf", "cpython")}
+        {name: name for name in ("missing", "legs", "ebpf", "cpython", "runtime")}
     body = next(step["run"] for step in job_steps(check) if step["name"] == "Plan the refs to build")
     bin_dir = fake_tools(tmp_path / "bin", {"python3": 'echo "${PLAN}"'})
-    for plan, legs, ebpf, cpython in (("", "false", "false", "false"), ("curl date cpython", "true", "false", "true"),
-                                      ("cpython libbpf-bootstrap", "false", "true", "true")):
+    for plan, legs, ebpf, cpython, runtime in (("", "false", "false", "false", "false"),
+                                               ("curl date cpython", "true", "false", "true", "false"),
+                                               ("cpython libbpf-bootstrap", "false", "true", "true", "false"),
+                                               ("gcc-runtime", "false", "false", "false", "true"),
+                                               ("gcc-runtime zlib", "true", "false", "false", "true")):
         output = tmp_path / "github_output"
         output.write_text("")
         result = subprocess.run(["bash", "-c", body], capture_output=True, text=True, timeout=20,
@@ -2393,7 +2484,7 @@ def test_build_workflow_plan_outputs(tmp_path):
                                          GITHUB_OUTPUT=str(output)))
         assert result.returncode == 0, result.stderr
         assert output.read_text().splitlines() == [f"missing={plan}", f"legs={legs}", f"ebpf={ebpf}",
-                                                   f"cpython={cpython}"], plan
+                                                   f"cpython={cpython}", f"runtime={runtime}"], plan
 
 
 @needs_make_pool

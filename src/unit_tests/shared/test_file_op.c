@@ -513,7 +513,7 @@ void test_MergeAppendFile_diff_ftell(void **state) {
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 1);
 
-    will_return(__wrap_fwrite, 0);
+    will_return(__wrap_fwrite, 1);
 
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 0);
@@ -524,6 +524,69 @@ void test_MergeAppendFile_diff_ftell(void **state) {
     will_return(__wrap_fclose, 1);
 
     expect_string(__wrap__merror, formatted_msg, "File '/test/shared/default/test.txt' was modified after getting its size.");
+
+    ret = MergeAppendFile(finalfp, file, path_offset);
+    assert_int_equal(ret, 0);
+}
+
+void test_MergeAppendFile_fprintf_fail(void **state) {
+
+    FILE * finalfp = (FILE *)5;
+    char * file = "/test/shared/default/test.txt";
+    int path_offset = 0;
+    int ret;
+
+    expect_string(__wrap_fopen, path, file);
+    expect_string(__wrap_fopen, mode, "r");
+    will_return(__wrap_fopen, 6);
+
+    will_return(__wrap_fseek, 0);
+
+    will_return(__wrap_ftell, 25);
+
+    expect_value(__wrap_fprintf, __stream, finalfp);
+    expect_string(__wrap_fprintf, formatted_msg, "!25 /test/shared/default/test.txt\n");
+    will_return(__wrap_fprintf, -1);
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to write file '/test/shared/default/test.txt' to the merged file due to [(0)-(Success)].");
+
+    expect_value(__wrap_fclose, _File, 6);
+    will_return(__wrap_fclose, 0);
+
+    ret = MergeAppendFile(finalfp, file, path_offset);
+    assert_int_equal(ret, 0);
+}
+
+void test_MergeAppendFile_fwrite_fail(void **state) {
+
+    FILE * finalfp = (FILE *)5;
+    char * file = "/test/shared/default/test.txt";
+    int path_offset = 0;
+    int ret;
+
+    expect_string(__wrap_fopen, path, file);
+    expect_string(__wrap_fopen, mode, "r");
+    will_return(__wrap_fopen, 6);
+
+    will_return(__wrap_fseek, 0);
+
+    will_return(__wrap_ftell, 25);
+
+    expect_value(__wrap_fprintf, __stream, finalfp);
+    expect_string(__wrap_fprintf, formatted_msg, "!25 /test/shared/default/test.txt\n");
+    will_return(__wrap_fprintf, 0);
+
+    will_return(__wrap_fseek, 0);
+
+    will_return(__wrap_fread, "test.txt");
+    will_return(__wrap_fread, 1);
+
+    will_return(__wrap_fwrite, 0);
+
+    expect_string(__wrap__merror, formatted_msg, "Unable to write file '/test/shared/default/test.txt' to the merged file due to [(0)-(Success)].");
+
+    expect_value(__wrap_fclose, _File, 6);
+    will_return(__wrap_fclose, 0);
 
     ret = MergeAppendFile(finalfp, file, path_offset);
     assert_int_equal(ret, 0);
@@ -553,7 +616,7 @@ void test_MergeAppendFile_success(void **state) {
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 1);
 
-    will_return(__wrap_fwrite, 0);
+    will_return(__wrap_fwrite, 1);
 
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 0);
@@ -2295,6 +2358,89 @@ void test_w_win_dir_id_file(void **state) {
     DeleteFileA(path);
 }
 
+// is_ascii_utf8() on real files: the mode the C runtime reads the stream in is what is under test. merror() is
+// wrapped and no call is expected, so a seek that fails makes the test fail.
+
+static char ascii_utf8_path[MAX_PATH];
+
+static int setup_ascii_utf8(void **state) {
+    (void) state;
+
+    // fgets() must reach the file, not the wrapper.
+    test_mode = 0;
+    ascii_utf8_path[0] = '\0';
+    return 0;
+}
+
+static int teardown_ascii_utf8(void **state) {
+    (void) state;
+
+    DeleteFileA(ascii_utf8_path);
+    test_mode = 1;
+    return 0;
+}
+
+// Each test has its own file: a test that fails inside is_ascii_utf8() leaves its stream open.
+static void write_ascii_utf8_file(const char *name, const char *content, DWORD size) {
+    DWORD written = 0;
+    HANDLE file;
+
+    make_temp_path(name, ascii_utf8_path, sizeof(ascii_utf8_path));
+    // The bytes are stored as given: a text-mode stream would turn each LF into CR LF.
+    file = CreateFileA(ascii_utf8_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    assert_true(file != INVALID_HANDLE_VALUE);
+    assert_true(WriteFile(file, content, size, &written, NULL));
+    assert_int_equal(written, size);
+    CloseHandle(file);
+}
+
+void test_is_ascii_utf8_win_lf_file_not_utf8(void **state) {
+    (void) state;
+    const char content[] = "text line of a binary file\n\xFF\xC3\x28\x20\x80\n";
+
+    write_ascii_utf8_file("ascii_utf8_lf_not_utf8", content, sizeof(content) - 1);
+
+    assert_int_equal(is_ascii_utf8(ascii_utf8_path, 10, 1400), 1);
+}
+
+void test_is_ascii_utf8_win_crlf_file_not_utf8(void **state) {
+    (void) state;
+    const char content[] = "text line of a binary file\r\n\xFF\xC3\x28\x20\x80\r\n";
+
+    write_ascii_utf8_file("ascii_utf8_crlf_not_utf8", content, sizeof(content) - 1);
+
+    assert_int_equal(is_ascii_utf8(ascii_utf8_path, 10, 1400), 1);
+}
+
+void test_is_ascii_utf8_win_lf_file_utf8(void **state) {
+    (void) state;
+    const char content[] = "first line\nl\xC3\xADnea con acento\nthird line\n";
+
+    write_ascii_utf8_file("ascii_utf8_lf_utf8", content, sizeof(content) - 1);
+
+    assert_int_equal(is_ascii_utf8(ascii_utf8_path, 10, 1400), 0);
+}
+
+// The UTF-8 pass reads 4 bytes at a time, so the last read of a file can be shorter.
+void test_is_ascii_utf8_win_two_byte_char_before_final_lf(void **state) {
+    (void) state;
+    const char content[] = "hola\ncaf\xC3\xA9\n";
+
+    write_ascii_utf8_file("ascii_utf8_two_byte_end", content, sizeof(content) - 1);
+
+    assert_int_equal(is_ascii_utf8(ascii_utf8_path, 10, 1400), 0);
+}
+
+void test_is_ascii_utf8_win_three_byte_char_at_end(void **state) {
+    (void) state;
+    const char content[] = "linea uno\nabc\xE2\x82\xAC";
+
+    write_ascii_utf8_file("ascii_utf8_three_byte_end", content, sizeof(content) - 1);
+
+    assert_int_equal(is_ascii_utf8(ascii_utf8_path, 10, 1400), 0);
+}
+
 void test_w_compress_gzfile_win_network_path_skipped(void **state) {
     (void) state;
 
@@ -3179,6 +3325,33 @@ void test_is_ascii_utf8_text_file(void **state) {
     assert_int_equal(is_ascii_utf8(path, 10, 1400), 0);
 }
 
+// The UTF-8 pass reads 4 bytes at a time, so the last read of a file can be shorter.
+static int ascii_utf8_verdict(const char * content) {
+    char path[PATH_MAX + 1];
+
+    nofollow_create_file("regular", content);
+    nofollow_path(path, "regular");
+
+    return is_ascii_utf8(path, 10, 1400);
+}
+
+void test_is_ascii_utf8_two_byte_char_before_final_lf(void **state) {
+    assert_int_equal(ascii_utf8_verdict("hola\ncaf\xC3\xA9\n"), 0);
+}
+
+void test_is_ascii_utf8_three_byte_char_at_end(void **state) {
+    assert_int_equal(ascii_utf8_verdict("linea uno\nabc\xE2\x82\xAC"), 0);
+}
+
+void test_is_ascii_utf8_bom_only(void **state) {
+    assert_int_equal(ascii_utf8_verdict("\xEF\xBB\xBF"), 0);
+}
+
+void test_is_ascii_utf8_cut_char_at_end_not_utf8(void **state) {
+    assert_int_equal(ascii_utf8_verdict("linea uno\ncaf\xC3"), 1);
+    assert_int_equal(ascii_utf8_verdict("linea uno\nabc\xE2\x82"), 1);
+}
+
 void test_is_ascii_utf8_fifo_rejected_without_blocking(void **state) {
     char path[PATH_MAX + 1];
     char msg[PATH_MAX + 64];
@@ -3843,6 +4016,8 @@ int main(void) {
         cmocka_unit_test(test_MergeAppendFile_fseek_fail),
         cmocka_unit_test(test_MergeAppendFile_fseek2_fail),
         cmocka_unit_test(test_MergeAppendFile_diff_ftell),
+        cmocka_unit_test(test_MergeAppendFile_fprintf_fail),
+        cmocka_unit_test(test_MergeAppendFile_fwrite_fail),
         cmocka_unit_test(test_MergeAppendFile_success),
 #endif
         // w_compress_gzfile
@@ -3914,6 +4089,10 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_missing_file, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_fifo_rejected_without_blocking, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_is_ascii_utf8_text_file, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_two_byte_char_before_final_lf, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_three_byte_char_at_end, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_bom_only, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_cut_char_at_end_not_utf8, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_is_ascii_utf8_fifo_rejected_without_blocking, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_fifo_in_root_only_dir_accepted, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_owner_fifo_in_own_dir_rejected, setup_nofollow, teardown_vetted),
@@ -4022,6 +4201,11 @@ int main(void) {
         cmocka_unit_test(test_w_win_dir_id),
         cmocka_unit_test(test_w_win_dir_id_missing),
         cmocka_unit_test(test_w_win_dir_id_file),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_lf_file_not_utf8, setup_ascii_utf8, teardown_ascii_utf8),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_crlf_file_not_utf8, setup_ascii_utf8, teardown_ascii_utf8),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_lf_file_utf8, setup_ascii_utf8, teardown_ascii_utf8),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_two_byte_char_before_final_lf, setup_ascii_utf8, teardown_ascii_utf8),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_three_byte_char_at_end, setup_ascii_utf8, teardown_ascii_utf8),
         cmocka_unit_test(test_w_compress_gzfile_win_network_path_skipped),
         cmocka_unit_test(test_unmerge_normalize_name_windows),
         cmocka_unit_test_setup_teardown(test_unmerge_windows_text_mode_bundle, setup_unmerge, teardown_unmerge),

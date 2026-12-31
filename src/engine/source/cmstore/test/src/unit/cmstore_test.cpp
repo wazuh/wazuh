@@ -759,8 +759,23 @@ TEST_F(CMStoreNSTest, DeleteResourceByUUID)
     auto store = makeStore();
 
     auto uuid = store->createResource("filter/del/0", cm::store::ResourceType::FILTER, makeFilterJson("filter/del/0"));
-    store->deleteResourceByUUID(uuid);
+    const auto deleted = store->deleteResourceByUUID(uuid);
+    EXPECT_EQ(deleted, std::make_tuple(std::string {"filter/del/0"}, cm::store::ResourceType::FILTER));
     EXPECT_FALSE(store->assetExistsByUUID(uuid));
+}
+
+// The answer is the name the resource has when it is deleted, whatever it was called before
+TEST_F(CMStoreNSTest, DeleteResourceByUUIDReturnsTheNameAfterARename)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+    store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid));
+
+    const auto deleted = store->deleteResourceByUUID(uuid);
+
+    EXPECT_EQ(deleted, std::make_tuple(std::string {"kv_b"}, cm::store::ResourceType::KVDB));
+    EXPECT_THROW(store->getKVDBByName("kv_b"), std::runtime_error);
 }
 
 TEST_F(CMStoreNSTest, DeleteNonexistentResourceThrows)
@@ -2458,7 +2473,8 @@ TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenamesIntegration)
     const auto uuid = validUUID();
     store->createResource("int_a", cm::store::ResourceType::INTEGRATION, makeIntegrationJson("int_a", uuid));
 
-    store->updateResourceByUUID(uuid, "int_b", makeIntegrationJson("int_b", uuid));
+    const auto previous = store->updateResourceByUUID(uuid, "int_b", makeIntegrationJson("int_b", uuid));
+    EXPECT_EQ(previous, std::make_tuple(std::string {"int_a"}, cm::store::ResourceType::INTEGRATION));
 
     EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::INTEGRATION), ::testing::ElementsAre("int_b"));
     EXPECT_EQ(store->getIntegrationByName("int_b").getUUID(), uuid);
@@ -2480,8 +2496,10 @@ TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenamesKVDB)
     const auto uuid = validUUID();
     store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
 
-    store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid));
+    const auto previous = store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid));
 
+    // The name the KVDB had: the caller has to refresh what it keeps under it
+    EXPECT_EQ(previous, std::make_tuple(std::string {"kv_a"}, cm::store::ResourceType::KVDB));
     EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_b"));
     EXPECT_EQ(store->getKVDBByName("kv_b").getUUID(), uuid);
     EXPECT_THROW(store->getKVDBByName("kv_a"), std::runtime_error);
@@ -2806,8 +2824,9 @@ TEST_F(CMStoreNSTest, UpdateResourceByUUIDSameNameUpdatesContent)
 
     auto content = makeKVDBJson("kv_a", uuid);
     content.setString("updated_value", "/content/key1");
-    store->updateResourceByUUID(uuid, "kv_a", content);
+    const auto previous = store->updateResourceByUUID(uuid, "kv_a", content);
 
+    EXPECT_EQ(previous, std::make_tuple(std::string {"kv_a"}, cm::store::ResourceType::KVDB));
     EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
     const auto kvdb = store->getKVDBByName("kv_a");
     std::string value;

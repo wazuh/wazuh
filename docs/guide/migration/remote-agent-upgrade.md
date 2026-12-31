@@ -15,13 +15,13 @@ The remote agent upgrade mechanism is preserved in 5.x. The same `PUT /agents/up
 | Agent-manager transport                      | Legacy protocol on port 1514, TCP or UDP selectable via `<protocol>`                         | An upgraded agent talks HTTPS to port `1517` (`<address>:1517/wazuh-manager`). `<protocol>` and the 4.x `<client><server><port>` are not read; the WPK installer aborts when that endpoint does not answer. The manager keeps serving 4.x agents on 1514 while `<remote><legacy><enabled>` is `yes` (the installer writes `yes`) |
 | Minimum agent version for 5.x remote upgrade | Not applicable (4.x managers only upgraded to 4.x)                                           | v4.14.0, older agents are rejected with `"Direct upgrade to v5.0.0 is not supported. Please upgrade to v4.14.x first"`                                                                                                                                                             |
 | `force` flag                                 | Bypasses same-version and version-exceeds-manager checks                                     | Same as before, but **cannot** bypass the intermediate version requirement                                                                                                                                                                                                         |
-| WPK delivery to the agent                    | Manager pushes the WPK to the agent through Remoted (open/write/close/sha1/upgrade commands) | Manager stores a `remote_upgrade` task in the Task Manager. `remoted`'s own task-polling thread delivers it to agents confirmed below v5.0.0 by pushing the WPK over the agent's existing session, using the same open/write/close/sha1/upgrade commands as 4.x. |
+| WPK delivery to the agent                    | Manager pushes the WPK to the agent through Remoted (lock_restart/open/write/close/sha1/upgrade commands) | Manager stores a `remote_upgrade` task in the Task Manager. `remoted`'s own task-polling thread delivers it to agents confirmed below v5.0.0 by pushing the WPK over the agent's existing session, using the same lock_restart/open/write/close/sha1/upgrade commands as 4.x. |
 | Upgrade result reporting                     | Agent reported success/failure back to the manager, which recorded it as the task's status   | No outcome is recorded: tasks stay `delivered` whether the push and the install succeed or not, and `tasks.db` has no `failed` status. A 4.x agent's result ack (`upgrade_update_status`) is logged by `remoted` (`WARNING` when the agent reports a failure), answered with `clear_upgrade_result`, and also passed to the Engine like any other agent event. A push failure the manager itself detects is retried and then logged by `remoted`. Follow progress through the reported agent version, the agent's log and `remoted`'s log — see [Delivery to agents below v5.0.0](#delivery-to-agents-below-v500) |
 | HTTPS `verification_mode` vs. upgrade target  | Not applicable (no HTTPS transport in 4.x)                                                    | Upgrading to v5.0.0+ while `remoted`'s `<remote><https><verification_mode>` is `certificate` or `full` (a `<ca>` without `<verification_mode>` counts as `certificate`) is rejected (error `1826`; repository path: unless `force` is set, `-F` in the CLI; custom-WPK path: unconditionally)       |
 | Manager trust anchor on the agent            | Not applicable (no TLS between agent and manager in 4.x)                                     | An agent upgraded to 5.x has no enrollment token to take an anchor from, so `remoted` pushes the manager's CA over the same upgrade channel, to `var/incoming/root-ca.pem`, before issuing `upgrade`. Controlled by `<remote><legacy><ca_delivery>` (default `yes`); never fails the upgrade. See [Trust anchor delivery](#trust-anchor-delivery-to-legacy-agents) |
 | Upgrading an agent below v5.0.0 with `<remote><legacy>` off | Not applicable | Rejected per agent (error `1828`, `The agent is below v5.0.0 and the manager's legacy delivery (remote.legacy.enabled) is disabled; the upgrade task could never be delivered.`), since only the legacy session can carry the WPK to it. Not overridable with `force`. An absent `<legacy>` block counts as off |
 | Remote upgrade of an agent connected over UDP | Supported | Not supported. `remoted` delivers the task only to agents connected over TCP; the task of an agent connected over UDP stays `pending` until it expires, with no `legacy_task_delivery:` line for that agent. See [Confirm the agents connect over TCP](#5-confirm-the-agents-connect-over-tcp) |
-| Custom WPK location                          | `file_path` could be any absolute path on the manager; the manager pushed that file directly | `file_path` must resolve to a file **directly inside** `/var/wazuh-manager/var/upgrade/` (symlinks followed, no subdirectory). A path elsewhere in `/var/wazuh-manager` is rejected with `The WPK file does not exist` (`1824`); the API refuses one outside `/var/wazuh-manager` before that, with `400` (`Invalid value for query parameter 'file_path': must match the 'wpk_path' format`). The agent now fetches the file by name from that directory, so a path outside it named a file the delivery side would never find |
+| Custom WPK location                          | `file_path` could be any absolute path on the manager; the manager pushed that file directly | `file_path` must resolve to a file **directly inside** `/var/wazuh-manager/var/upgrade/` (symlinks followed, no subdirectory). A path elsewhere in `/var/wazuh-manager` is rejected with `The WPK file does not exist` (`1824`); the API refuses one outside `/var/wazuh-manager` before that, with `400` (`Invalid value for query parameter 'file_path': must name a .wpk file directly in /var/wazuh-manager/var/upgrade, whose name has only ASCII letters, digits, '.', '_' and '-' and does not start with a dot`). The agent now fetches the file by name from that directory, so a path outside it named a file the delivery side would never find |
 | When `<remote>` changes take effect for upgrades | Read per request                                                                          | Read once when `wazuh-manager-modulesd` starts. Changing `<remote><legacy>` or `<remote><https><verification_mode>` needs modulesd restarted as well as remoted, or upgrade requests keep applying the previous value |
 | Manager-side upgrade configuration | `<agent-upgrade>` section, with `<enabled>` and `<wpk_repository>` | Moved into `<task-manager>` as `<upgrade_enabled>` and `<wpk_repository>`. **`<agent-upgrade>` is no longer a valid manager section and the schema rejects it** — a manager configuration still carrying one is refused with `Invalid configuration at '/agent-upgrade'` and the manager will not start. See [Configuration changes](#configuration-changes) below |
 | Manager-side upgrade socket | `queue/tasks/upgrade`, served by the agent-upgrade module of `wazuh-modulesd` | Served on the Task Manager's `queue/sockets/task-http.sock` as `POST /v1/agents/upgrade` and `POST /v1/agents/upgrade-custom`. `queue/tasks/upgrade` no longer exists |
@@ -217,7 +217,8 @@ API request or agent_upgrade binary (target: an agent below v5.0.0)
                             └─► remoted's own polling thread confirms the
                                     agent is still below v5.0.0 and pushes
                                     the WPK over the agent's existing 1514
-                                    session (open/write/close/sha1/upgrade)
+                                    session (lock_restart/open/write/close/
+                                    sha1/upgrade)
 ```
 
 ## Remote upgrade workflow in 5.x - 5.x agents
@@ -286,7 +287,7 @@ curl -k -X PUT "https://localhost:55000/agents/upgrade?agents_list=all&upgrade_v
 ### Delivery to agents below v5.0.0
 
 For agents below v5.0.0, `remoted` pushes the WPK bytes to the agent itself, with the same
-`open`/`write`/`close`/`sha1`/`upgrade` commands as 4.x (see
+`lock_restart`/`open`/`write`/`close`/`sha1`/`upgrade` commands as 4.x (see
 [`remoted.legacy_task_polling_interval`](../../ref/modules/remoted/configuration.md#remotedlegacy_task_polling_interval)):
 
 Only agents connected over TCP are served. An agent connected over UDP is skipped on every poll
@@ -301,7 +302,8 @@ For an agent that is served:
   most 100 entries, each kept for up to an hour) that later cycles pick up, so one unresponsive agent
   does not hold up the others.
 - **Failures a retry cannot fix** (a missing local WPK file, an installer that already ran and
-  reported failure) are not retried.
+  reported failure) are not retried, and neither is a lost answer to the final `upgrade` command:
+  the agent may already be running the installer, and a second push could install twice.
 
 Retried attempts are logged at `debug` level except the last, which is a `warning`; a task that runs
 out of attempts or ages out of the retry list is logged and dropped. Its row in `tasks.db` stays
@@ -399,10 +401,9 @@ is already present, the delivered copy is discarded instead. The upgraded agent 
 - `upgrade.log` says `cannot be validated: openssl was not found on this host` and how to recover.
 - `ossec.log` logs `(4126)` on every start until an anchor is installed, next to the generic
   `TLS verification is DISABLED (verification_mode=none).` warning.
-- Later remote upgrades of that agent abort at the installer's certificate trust check
-  (`upgrade_result` `2`) unless the OS trust store already verifies the manager's certificate: a
-  5.x agent with no anchor is not given the pass a 4.x one gets. The agent keeps running on its
-  current version.
+- Later remote upgrades of that agent proceed, and it keeps running unverified until an anchor is
+  installed. The manager sends its CA only when upgrading a 4.x agent, so the copy left in
+  `var/incoming` is the only one a later upgrade can install, and only once `openssl` is found.
 
 To recover an agent already upgraded this way, install the anchor with an enrollment token. The
 agent keeps its id and `client.keys`, and the step needs no `openssl` command:
@@ -425,8 +426,9 @@ agent keeps its id and `client.keys`, and the step needs no `openssl` command:
 Do not copy the file from `var/incoming` into place by hand or re-run the upgrade to pick it up. A
 hand-copied anchor does not get the ownership and marker `--certs-only` writes (see the
 [client module reference](../../ref/modules/client/README.md)). Once the agent runs 5.x the manager
-no longer delivers its CA, so installing `openssl` afterwards changes nothing for that agent; install
-it on the agents still waiting to be upgraded.
+no longer delivers its CA, so installing `openssl` afterwards only lets a later upgrade install the
+copy already in `var/incoming`; the token above is the way to install the anchor now. Install
+`openssl` on the agents still waiting to be upgraded.
 
 ### Certificate requirements
 
@@ -595,7 +597,7 @@ Use the custom upgrade method when the manager does not have access to the WPK r
 
 The custom WPK file must be placed **inside `/var/wazuh-manager/var/upgrade/` on the manager**, be readable by the `wazuh-manager` user, and — in a clustered deployment — exist in that directory on **every** node before triggering the upgrade.
 
-> **Changed in 5.x.** `file_path` used to accept any absolute path, because the manager pushed that file to the agent itself. The agent now fetches the WPK by *name* from the upgrade directory, so a path anywhere else names a file the delivery side would never find. Such a path is now rejected outright, rather than producing a task that fails later: with `The WPK file does not exist` (`1824`) when it is elsewhere in `/var/wazuh-manager`, and by the API with a `400` (`must match the 'wpk_path' format`) when it is outside it. Symlinks are resolved before the check, so a link inside the directory pointing outside it is rejected too.
+> **Changed in 5.x.** `file_path` used to accept any absolute path, because the manager pushed that file to the agent itself. The agent now fetches the WPK by *name* from the upgrade directory, so a path anywhere else names a file the delivery side would never find. Such a path is now rejected outright, rather than producing a task that fails later: with `The WPK file does not exist` (`1824`) when it is elsewhere in `/var/wazuh-manager`, and by the API with a `400` (`must name a .wpk file directly in /var/wazuh-manager/var/upgrade, whose name has only ASCII letters, digits, '.', '_' and '-' and does not start with a dot`) when it is outside it. Symlinks are resolved before the check, so a link inside the directory pointing outside it is rejected too.
 
 ### Via API
 

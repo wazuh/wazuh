@@ -207,6 +207,7 @@ target_link_libraries(builder_utest
 	schemf::mocks
 	cmstore::mocks
 	store::mocks
+	defs
 	defs::mocks
 	kvdbstore::mocks
 	geo::mocks

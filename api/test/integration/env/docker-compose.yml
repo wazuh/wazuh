@@ -6,7 +6,7 @@ services:
     image: integration_test_wazuh-manager
     hostname: wazuh-master
     ports:
-      - "55000:55000"
+      - "25000:55000"
     volumes:
       - api_security:/var/wazuh-manager/api/configuration/security
       - api_ssl:/etc/wazuh-manager/certs
@@ -22,7 +22,7 @@ services:
     image: integration_test_wazuh-manager
     hostname: wazuh-worker1
     ports:
-      - "55001:55000"
+      - "25001:55000"
     volumes:
       - api_security:/var/wazuh-manager/api/configuration/security
       - api_ssl:/etc/wazuh-manager/certs
@@ -40,7 +40,7 @@ services:
     image: integration_test_wazuh-manager
     hostname: wazuh-worker2
     ports:
-      - "55002:55000"
+      - "25002:55000"
     volumes:
       - api_security:/var/wazuh-manager/api/configuration/security
       - api_ssl:/etc/wazuh-manager/certs
@@ -182,7 +182,7 @@ services:
     ports:
       - "1514:1514"
       - "1515:1515"
-      - "55010:55000"
+      - "25010:55000"
     entrypoint:
       - /scripts/entrypoint.sh
     depends_on:

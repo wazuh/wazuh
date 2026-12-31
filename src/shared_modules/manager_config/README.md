@@ -105,6 +105,9 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   is a `#/definitions/host` (a host name of dot-separated labels — letters, digits, `-` and `_`, which container names
   carry — or an `ip`); every `indexer.hosts` entry is a `#/definitions/url` (`http://` or `https://`, a host name,
   IPv4 address or bracketed IPv6 address, an optional `:port` and path), so `https://` alone is refused.
+  Likewise for clusterd, a `cluster.nodes` entry may not be `localhost`, `0.0.0.0` or `127.0.1.1` (exact text, as
+  `check_cluster_config()` compares it): a `not` over an `enum`, which `xmlToJson` does not read, so the case
+  normalization of enums never turns `LOCALHOST` into a refused value.
 - **Durations and sizes stop where the readers would**: `w_parse_time()`, `w_parse_size()` and
   `Utils::parseStrToTime()` overflow on long digit strings (or throw, for `std::stol`), and the consumers keep the
   result in an `int` (`rids_closing_time` refuses more than `INT_MAX`, the task manager casts
@@ -228,8 +231,8 @@ $WAZUH_REPO/src/build/shared_modules/manager_config/tests/unit/manager_config_ut
 $TMP_PY_VENV/bin/python3 tests/parity.py schema/wazuh-manager.schema.json tests/vectors
 ```
 
-CI runs all three on every PR touching `src/shared_modules/manager_config/**` (except this README),
-`src/shared_modules/utils/managerConfDir.hpp`, the installer files the CLI suite executes (`gen_wazuh.sh`, `shared.sh`,
+CI runs all three on every PR touching `src/shared_modules/manager_config/**` (except this README and `COPYING`),
+`src/shared_modules/utils/managerConfDir.hpp`, `src/shared_modules/utils/systemCaBundle.hpp`, the installer files the CLI suite executes (`gen_wazuh.sh`, `shared.sh`,
 `inst-functions.sh`, `template-select.sh` and the seven generic templates `WriteManager()` reads — it
 validates the configuration the installer generates), the files the installer text-handling suite covers
 (`dist-detect.sh`, `src/init/tests/test_installer_text_tools.sh`, both `generic_wrapper.sh`) or the configure and

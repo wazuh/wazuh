@@ -78,6 +78,17 @@ configures that stop at cutover (integrations, email, syslog output, agentless, 
 OpenSCAP and CIS-CAT, syslog input, and the monitoring of the server's own host), each with the
 migration guide that rebuilds it. `import` prints the list again from the bundle.
 
+The list always ends with a reminder about custom rules, decoders and CDB lists: review what you
+keep under the 4.x manager's `etc/rules/`, `etc/decoders/` and `etc/lists/`, and anywhere else the
+`<ruleset>` block of its `ossec.conf` points, back it up before removing the 4.x installation, and
+migrate it by hand with the three guides the item names. It is a reminder, not an inventory. The
+tool does not read those directories: a 4.x installation ships files of its own there, and a
+customization can live inside one of them, so nothing tells the two apart without a copy of every
+4.x release. The item is therefore printed on every manager, an untouched one included. It names no
+file, and for content loaded from another path it only sends you to that `<ruleset>` block: the
+tool lists nothing from it. A bundle exported before the reminder existed does not carry it, and
+`import` adds nothing to what the bundle holds.
+
 The API password is read, in order, from `--api-password-file` (`-` for standard input), from
 `WAZUH_API_PASSWORD` or `WAZUH_MANAGER_API_PASSWORD` in the environment, from the
 `WAZUH_MANAGER_API_PASSWORD` the manager published in `/etc/wazuh-manager/export/credentials.env` when it generated
@@ -118,7 +129,8 @@ that they are in the groups the bundle lists for them. The registration date: `P
 accept one, so a migrated agent's `dateAdd` is the moment it was inserted. The agent's recorded
 version and operating system are not carried either, but those the manager refreshes from the
 agent's first keepalive. Agent labels and the 4.x `info` table were removed in 5.0. Rules, decoders
-and CDB lists are their own migration; see the guides for each.
+and CDB lists are their own migration: the review ends with a reminder about them, and the guides
+cover each.
 
 **SCA policy files** are carried when the group's `agent.conf` loads them: a `<policy>` under
 `<sca>` whose path is the agent's shared directory and the file name (`etc/shared/<file>` on Linux

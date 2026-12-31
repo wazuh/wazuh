@@ -6,6 +6,57 @@ DIR="/var/wazuh-manager"
 # The configuration directory is fixed, outside the installation directory.
 CONF_DIR="/etc/wazuh-manager"
 
+# The pids of the manager processes still running on this host, from /proc (no procps): run by
+# wazuh-manager, from ${DIR}. Told by the command line, not by exe or ns/, which a container without
+# CAP_SYS_PTRACE cannot read for a process that dropped its privileges. A process with more than one
+# NSpid belongs to a container on this host, not to this package.
+manager_pids() {
+    MANAGER_UID=$(id -u wazuh-manager 2> /dev/null) || return 0
+    for PROC_DIR in /proc/[0-9]*; do
+        PROC_CMD=""
+        { IFS= read -r PROC_CMD < "${PROC_DIR}/cmdline"; } 2> /dev/null || true
+        case "${PROC_CMD}" in
+            "${DIR}"/bin/*|"${DIR}"/framework/python/*) ;;
+            *) continue ;;
+        esac
+        PROC_EUID=""
+        PROC_NESTED=""
+        { while read -r KEY FIRST SECOND REST; do
+            case "${KEY}" in
+                Uid:) PROC_EUID="${SECOND}" ;;
+                NSpid:) PROC_NESTED="${SECOND}" ;;
+            esac
+        done < "${PROC_DIR}/status"; } 2> /dev/null || true
+        if [ "${PROC_EUID}" = "${MANAGER_UID}" ] && [ -z "${PROC_NESTED}" ]; then
+            echo "${PROC_DIR#/proc/}"
+        fi
+    done
+}
+
+# Ends what a failed stop left running: once its files are deleted nothing else can stop it, and it
+# would keep the listener ports from a later installation. The 30 s are those wazuh-manager-control
+# gives a daemon to end on its own.
+end_manager_processes() {
+    LEFT_PIDS=$(manager_pids)
+    [ -n "${LEFT_PIDS}" ] || return 0
+    echo "WARNING: the manager could not be stopped normally; ending its remaining processes." >&2
+    kill -15 ${LEFT_PIDS} > /dev/null 2>&1 || true
+    TRIES=0
+    while [ -n "${LEFT_PIDS}" ] && [ "${TRIES}" -lt 30 ]; do
+        sleep 1
+        TRIES=$((TRIES + 1))
+        LEFT_PIDS=$(manager_pids)
+    done
+    if [ -n "${LEFT_PIDS}" ]; then
+        kill -9 ${LEFT_PIDS} > /dev/null 2>&1 || true
+        sleep 1
+        LEFT_PIDS=$(manager_pids)
+    fi
+    if [ -n "${LEFT_PIDS}" ]; then
+        echo "WARNING: manager processes still running:" ${LEFT_PIDS} >&2
+    fi
+}
+
 case "$1" in
     upgrade|deconfigure)
 
@@ -20,16 +71,18 @@ case "$1" in
       fi
       # Check for systemd
       if command -v systemctl > /dev/null 2>&1 && systemctl > /dev/null 2>&1 && systemctl is-active --quiet wazuh-manager > /dev/null 2>&1; then
-          systemctl stop wazuh-manager > /dev/null 2>&1
+          systemctl stop wazuh-manager > /dev/null 2>&1 || true
       # Check for SysV
       elif command -v service > /dev/null 2>&1; then
           case "$(service wazuh-manager status 2>/dev/null)" in
-              *running*) service wazuh-manager stop > /dev/null 2>&1 ;;
+              *running*) service wazuh-manager stop > /dev/null 2>&1 || true ;;
           esac
       fi
       if [ -x ${DIR}/bin/wazuh-manager-control ]; then
           ${DIR}/bin/wazuh-manager-control stop > /dev/null 2>&1 || true
       fi
+      # A stop that failed does not fail the removal, but nothing may outlive the files deleted below.
+      end_manager_processes
 
       # Purging files
       rm -rf ${DIR}/queue/*
@@ -69,7 +122,7 @@ case "$1" in
 
     failed-upgrade)
       if [ -f ${DIR}/bin/wazuh-manager-control ]; then
-	       ${DIR}/bin/wazuh-manager-control stop > /dev/null 2>&1
+	       ${DIR}/bin/wazuh-manager-control stop > /dev/null 2>&1 || true
       fi
     ;;
 

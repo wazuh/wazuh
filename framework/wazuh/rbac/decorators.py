@@ -429,8 +429,14 @@ async def async_list_handler(result: Awaitable[Any], **kwargs):
     return list_handler(result, **kwargs)
 
 
+def _denied_message(res_id: str, actions: list = None) -> str:
+    """Text of a 4000 error: the resource type and the actions the request needed on it."""
+    message = f'Resource type: {res_id}'
+    return f'{message}, action: {", ".join(actions)}' if actions else message
+
+
 def list_handler(result: AffectedItemsWazuhResult, original: dict = None, allowed: dict = None, target: dict = None,
-                 add_denied: bool = False, **post_proc_kwargs: dict) -> AffectedItemsWazuhResult:
+                 add_denied: bool = False, actions: list = None, **post_proc_kwargs: dict) -> AffectedItemsWazuhResult:
     """Post processor for framework list responses with affected items and optional denied items.
 
     Parameters
@@ -445,6 +451,8 @@ def list_handler(result: AffectedItemsWazuhResult, original: dict = None, allowe
         Name of the input parameters used to calculate resource access.
     add_denied : bool
         Flag to add denied permissions to answer.
+    actions : list
+        Actions exposed by the framework function, named in the denied items.
     post_proc_kwargs : dict
         Additional kwargs used in post-processing.
 
@@ -460,7 +468,8 @@ def list_handler(result: AffectedItemsWazuhResult, original: dict = None, allowe
                 denied = {int(i) if i.isdigit() else i for i in denied}
             for denied_item in denied:
                 result.add_failed_item(id_=denied_item,
-                                       error=WazuhPermissionError(4000, extra_message=f'Resource type: {res_id}',
+                                       error=WazuhPermissionError(4000,
+                                                                  extra_message=_denied_message(res_id, actions),
                                                                   ids=denied))
     if not add_denied or post_proc_kwargs.get('force'):
         # Apply post processing exclusion/default values if the main resource was not explicit or
@@ -529,7 +538,7 @@ def expose_resources(actions: list = None, resources: list = None, post_proc_fun
                         if res_id in integer_resources:
                             denied = {int(i) if i.isdigit() else i for i in denied}
                         raise WazuhPermissionError(4000,
-                                                   extra_message=f'Resource type: {res_id}',
+                                                   extra_message=_denied_message(res_id, actions),
                                                    ids=denied, title="Permission Denied")
                     else:
                         if target_param != '*':
@@ -547,7 +556,7 @@ def expose_resources(actions: list = None, resources: list = None, post_proc_fun
                 return result
             else:
                 return post_proc_func(result, original=original_kwargs, allowed=allow, target=target_params,
-                                      add_denied=add_denied, **post_proc_kwargs)
+                                      add_denied=add_denied, actions=actions, **post_proc_kwargs)
         wrapper.__wazuh_exposed__ = True
         return wrapper
 
@@ -659,7 +668,8 @@ def require_role_action(action: str, role_ids) -> None:
     if denied:
         # The ids of a raised exception are not rendered in the API response, so the message names them.
         missing = ', '.join(f'role:id:{role_id}' for role_id in sorted(denied, key=int))
-        raise WazuhPermissionError(4000, extra_message=f'Resource type: role:id, resources: {missing}',
+        raise WazuhPermissionError(4000,
+                                   extra_message=f"{_denied_message('role:id', [action])}, resources: {missing}",
                                    ids={int(role_id) for role_id in denied}, title="Permission Denied")
 
 
@@ -683,7 +693,9 @@ def require_every_role_update() -> None:
 
     if rbac.get()['rbac_mode'] == 'white' and \
             rbac.get().get('security:update', dict()).get('role:id:*') != 'allow':
-        raise WazuhPermissionError(4000, extra_message='Resource type: role:id, resource: role:id:*',
+        raise WazuhPermissionError(4000,
+                                   extra_message=f"{_denied_message('role:id', ['security:update'])}, "
+                                                 "resource: role:id:*",
                                    title="Permission Denied")
 
 

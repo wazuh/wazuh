@@ -210,7 +210,7 @@ agent older than v5.0.0 is refused with error `1761`.
 The group variants, `PUT /agents/group/{group_id}/restart` and `/reload`, first list the group's agents
 and then act on that list, so they need three actions: `group:read` over the group, `agent:read` over
 its agents and `agent:restart` (or `agent:reload`) over them. Without `group:read` they answer `403`
-(`Resource type: group:id`), whatever the other two grant. The list keeps only the agents the caller
+(`Resource type: group:id, action: group:read`), whatever the other two grant. The list keeps only the agents the caller
 can read, so with `group:read` but no `agent:read` the request answers `200` with error `0` and no
 affected items ("Restart command was not sent to any agent", or "Reload …"): nothing was sent, though
 the answer is not an error.
@@ -277,7 +277,7 @@ not an escalation, but grant `users_admin` only to whom you would trust with rem
 | `wazuh_indexer_readonly` | `user_name` is `wazuh-readonly` |
 | `wazuh_indexer_demo` | `user_name` is `wazuh-demo` |
 
-These reserved rules are evaluated only for the `wazuh-internal-client` user (ID 2); rules created through the API
+All five use `FIND`, which matches the key and value at any depth of the context. These reserved rules are evaluated only for the `wazuh-internal-client` user (ID 2); rules created through the API
 apply to any user with `allow_run_as`.
 
 ---

@@ -160,6 +160,15 @@ typedef struct {
     w_macos_log_procceses_t processes;  ///< Related `log` processes information
     char * current_settings;            ///< Stores `log stream` full command.
     bool store_current_settings;        ///< True if current_settings is stored in vault
+    bool restartable;                   ///< True if `log` started at startup, so it is restarted when it dies
+    time_t started_at;                  ///< Monotonic time of the last `log` start
+    time_t next_restart;                ///< Monotonic time of the next restart, 0 if none is scheduled
+    unsigned int restart_delay;         ///< Seconds waited before the last scheduled restart
+    bool restarted;                     ///< True once `log` was restarted, so its data was valid before a new error
+    bool log_error;                     ///< True after a `log:` line before the first event
+    bool error_restarted;               ///< True while the running `log` was restarted after a `log:` error
+    bool error_retry;                   ///< True while `log` keeps dying after `log:` errors, so restarts are spaced out
+    bool restart_streak;                ///< True from the second failure in a row until a run of MACOS_LOG_HEALTHY_RUN_S
 } w_macos_log_config_t;
 
 /* -- journal log format specific configuration -- */

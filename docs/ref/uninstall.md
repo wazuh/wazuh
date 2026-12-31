@@ -38,6 +38,10 @@ too. The CA's private key
 `ca/root-ca.key.save` and `local.env.save` are among them. The manager never reads a `.save` file; delete those
 two when you no longer need them. The user and the group are left untouched.
 
+Both commands stop the manager first. If it cannot be stopped normally, the removal goes on: it prints
+`WARNING: the manager could not be stopped normally; ending its remaining processes.`, sends them `SIGTERM`, waits up
+to 30 seconds and kills those still running before it deletes the files.
+
 Only the latest `.save` set survives. Each removal first deletes every `.save` file already in
 `/etc/wazuh-manager` and `/var/wazuh-manager/api`, then renames the current files. If you reinstall from
 this state, the new installation issues its own CA. A later `--remove` then replaces the earlier

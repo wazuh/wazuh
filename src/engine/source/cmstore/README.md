@@ -226,9 +226,9 @@ Read-write interface extending `ICMStoreNSReader`:
 class ICMstoreNS : public ICMStoreNSReader {
     virtual std::string createResource(const std::string& name, ResourceType type, const json::Json& content) = 0;
     virtual void updateResourceByName(const std::string& name, ResourceType type, const json::Json& content) = 0;
-    virtual void updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content) = 0;
+    virtual std::tuple<std::string, ResourceType> updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content) = 0;
     virtual void deleteResourceByName(const std::string& name, ResourceType type) = 0;
-    virtual void deleteResourceByUUID(const std::string& uuid) = 0;
+    virtual std::tuple<std::string, ResourceType> deleteResourceByUUID(const std::string& uuid) = 0;
     virtual void upsertPolicy(const dataType::Policy& policy) = 0;
     virtual void deletePolicy() = 0;
 };
@@ -258,6 +258,7 @@ class ICMstoreNS : public ICMStoreNSReader {
 - **Constructor**: Takes `NamespaceId`, storage path, and outputs path. Loads or rebuilds the UUID cache on startup.
 - **Resource writes**: resolve the file path (validates the name) → take the exclusive lock → check the cache (name, UUID) → write the file → update the cache → flush `cache_ns.json`. `createResource()` refuses a name whose file already exists, because `/`→`_` folding can map two names to one file.
 - **Updates**: `updateResourceByName()` and `updateResourceByUUID()` require the content's `/id` to match the stored UUID.
+- **What a change by UUID applied to**: `updateResourceByUUID()` and `deleteResourceByUUID()` return the name and type the resource had, resolved under the same lock as the change. A caller that keeps something per resource name (`cmcrud` invalidates the loaded KVDB) uses this answer and not a lookup made before the call: another request can rename or replace the resource between the two.
 - **Renames**: `updateResourceByUUID(uuid, name, content)` with a `name` other than the stored one renames an integration or a KVDB (a decoder, filter or output answers `Resource of type '<type>' cannot be renamed`). The new name must be free for the type and its file must not belong to another resource; a regular file holding the resource's own `/id` is the remainder of an interrupted rename and is written over. As in `createResource()`, existence follows links: a link to an existing file is in the way, a dangling link counts as absent and is written through. The order is: write the new file → point the cache at the new name and flush `cache_ns.json` → delete the old file. A failed write, flush or delete restores the cache and removes the new file (never when the new name folds to the old file), so the stored name and file stay as they were. A process that dies between steps leaves the resource readable: before the flush the new file is a leftover that a retry writes over, after it the old file is. If deleting the old file and flushing the restored cache both fail, the rename is kept, because `cache_ns.json` already names the new file.
 - **UUID handling**: `upsertUUID()` takes the JSON object, validates an existing `/id` or generates a UUIDv4 and writes it into the content.
 - **Path mapping**: Resource names of every type have `/` replaced with `_` for the file name, which must pass `fileutils::isValidFileName()` (no traversal, no control characters, at most 255 bytes). The type determines the subdirectory (`decoders/`, `filters/`, `outputs/`, `integrations/`, `kvdbs/`).

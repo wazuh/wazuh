@@ -73,6 +73,7 @@ class HttpsClientFacade final
         bool submitSyncSessionFile(const char* sessionId, const char* filePath, uint64_t size);
         void notifyNow();
         void setConfigHash(const char* configHash);
+        void configApplyFailed(const char* configHash);
         bool setAgentIdentity(const char* agentId, const char* keyHex);
         hc_conn_state_t state() const;
 
@@ -109,6 +110,7 @@ class HttpsClientFacade final
         CaPublicationState m_caPublication;
         ClusterIdentity m_cluster;
         TaskIdStoreAdapter m_taskStore;
+        TaskReadinessAdapter m_taskReadiness;
         VdOffsetStoreAdapter m_vdOffsetStore;
         // Wakes the control loop so it publishes AUTH_ERROR / recovers promptly.
         // The wake lambda runs later, so referencing m_controlWaiter (declared

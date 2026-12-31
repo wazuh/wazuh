@@ -298,7 +298,7 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 self.db_connector.close()
         return processed_messages
 
-    def load_information_from_file(self, file):
+    def load_information_from_file(self, file, blob_name: str):
         raise NotImplementedError
 
     def process_blob(self, blob):
@@ -323,7 +323,12 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 content_type = Message()
                 content_type['Content-Type'] = blob.content_type or ''
                 encoding = content_type.get_content_charset('utf-8')
-                events = self.load_information_from_file(TextIOWrapper(file, encoding=encoding))
+                # Lines end only at \n, so a \r inside a value does not split its line
+                text = TextIOWrapper(file, encoding=encoding, newline='\n')
+                for _ in text:
+                    pass
+                text.seek(0)
+                events = self.load_information_from_file(text, blob.name)
                 if first_event := next(events, None):
                     with self.initialize_socket():
                         for event in chain([first_event], events):
@@ -334,5 +339,7 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 self.bucket.delete_blob(blob.name)
         except google_exceptions.NotFound:
             self.logger.warning(f'Unable to find "{blob.name}" in {self.bucket_name}')
+        except (LookupError, ValueError) as error:
+            self.logger.warning(f'Unable to decode "{blob.name}" in {self.bucket_name}: {error}')
 
         return num_events
