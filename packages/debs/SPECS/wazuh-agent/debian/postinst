@@ -42,7 +42,7 @@ case "$1" in
         ${SCRIPTS_DIR}/add_localfiles.sh ${DIR} >> ${DIR}/etc/ossec.conf
     else
         ${SCRIPTS_DIR}/gen_ossec.sh conf agent ${OS} ${VER} ${DIR} > ${DIR}/etc/ossec.conf.new
-        chmod 660 ${DIR}/etc/ossec.conf.new
+        chmod 640 ${DIR}/etc/ossec.conf.new
     fi
 
     # For the etc dir

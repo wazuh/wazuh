@@ -25,7 +25,7 @@ full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_e
 /Library/Ossec/etc/localtime,root,wazuh,640,file,-rw-r-----,,
 /Library/Ossec/etc/ossec.conf,root,wazuh,640,file,-rw-r-----,,
 /Library/Ossec/etc/local_internal_options.conf,root,wazuh,640,file,-rw-r-----,,
-/Library/Ossec/etc/client.keys,root,wazuh,640,file,-rw-r-----,,
+/Library/Ossec/etc/client.keys,wazuh,wazuh,640,file,-rw-r-----,,
 /Library/Ossec/etc/shared/cis_win2012r2_memberL1_rcl.txt,root,wazuh,660,file,-rw-rw----,,
 /Library/Ossec/etc/shared/win_audit_rcl.txt,root,wazuh,660,file,-rw-rw----,,
 /Library/Ossec/etc/shared/rootkit_trojans.txt,root,wazuh,660,file,-rw-rw----,,

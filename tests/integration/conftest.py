@@ -5,6 +5,7 @@ This program is free software; you can redistribute it and/or modify it under th
 """
 
 import os
+import shutil
 import subprocess
 import pytest
 import sys
@@ -282,6 +283,27 @@ def file_monitoring(request):
 
     truncate_file(file_to_monitor)
     logger.debug(f"Trucanted {file_to_monitor}")
+
+
+@pytest.fixture()
+def write_client_keys():
+    """Return a function that replaces the agent's client.keys.
+
+    On Linux the file belongs to the service account inside the sticky etc/, where fs.protected_regular=2 stops
+    even root from opening it with O_CREAT, so it is written to a temporary file and renamed.
+    """
+    def write(content: str = '') -> None:
+        if sys.platform == WINDOWS:
+            file.write_file(WAZUH_CLIENT_KEYS_PATH, content)
+            return
+
+        temporary_path = f'{WAZUH_CLIENT_KEYS_PATH}.tmp'
+        file.write_file(temporary_path, content)
+        os.chmod(temporary_path, 0o640)
+        shutil.chown(temporary_path, 'wazuh', 'wazuh')
+        os.replace(temporary_path, WAZUH_CLIENT_KEYS_PATH)
+
+    return write
 
 
 def truncate_monitored_files_implementation() -> None:

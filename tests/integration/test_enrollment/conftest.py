@@ -8,7 +8,7 @@ import os
 import sys
 
 from wazuh_testing.constants.daemons import AGENT_DAEMON
-from wazuh_testing.constants.paths.configurations import WAZUH_CLIENT_KEYS_PATH, DEFAULT_AUTHD_PASS_PATH
+from wazuh_testing.constants.paths.configurations import DEFAULT_AUTHD_PASS_PATH
 from wazuh_testing.tools.simulators.authd_simulator import AuthdSimulator
 from wazuh_testing.utils.file import write_file, remove_file
 from wazuh_testing.utils.services import control_service
@@ -38,14 +38,14 @@ def restart_agentd(test_metadata):
 
 
 @pytest.fixture()
-def set_keys(test_metadata):
+def set_keys(test_metadata, write_client_keys):
     """
     Writes the keys file with the content defined in the configuration.
     Args:
         test_metadata (dict): Current test case metadata.
     """
     for key in test_metadata.get('pre_existent_keys', []):
-        write_file(WAZUH_CLIENT_KEYS_PATH, key)
+        write_client_keys(key)
 
 
 @pytest.fixture()
