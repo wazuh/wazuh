@@ -19,6 +19,7 @@
 #endif
 
 #include <windows.h>
+#include <sddl.h>
 #include <tlhelp32.h>
 #include <pcre2.h>
 #include <stdarg.h>
@@ -1078,6 +1079,19 @@ int installer_is_drive_root(const wchar_t *dir)
         len--;
     }
     return !wmemchr(dir, L'\\', len);
+}
+
+int installer_secure_folder(const wchar_t *dir)
+{
+    PSECURITY_DESCRIPTOR sd;
+    BOOL ok;
+
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(INSTALLER_FOLDER_SDDL, SDDL_REVISION_1, &sd, NULL)) {
+        return -1;
+    }
+    ok = SetFileSecurityW(dir, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
+    LocalFree(sd);
+    return ok ? 0 : -1;
 }
 
 static const wchar_t *const SAVED_FILES[] = {L"installer.log"};
