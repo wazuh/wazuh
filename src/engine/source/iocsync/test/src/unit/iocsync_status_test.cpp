@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -110,6 +111,34 @@ std::size_t countRecords(const base::test::LogCapture& capture, logging::Level l
         }
     }
     return count;
+}
+
+/// The sync of hash_md5 was cut short by a stop: one abort INFO holding every text of @p fragments, no WARNING of
+/// a failed step, no ERROR, and the type reported FAILED.
+void expectOnlyTheAbort(const IocSync& sync,
+                        const base::test::LogCapture& capture,
+                        const std::vector<std::string>& fragments)
+{
+    const std::string_view abortLine {"[IOC::Sync] Synchronization aborted for IOC type 'hash_md5' by the shutdown: "};
+
+    EXPECT_EQ(countRecords(capture, logging::Level::Warn, "[IOC::Sync] Failed to"), 0U);
+    EXPECT_TRUE(capture.records(logging::Level::Err).empty());
+    EXPECT_EQ(countRecords(capture, logging::Level::Info, abortLine), 1U);
+    for (const auto& record : capture.records(logging::Level::Info))
+    {
+        if (record.message.find(abortLine) == std::string::npos)
+        {
+            continue;
+        }
+        for (const auto& fragment : fragments)
+        {
+            EXPECT_NE(record.message.find(fragment), std::string::npos) << record.message;
+        }
+    }
+
+    const auto status = sync.getIocStatus();
+    ASSERT_EQ(status.size(), 1U);
+    EXPECT_EQ(status[0].status, base::SyncStatus::FAILED);
 }
 
 const std::string MD5_DB {ioc::kvdb::details::getDbNameFromType("hash_md5")};
@@ -472,6 +501,41 @@ TEST_F(IocSyncStatusTest, ThirdConsecutiveFailureLogsOneError)
     }
 }
 
+// A stop that lands on what would have been the third failure of a streak is an abort: no ERROR, nothing counted.
+TEST_F(IocSyncStatusTest, StopOnTheThirdFailureLogsOnlyTheAbort)
+{
+    auto sync = createWithState(stateWith({"hash_md5"}, ""));
+
+    for (int cycle = 1; cycle <= 2; ++cycle)
+    {
+        nextCycle();
+        expectCycle({{"hash_md5", "newhash"}});
+        EXPECT_CALL(*kvdb, add(_)).Times(1);
+        EXPECT_CALL(*indexer, streamIocsByType(_, _, _, _)).WillOnce(Throw(std::runtime_error("indexer timeout")));
+        EXPECT_CALL(*kvdb, remove(_)).Times(1);
+        sync->synchronize();
+    }
+    ASSERT_EQ(sync->consecutiveFailures("hash_md5"), 2U);
+
+    nextCycle();
+    expectCycle({{"hash_md5", "newhash"}});
+    EXPECT_CALL(*kvdb, add(_)).Times(1);
+    EXPECT_CALL(*indexer, streamIocsByType(_, _, _, _))
+        .WillOnce(
+            [&sync](auto&&...) -> std::optional<std::size_t>
+            {
+                sync->requestShutdown();
+                throw std::runtime_error("indexer connector shutting down");
+            });
+    EXPECT_CALL(*kvdb, remove(_)).Times(1);
+
+    base::test::LogCapture capture;
+    sync->synchronize();
+
+    expectOnlyTheAbort(*sync, capture, {"': indexer connector shutting down"});
+    EXPECT_EQ(sync->consecutiveFailures("hash_md5"), 2U);
+}
+
 // A type that holds a version and whose database still exists keeps using it: the ERROR says so.
 TEST_F(IocSyncStatusTest, EscalationNamesThePreviousVersion)
 {
@@ -637,6 +701,15 @@ struct EscalationCase
 void PrintTo(const EscalationCase& c, std::ostream* os)
 {
     *os << c.name;
+}
+
+/// Extra check of the rows that stop the manager inside the step that then fails.
+std::function<void(IocSync&, const base::test::LogCapture&)> abortedByTheShutdown(std::vector<std::string> fragments)
+{
+    return [fragments = std::move(fragments)](IocSync& sync, const base::test::LogCapture& capture)
+    {
+        expectOnlyTheAbort(sync, capture, fragments);
+    };
 }
 
 class IocSyncEscalationTest
@@ -870,7 +943,73 @@ INSTANTIATE_TEST_SUITE_P(
                                     });
                             EXPECT_CALL(c.kvdb, remove(StartsWith("iocsync_"))).Times(1);
                         },
-                        1},
+                        1,
+                        "",
+                        abortedByTheShutdown({"by the shutdown: Failed to download IOCs to database 'iocsync_hash_md5_",
+                                              "': indexer connector shutting down"})},
+        EscalationCase {"StopDuringEnsureTarget",
+                        "oldhash",
+                        ONE_REMOTE_1,
+                        ONE_REMOTE_2,
+                        1,
+                        [](CauseContext& c)
+                        {
+                            expectTypesReached(c);
+                            expectDownload(c, 3);
+                            EXPECT_CALL(c.kvdb, isRegistered(MD5_DB)).WillOnce(Return(false));
+                            EXPECT_CALL(c.kvdb, add(MD5_DB))
+                                .WillOnce(
+                                    [&sync = c.sync](auto&&...)
+                                    {
+                                        sync.requestShutdown();
+                                        throw std::runtime_error("disk full");
+                                    });
+                            EXPECT_CALL(c.kvdb, remove(StartsWith("iocsync_"))).Times(1);
+                        },
+                        1,
+                        "",
+                        abortedByTheShutdown({"by the shutdown: Failed to ensure target database '", "': disk full"})},
+        EscalationCase {"StopDuringHotSwap",
+                        "oldhash",
+                        ONE_REMOTE_1,
+                        ONE_REMOTE_2,
+                        1,
+                        [](CauseContext& c)
+                        {
+                            expectTypesReached(c);
+                            expectDownload(c, 3);
+                            EXPECT_CALL(c.kvdb, isRegistered(MD5_DB)).WillOnce(Return(true));
+                            EXPECT_CALL(c.kvdb, hotSwap(_, MD5_DB))
+                                .WillOnce(
+                                    [&sync = c.sync](auto&&...)
+                                    {
+                                        sync.requestShutdown();
+                                        throw std::runtime_error("swap failed");
+                                    });
+                            EXPECT_CALL(c.kvdb, remove(StartsWith("iocsync_"))).Times(1);
+                        },
+                        1,
+                        "",
+                        abortedByTheShutdown({"by the shutdown: swap failed"})},
+        EscalationCase {"StopDuringEmptinessCheck",
+                        "oldhash",
+                        ONE_REMOTE_1,
+                        {{"hash_md5", "oldhash"}},
+                        1,
+                        [](CauseContext& c)
+                        {
+                            expectTypesReached(c);
+                            EXPECT_CALL(c.kvdb, isEmpty(MD5_DB))
+                                .WillOnce(
+                                    [&sync = c.sync](auto&&...) -> bool
+                                    {
+                                        sync.requestShutdown();
+                                        throw std::runtime_error("RocksDB error");
+                                    });
+                        },
+                        1,
+                        "",
+                        abortedByTheShutdown({"by the shutdown: RocksDB error"})},
         EscalationCase {"StopDuringIocIndexCheck",
                         "oldhash",
                         TWO_REMOTE_1,
