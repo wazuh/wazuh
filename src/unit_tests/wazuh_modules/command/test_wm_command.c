@@ -1090,6 +1090,95 @@ void test_read_scheduling_interval_configuration(void **state) {
     assert_int_equal(module_data->scan_config.scan_wday, -1);
 }
 
+void test_read_timeout_decimal(void **state) {
+    const char *string =
+        "<disabled>no</disabled>\n"
+        "<tag>test</tag>\n"
+        "<command>/bin/bash /root/script.sh</command>\n"
+        "<timeout>10</timeout>\n"
+        "<skip_verification>yes</skip_verification>"
+    ;
+    test_structure *test = *state;
+    test->nodes = string_to_xml_node(string, &(test->xml));
+    assert_int_equal(wm_command_read(test->nodes, test->module, 0), 0);
+    wm_command_t *module_data = (wm_command_t*)test->module->data;
+    assert_int_equal(module_data->timeout, 10);
+}
+
+void test_read_timeout_leading_zero(void **state) {
+    const char *string =
+        "<disabled>no</disabled>\n"
+        "<tag>test</tag>\n"
+        "<command>/bin/bash /root/script.sh</command>\n"
+        "<timeout>010</timeout>\n"
+        "<skip_verification>yes</skip_verification>"
+    ;
+    test_structure *test = *state;
+    test->nodes = string_to_xml_node(string, &(test->xml));
+    assert_int_equal(wm_command_read(test->nodes, test->module, 0), 0);
+    wm_command_t *module_data = (wm_command_t*)test->module->data;
+    assert_int_equal(module_data->timeout, 10);
+}
+
+void test_read_timeout_leading_zero_not_octal(void **state) {
+    const char *string =
+        "<disabled>no</disabled>\n"
+        "<tag>test</tag>\n"
+        "<command>/bin/bash /root/script.sh</command>\n"
+        "<timeout>090</timeout>\n"
+        "<skip_verification>yes</skip_verification>"
+    ;
+    test_structure *test = *state;
+    test->nodes = string_to_xml_node(string, &(test->xml));
+    assert_int_equal(wm_command_read(test->nodes, test->module, 0), 0);
+    wm_command_t *module_data = (wm_command_t*)test->module->data;
+    assert_int_equal(module_data->timeout, 90);
+}
+
+void test_read_timeout_hexadecimal(void **state) {
+    const char *string =
+        "<disabled>no</disabled>\n"
+        "<tag>test</tag>\n"
+        "<command>/bin/bash /root/script.sh</command>\n"
+        "<timeout>0x10</timeout>\n"
+        "<skip_verification>yes</skip_verification>"
+    ;
+    test_structure *test = *state;
+    expect_string(__wrap__merror, formatted_msg, "Invalid content for tag 'timeout' at module 'command'.");
+    test->nodes = string_to_xml_node(string, &(test->xml));
+    assert_int_equal(wm_command_read(test->nodes, test->module, 0), -1);
+}
+
+void test_read_interval_leading_zero(void **state) {
+    const char *string =
+        "<disabled>no</disabled>\n"
+        "<tag>test</tag>\n"
+        "<command>/bin/bash /root/script.sh</command>\n"
+        "<interval>010s</interval>\n"
+        "<skip_verification>yes</skip_verification>"
+    ;
+    test_structure *test = *state;
+    test->nodes = string_to_xml_node(string, &(test->xml));
+    assert_int_equal(wm_command_read(test->nodes, test->module, 0), 0);
+    wm_command_t *module_data = (wm_command_t*)test->module->data;
+    assert_int_equal(module_data->scan_config.interval, 10);
+}
+
+void test_read_interval_leading_zero_not_octal(void **state) {
+    const char *string =
+        "<disabled>no</disabled>\n"
+        "<tag>test</tag>\n"
+        "<command>/bin/bash /root/script.sh</command>\n"
+        "<interval>08s</interval>\n"
+        "<skip_verification>yes</skip_verification>"
+    ;
+    test_structure *test = *state;
+    test->nodes = string_to_xml_node(string, &(test->xml));
+    assert_int_equal(wm_command_read(test->nodes, test->module, 0), 0);
+    wm_command_t *module_data = (wm_command_t*)test->module->data;
+    assert_int_equal(module_data->scan_config.interval, 8);
+}
+
 void test_validate_command_checksums_success(void **state) {
     wm_command_t *command = *state;
 
@@ -1380,7 +1469,13 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_read_scheduling_monthday_configuration, setup_test_read, teardown_test_read),
         cmocka_unit_test_setup_teardown(test_read_scheduling_weekday_configuration, setup_test_read, teardown_test_read),
         cmocka_unit_test_setup_teardown(test_read_scheduling_daytime_configuration, setup_test_read, teardown_test_read),
-        cmocka_unit_test_setup_teardown(test_read_scheduling_interval_configuration, setup_test_read, teardown_test_read)
+        cmocka_unit_test_setup_teardown(test_read_scheduling_interval_configuration, setup_test_read, teardown_test_read),
+        cmocka_unit_test_setup_teardown(test_read_timeout_decimal, setup_test_read, teardown_test_read),
+        cmocka_unit_test_setup_teardown(test_read_timeout_leading_zero, setup_test_read, teardown_test_read),
+        cmocka_unit_test_setup_teardown(test_read_timeout_leading_zero_not_octal, setup_test_read, teardown_test_read),
+        cmocka_unit_test_setup_teardown(test_read_timeout_hexadecimal, setup_test_read, teardown_test_read),
+        cmocka_unit_test_setup_teardown(test_read_interval_leading_zero, setup_test_read, teardown_test_read),
+        cmocka_unit_test_setup_teardown(test_read_interval_leading_zero_not_octal, setup_test_read, teardown_test_read)
     };
     const struct CMUnitTest tests_validate_command_checksums[] = {
         cmocka_unit_test_setup_teardown(test_validate_command_checksums_success, setup_test_checksum, teardown_test_checksum),

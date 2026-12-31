@@ -304,6 +304,61 @@ void test_sched_scan_read_wrong_interval(void **state) {
     assert_int_equal(ret, -1);
 }
 
+void test_sched_scan_read_interval_leading_zero_seconds(void **state) {
+    test_structure *test = ( test_structure *) *state;
+    sched_scan_init(test->scan_config);
+    xml_node **nodes = test->nodes;
+    nodes[0]->element = strdup("interval");
+    nodes[0]->content = strdup("010s");
+    int ret = sched_scan_read(test->scan_config, nodes, "TEST_MODULE");
+    assert_int_equal(ret, 0);
+    assert_int_equal(test->scan_config->interval, 10);
+}
+
+void test_sched_scan_read_interval_leading_zero_minutes(void **state) {
+    test_structure *test = ( test_structure *) *state;
+    sched_scan_init(test->scan_config);
+    xml_node **nodes = test->nodes;
+    nodes[0]->element = strdup("interval");
+    nodes[0]->content = strdup("010m");
+    int ret = sched_scan_read(test->scan_config, nodes, "TEST_MODULE");
+    assert_int_equal(ret, 0);
+    assert_int_equal(test->scan_config->interval, 600);
+}
+
+void test_sched_scan_read_interval_leading_zero_no_unit(void **state) {
+    test_structure *test = ( test_structure *) *state;
+    sched_scan_init(test->scan_config);
+    xml_node **nodes = test->nodes;
+    nodes[0]->element = strdup("interval");
+    nodes[0]->content = strdup("010");
+    int ret = sched_scan_read(test->scan_config, nodes, "TEST_MODULE");
+    assert_int_equal(ret, 0);
+    assert_int_equal(test->scan_config->interval, 10);
+}
+
+void test_sched_scan_read_interval_leading_zero_not_octal(void **state) {
+    test_structure *test = ( test_structure *) *state;
+    sched_scan_init(test->scan_config);
+    xml_node **nodes = test->nodes;
+    nodes[0]->element = strdup("interval");
+    nodes[0]->content = strdup("08s");
+    int ret = sched_scan_read(test->scan_config, nodes, "TEST_MODULE");
+    assert_int_equal(ret, 0);
+    assert_int_equal(test->scan_config->interval, 8);
+}
+
+void test_sched_scan_read_interval_hexadecimal(void **state) {
+    test_structure *test = ( test_structure *) *state;
+    sched_scan_init(test->scan_config);
+    xml_node **nodes = test->nodes;
+    nodes[0]->element = strdup("interval");
+    nodes[0]->content = strdup("0x1d");
+    expect_string(__wrap__merror, formatted_msg, "Invalid interval value at module 'TEST_MODULE'");
+    int ret = sched_scan_read(test->scan_config, nodes, "TEST_MODULE");
+    assert_int_equal(ret, -1);
+}
+
 void test_sched_scan_validate_incompatible_wday(void **state) {
     sched_scan_config *scan_config = (sched_scan_config *)  *state;
     scan_config->scan_day = 1;
@@ -718,6 +773,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_sched_scan_read_correct_interval_minute, test_scan_read_setup, test_scan_read_teardown),
         cmocka_unit_test_setup_teardown(test_sched_scan_read_correct_interval_second, test_scan_read_setup, test_scan_read_teardown),
         cmocka_unit_test_setup_teardown(test_sched_scan_read_wrong_interval, test_scan_read_setup, test_scan_read_teardown),
+        cmocka_unit_test_setup_teardown(test_sched_scan_read_interval_leading_zero_seconds, test_scan_read_setup, test_scan_read_teardown),
+        cmocka_unit_test_setup_teardown(test_sched_scan_read_interval_leading_zero_minutes, test_scan_read_setup, test_scan_read_teardown),
+        cmocka_unit_test_setup_teardown(test_sched_scan_read_interval_leading_zero_no_unit, test_scan_read_setup, test_scan_read_teardown),
+        cmocka_unit_test_setup_teardown(test_sched_scan_read_interval_leading_zero_not_octal, test_scan_read_setup, test_scan_read_teardown),
+        cmocka_unit_test_setup_teardown(test_sched_scan_read_interval_hexadecimal, test_scan_read_setup, test_scan_read_teardown),
         /* _sched_scan_validate_parameters function tests */
         cmocka_unit_test_setup_teardown(test_sched_scan_validate_incompatible_wday, test_sched_scan_validate_setup, test_sched_scan_validate_teardown),
         cmocka_unit_test_setup_teardown(test_sched_scan_validate_day_not_month_interval, test_sched_scan_validate_setup, test_sched_scan_validate_teardown),
