@@ -525,3 +525,28 @@ TEST_F(SysInfoWinAppxTest, PackageFromMountedClassesHive)
     EXPECT_EQ("Microsoft Corporation", wrapper.vendor());
     EXPECT_EQ(std::string{ "C:\\Program Files\\WindowsApps\\" } + calculatorPackage, wrapper.location());
 }
+
+TEST_F(SysInfoWinAppxTest, ArchitectureComesFromThePackageFullName)
+{
+    const std::map<std::string, std::string> expected
+    {
+        { "x64", "x86_64" },
+        { "x86", "i686" },
+        { "arm64", "arm64" },
+        { "arm", "arm" },
+        // Not tied to an architecture: stays unknown rather than being given a value.
+        { "neutral", UNKNOWN_VALUE },
+        { "mips", UNKNOWN_VALUE }
+    };
+
+    for (const auto& [field, architecture] : expected)
+    {
+        FakeRegistry::data.clear();
+        const std::string package { "Contoso.App_1.2.3.4_" + field + "__8wekyb3d8bbwe" };
+        loadPythonStorePackage(package, true);
+
+        TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, package, {});
+
+        EXPECT_EQ(architecture, wrapper.architecture()) << "field: '" << field << "'";
+    }
+}
