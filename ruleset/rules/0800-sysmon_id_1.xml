@@ -949,8 +949,8 @@
   <!-- AI coding agent and local LLM server detections (contributed by RemMap) -->
   <rule id="92087" level="8">
     <if_sid>61603</if_sid>
-    <field name="win.eventdata.image" type="pcre2">(?i)\(claude|codex|gemini|copilot|node|npx).(exe|cmd)$</field>
-    <field name="win.eventdata.commandLine" type="pcre2">(?i)(--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--approval-mode[=s]+yolo|--allow-all-tools)</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(claude|codex|gemini|copilot|node|npx)\.(exe|cmd)$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--approval-mode[=\s]+yolo|--allow-all-tools)</field>
     <options>no_full_log</options>
     <description>AI coding agent $(win.eventdata.image) executed with permission or sandbox bypass flag</description>
     <mitre>
@@ -960,8 +960,8 @@
 
   <rule id="92088" level="7">
     <if_sid>61603</if_sid>
-    <field name="win.eventdata.image" type="pcre2">(?i)\(llama-server|vllm|litellm|text-generation-launcher|lmdeploy).exe$</field>
-    <field name="win.eventdata.commandLine" type="pcre2">(?i)(--host(?:=|s+)(?:0.0.0.0|::)|-Hs+0.0.0.0)</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(llama-server|vllm|litellm|text-generation-launcher|lmdeploy)\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(--host(?:=|\s+)(?:0\.0\.0\.0|::)|-H\s+0\.0\.0\.0)</field>
     <options>no_full_log</options>
     <description>Local LLM inference server $(win.eventdata.image) bound to all network interfaces</description>
     <mitre>
