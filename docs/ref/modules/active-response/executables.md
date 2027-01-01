@@ -32,7 +32,7 @@ is chosen when the binary is built for its operating system.
 
 | Platform | Chain |
 |---|---|
-| Linux | firewalld → iptables → hosts.deny → route |
+| Linux | firewalld → nftables → iptables → hosts.deny → route |
 | FreeBSD | ipfw → pf → hosts.deny → route |
 | OpenBSD | pf → hosts.deny → route |
 | NetBSD | npf → hosts.deny → route |
@@ -40,6 +40,7 @@ is chosen when the binary is built for its operating system.
 | Method | Block (enable) | Unblock (disable) | Preconditions |
 |---|---|---|---|
 | firewalld | `firewall-cmd --add-rich-rule "rule family=ipv4 source address=192.168.1.100 drop"` (`ipv6` for an IPv6 address) | `--remove-rich-rule` with the same rule | `firewall-cmd` found and `systemctl is-active firewalld` answers `active`; retried up to 4 times with a growing pause |
+| nftables | `nft add element inet wazuh blocklist_v4 { 192.168.1.100 }` (`blocklist_v6` for IPv6); creates the `inet wazuh` table first when it does not exist | `nft delete element inet wazuh blocklist_v4 { 192.168.1.100 }` | `nft` found and `nft list tables` succeeds (kernel support and privileges) |
 | iptables | `iptables -I INPUT -s 192.168.1.100 -j DROP` and the same on `FORWARD` (`ip6tables` for IPv6) | `-D` instead of `-I` | `iptables` / `ip6tables` found |
 | ipfw | `ipfw -q table 00001 add 192.168.1.100`; creates rules `00001` denying traffic from and to `table(00001)` when `ipfw show` lacks them | `ipfw -q table 00001 delete 192.168.1.100` | `ipfw` found |
 | pf | `pfctl -t wazuh_fwtable -T add 192.168.1.100`, then `pfctl -k 192.168.1.100` | `pfctl -t wazuh_fwtable -T delete 192.168.1.100` | `pfctl` found, `/dev/pf` present, `pfctl -s info` reports `Status: Enabled` |
@@ -47,12 +48,15 @@ is chosen when the binary is built for its operating system.
 | hosts.deny | appends `ALL:192.168.1.100` to `/etc/hosts.deny`; FreeBSD appends `ALL : 192.168.1.100 : deny` to `/etc/hosts.allow`. The address is written in its canonical form, and a file that already holds that exact line is left as it is | removes only the lines identical to that rule; a line of your own that merely contains the address is kept | the file exists |
 | route | Linux: `route add 192.168.1.100 reject`; BSD: `route -q add 192.168.1.100 127.0.0.1 -blackhole` | Linux: `route del 192.168.1.100 reject`; FreeBSD: `route -q delete 192.168.1.100 127.0.0.1 -blackhole`; OpenBSD/NetBSD: `route -q delete 192.168.1.100` | `route` found |
 
-pf's `wazuh_fwtable` table, npf's `wazuh_blacklist` table and their block rules are not created by
-`block-ip`; ipfw's table rules are. firewalld, iptables and hosts.deny take a lock directory under `active-response/bin/`
-(`block-ip-lock`, `block-ip-hostsdeny-lock`) so two runs do not edit the firewall at once.
+pf's `wazuh_fwtable` table, npf's `wazuh_blacklist` table and their block rules are not created by `block-ip`;
+ipfw's table rules and nftables' `inet wazuh` table, IP sets and rules are.
+
+firewalld, iptables and hosts.deny take a lock directory under `active-response/bin/` (`block-ip-lock`, `block-ip-hostsdeny-lock`) so two runs do not edit the firewall at once.
+nftables takes no lock: the kernel applies each `nft` call as one transaction.
 
 **Input validation**: after the key exchange, `source.ip` must parse as a numeric IPv4 or IPv6
 address (`getaddrinfo` without name resolution), otherwise `Invalid IP address: '<value>'`.
+For nftables, the address is also strictly validated and converted to its canonical form, so that no `nft` command can be injected.
 
 **Logging**: `logs/active-responses.log` under the agent's installation directory.
 
@@ -604,14 +608,19 @@ echo '{"wazuh":{"active_response":{"name":"block-ip","executable":"block-ip","ty
 
 ### Verify Firewall Changes
 
-**Linux (iptables)**:
-```bash
-iptables -L INPUT -n | grep 192.168.1.100
-```
-
 **Linux (firewalld)**:
 ```bash
 firewall-cmd --list-rich-rules | grep 192.168.1.100
+```
+
+**Linux (nftables)**:
+```bash
+nft list table inet wazuh
+```
+
+**Linux (iptables)**:
+```bash
+iptables -L INPUT -n | grep 192.168.1.100
 ```
 
 **macOS (pf)**:

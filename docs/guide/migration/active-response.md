@@ -785,15 +785,21 @@ To confirm the round trip: after the script sends `check_keys`, `wazuh-execd` wr
 
 The response document lands in `wazuh-active-responses*` (so the monitor fired), but the agent's `active-responses.log` shows nothing and no firewall rule appears. A common cause is an **Executable** field that names no file under `/var/ossec/active-response/bin/` — a 4.x name such as `firewall-drop`, a typo, or a **leading or trailing space** (e.g. `" block-ip"`). `wazuh-execd` then logs `(1311): Invalid command name ' block-ip' provided.` in the agent's `ossec.log` and runs nothing. Edit the channel (**Explore → Active Responses → `<channel>` → Actions → Edit**) and ensure **Executable** is exactly the script name with no surrounding whitespace.
 
-### `block-ip` uses firewalld, not raw iptables
+### `block-ip` uses firewalld or nftables, not raw iptables
 
-On Linux hosts where the `firewalld` service is active (e.g. CentOS / RHEL), `block-ip` tries firewalld before iptables and adds and reverts the block through firewalld rich rules, not the `iptables INPUT` chain — so `iptables -L -n` shows nothing. Check the actual block with:
+On Linux hosts where the `firewalld` service is active (e.g. CentOS / RHEL), `block-ip` tries firewalld first and adds and reverts the block through firewalld rich rules, not the `iptables INPUT` chain — so `iptables -L -n` shows nothing. Check the actual block with:
 
 ```bash
 sudo firewall-cmd --list-rich-rules        # while blocked, lists a rule for the source IP
 ```
 
-The agent's `active-responses.log` records the method explicitly: `[INFO] Method=firewalld Action=success Details=IP <ip> successfully blocked` (and `unblocked` at the stateful timeout).
+Where firewalld is not active and `nft` is installed, `block-ip` uses nftables before iptables. It adds the address to a set in its own `inet wazuh` table, which `iptables -L -n` does not show either:
+
+```bash
+sudo nft list table inet wazuh # while blocked, lists the source IP in blocklist_v4 or blocklist_v6
+```
+
+The agent's `active-responses.log` records the method explicitly: `[INFO] Method=firewalld Action=success Details=IP <ip> successfully blocked`, or `Method=nftables` (and `unblocked` at the stateful timeout).
 
 ### `<repeated_offenders>` stays on the agent
 
