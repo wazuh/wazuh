@@ -108,9 +108,9 @@ paths:
           a `.` anywhere inside the `wazuh` object). On a manager the router then
           overwrites `wazuh.cluster.name` and `wazuh.cluster.node` with the receiving node's `cluster.name` and
           `cluster.node_name`, whatever the header says; only a standalone engine keeps the header's values.
-        - **Event lines** (`E `): Legacy event format `<queue_byte>:<location>:<message>`; a `:` inside the
-          location is escaped as `|:`. The queue byte is stored as its numeric value (an agent's `1` is `49`) and
-          must be `0x01` to `0x7F`, the range `/logtest` accepts too: `0x00` is no queue, and `0x7F` is the
+        - **Event lines** (`E `): Legacy event format `<queue_byte>:<location>:<message>`; inside the
+          location, `:` is escaped as `|:` and `|` as `||`. The queue byte is stored as its numeric value (an
+          agent's `1` is `49`) and must be `0x01` to `0x7F`, the range `/logtest` accepts too: `0x00` is no queue, and `0x7F` is the
           largest value the indexer's signed-byte mapping holds. A line with any other byte is dropped as
           malformed.
         - **Event delimiter**: The 3-byte sequence `\nE ` (newline + E + space) separates events.

@@ -72,11 +72,11 @@ INSTANTIATE_TEST_SUITE_P(
         EventParserParam {
             "1:2||::3:",
             R"({"agent":{"name":"test"}})",
-            R"({"wazuh":{"protocol":{"queue":49,"location":"2|:"}},"agent":{"name":"test"},"event":{"original":"3:"}})"},
+            R"({"wazuh":{"protocol":{"queue":49,"location":"2|"}},"agent":{"name":"test"},"event":{"original":":3:"}})"},
         EventParserParam {
             "1:||2|||::3:",
             R"({"agent":{"name":"test"}})",
-            R"({"wazuh":{"protocol":{"queue":49,"location":"||2||:"}},"agent":{"name":"test"},"event":{"original":"3:"}})"},
+            R"({"wazuh":{"protocol":{"queue":49,"location":"|2|:"}},"agent":{"name":"test"},"event":{"original":"3:"}})"},
         EventParserParam {
             "1:001|:0db8|:85a3|:0000|:0000|:8a2e|:0370|:7334:3",
             R"({"agent":{"name":"test"}})",
@@ -85,6 +85,27 @@ INSTANTIATE_TEST_SUITE_P(
             "1:|:|:ffff|:0.0.0.0:3",
             R"({"agent":{"name":"test"}})",
             R"({"wazuh":{"protocol":{"queue":49,"location":"::ffff:0.0.0.0"}},"agent":{"name":"test"},"event":{"original":"3"}})"},
+        // Escaped '|' in the location
+        EventParserParam {
+            "1:netstat -tln || sort:msg",
+            R"({})",
+            R"({"wazuh":{"protocol":{"queue":49,"location":"netstat -tln | sort"}},"event":{"original":"msg"}})"},
+        // Location "a|": the ':' after the escaped '|' is the separator
+        EventParserParam {
+            "1:a||:msg", R"({})", R"({"wazuh":{"protocol":{"queue":49,"location":"a|"}},"event":{"original":"msg"}})"},
+        // Location "a||b|:c"
+        EventParserParam {"1:a||||b|||:c:msg",
+                          R"({})",
+                          R"({"wazuh":{"protocol":{"queue":49,"location":"a||b|:c"}},"event":{"original":"msg"}})"},
+        // A '|' that escapes nothing is kept
+        EventParserParam {
+            "1:a|b:msg", R"({})", R"({"wazuh":{"protocol":{"queue":49,"location":"a|b"}},"event":{"original":"msg"}})"},
+        // The message is never unescaped
+        EventParserParam {"1:loc:a||b|:c",
+                          R"({})",
+                          R"({"wazuh":{"protocol":{"queue":49,"location":"loc"}},"event":{"original":"a||b|:c"}})"},
+        // Every ':' is escaped: no separator
+        EventParserParam {"1:a|||:msg", R"({})", std::nullopt},
         // Empty agent metadata
         EventParserParam {
             "1:loc:msg", R"({})", R"({"wazuh":{"protocol":{"queue":49,"location":"loc"}},"event":{"original":"msg"}})"},

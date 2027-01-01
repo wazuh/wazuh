@@ -565,8 +565,8 @@ paths:
         The run times out after `analysisd.server_api_timeout` milliseconds (default 5000).
 
         `event` uses the legacy wire format `<queue>:<location>:<message>`: the first byte is the queue (its
-        byte value is stored in `wazuh.protocol.queue`, so `1` is `49`), and a `:` inside the location is escaped
-        as `|:`.
+        byte value is stored in `wazuh.protocol.queue`, so `1` is `49`). Inside the location, `:` is escaped as
+        `|:` and `|` as `||`.
 
         Additional metadata about the agent can be provided in the `agent_metadata` field, which
         is merged into the event before ingestion. It must be a **JSON object** (not a JSON-encoded string);

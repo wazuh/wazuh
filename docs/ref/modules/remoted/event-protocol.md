@@ -202,8 +202,8 @@ Format: `E <EVENT_PAYLOAD><LF>`, where the payload is `<queue>:<location>:<messa
 |------|-------------|---------|
 | `<queue>` | Exactly one byte, `0x01` to `0x7F`, identifying the source queue; it is stored as its numeric value (`1` is `49`) | `1` (log collector), `8` (FIM), `d` (syscollector) |
 | `:` | Separator; it must be the second byte of the payload | |
-| `<location>` | Where the event came from, not empty; a `:` inside it is escaped as `\|:` | `/var/log/auth.log`, `EventChannel`, `C\|:\app\service.log` for `C:\app\service.log` |
-| `:` | Separator: the first `:` not preceded by `\|` ends the location | |
+| `<location>` | Where the event came from, not empty; inside it, `:` is escaped as `\|:` and `\|` as `\|\|` | `/var/log/auth.log`, `EventChannel`, `C\|:\app\service.log` for `C:\app\service.log` |
+| `:` | Separator: the first `:` that is not escaped ends the location | |
 | `<message>` | The event itself, raw text or JSON; it may contain `:` | `sshd[1234]: Accepted publickey for admin` |
 
 The whole payload comes from the sender and neither channel rewrites it: the 5.x agent builds each
@@ -291,8 +291,8 @@ Read the first line as the header: it must begin with `H ` and the rest of the l
 Then split the remainder on the `\nE ` delimiter rather than on bare newlines, take the payload
 after the leading `E `, and unindent continuation lines by removing one leading space from each.
 Trailing newlines are trimmed from each event; blank lines between events are skipped. Finally split
-each payload into its queue byte, its location (up to the first `:` not preceded by `|`, with `|:`
-unescaped to `:`) and its message.
+each payload into its queue byte, its location (up to the first `:` that is not escaped, with `|:`
+unescaped to `:` and `||` to `|`, from left to right) and its message.
 
 ## Engine Responses
 

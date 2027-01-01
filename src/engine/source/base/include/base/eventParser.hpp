@@ -29,7 +29,8 @@ constexpr int MAX_QUEUE_ID {0x7F};
  * @return Event Event object
  * @throw std::runtime_error if the message is not a valid Wazuh legacy message, including a queue byte outside
  * MIN_QUEUE_ID..MAX_QUEUE_ID
- * @note The message must be in the format: "queue:location:message"
+ * @note The message must be in the format: "queue:location:message". In the location, ':' is escaped as "|:" and '|' as
+ * "||"
  */
 Event parseLegacyEvent(std::string_view event, const json::Json& agentMetadata);
 

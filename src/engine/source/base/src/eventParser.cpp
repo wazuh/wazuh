@@ -48,44 +48,40 @@ Event parseLegacyEvent(std::string_view rawEvent, const json::Json& agentMetadat
                                              MAX_QUEUE_ID));
     }
 
-    // Extract location, start searching at index 2 (first character of location).
-    std::size_t n = rawEvent.size();
-    std::size_t separatorPos = std::string::npos;
-    for (std::size_t i = LOCATION_OFFSET; i < n; ++i)
+    // In the location the sender escapes ':' as "|:" and '|' as "||". Each pair counts as a whole: in "a||:b" the ':'
+    // is the separator. A '|' before any other character is kept as it is.
+    const auto isEscapedPair = [rawEvent](std::size_t pos)
     {
-        if (rawEvent[i] == ':' && rawEvent[i - 1] != '|')
-        {
-            separatorPos = i;
-            break;
-        }
+        return rawEvent[pos] == '|' && pos + 1 < rawEvent.size()
+               && (rawEvent[pos + 1] == ':' || rawEvent[pos + 1] == '|');
+    };
+
+    // Find the first unescaped ':', start searching at index 2 (first character of location).
+    std::size_t separatorPos = LOCATION_OFFSET;
+    while (separatorPos < rawEvent.size() && rawEvent[separatorPos] != ':')
+    {
+        separatorPos += isEscapedPair(separatorPos) ? 2 : 1;
     }
 
-    if (separatorPos == std::string::npos)
+    if (separatorPos >= rawEvent.size())
     {
         throw std::runtime_error("Invalid format: missing unescaped ':' between location and message");
     }
 
-    // Extract the raw "location" substring (may contain "|:" sequences).
-    auto rawLocView = rawEvent.substr(LOCATION_OFFSET, separatorPos - LOCATION_OFFSET);
-    if (rawLocView.empty())
+    if (separatorPos == LOCATION_OFFSET)
     {
         throw std::runtime_error("Invalid format: location cannot be empty");
     }
 
-    // Unescape "|:" sequences → ':' in the final location.
-    std::string rawLocation;
-    rawLocation.reserve(rawLocView.size());
-    for (size_t i = 0, m = rawLocView.size(); i < m; ++i)
+    std::string location;
+    location.reserve(separatorPos - LOCATION_OFFSET);
+    for (std::size_t i = LOCATION_OFFSET; i < separatorPos; ++i)
     {
-        if (rawLocView[i] == '|' && i + 1 < m && rawLocView[i + 1] == ':')
+        if (isEscapedPair(i))
         {
-            rawLocation.push_back(':');
             ++i;
         }
-        else
-        {
-            rawLocation.push_back(rawLocView[i]);
-        }
+        location.push_back(rawEvent[i]);
     }
 
     // The metadata goes in first and the fields of the event after it, so whatever the metadata carries can never
@@ -101,7 +97,7 @@ Event parseLegacyEvent(std::string_view rawEvent, const json::Json& agentMetadat
     }
 
     parseEvent->setInt(queue, EVENT_QUEUE_ID);
-    parseEvent->setString(rawLocation, EVENT_LOCATION_ID);
+    parseEvent->setString(location, EVENT_LOCATION_ID);
 
     // Set the original event message.
     auto msgView = rawEvent.substr(separatorPos + 1);

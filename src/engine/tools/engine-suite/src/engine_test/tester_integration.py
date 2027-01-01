@@ -44,8 +44,8 @@ class IntegrationTester(BaseIntegrationTester):
                         queue = evt_cfg["queue"]
                         location = evt_cfg["location"]
 
-                        # Escape ':' in location per protocol
-                        location_escaped = location.replace(':', '|:')
+                        # Escape '|' and ':' in location per protocol
+                        location_escaped = location.replace('|', '||').replace(':', '|:')
 
                         # Build raw event: first byte = queue id
                         raw_event = f"{queue}:{location_escaped}:{tmpl.get_event(raw)}"
