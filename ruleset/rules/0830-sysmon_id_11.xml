@@ -305,4 +305,16 @@
     </mitre>
   </rule>
 
+
+  <!-- MCP client configuration file creation (contributed by RemMap) -->
+  <rule id="92230" level="6">
+    <if_group>sysmon_event_11</if_group>
+    <field name="win.eventdata.targetFilename" type="pcre2">(?i)(\.cursor\mcp.json|\.vscode\mcp.json|\Claude\claude_desktop_config.json|\.codeium\windsurf\mcp_config.json|\cline_mcp_settings.json)$</field>
+    <options>no_full_log</options>
+    <description>$(win.eventdata.image) created MCP client configuration file $(win.eventdata.targetFilename)</description>
+    <mitre>
+      <id>T1546</id>
+    </mitre>
+  </rule>
+
 </group>
