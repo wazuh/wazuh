@@ -69,7 +69,7 @@ target_include_directories(hlp_utest PRIVATE
 )
 
 target_compile_definitions(hlp_utest PRIVATE HLP_TEST_TZDB_PATH="${CMAKE_SOURCE_DIR}/external/tzdata")
-target_link_libraries(hlp_utest PRIVATE hlp pugixml::pugixml GTest::gtest_main GTest::gtest)
+target_link_libraries(hlp_utest PRIVATE hlp date::date pugixml::pugixml GTest::gtest_main GTest::gtest)
 gtest_discover_tests(hlp_utest PROPERTIES TEST_DISCOVERY_TIMEOUT 3600)
 
 endif(ENGINE_BUILD_TEST)
