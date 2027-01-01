@@ -100,10 +100,12 @@ def test_get_manager_status(mock_read_config):
         assert value == 'stopped'
 
     with patch('wazuh.core.cluster.utils.glob', return_value=['ossec-0.pid']):
-        with patch('re.match', return_value='None'):
+        with patch('wazuh.core.cluster.utils.os.kill', side_effect=ProcessLookupError) as kill_mock:
             status = utils.get_manager_status()
             for value in status.values():
                 assert value == 'failed'
+            kill_mock.assert_called_with(0, 0)
+            assert kill_mock.call_count == len(status)
 
         # with patch('wazuh.core.cluster.utils.join', return_value='failed') as join_mock:
         with patch('wazuh.core.cluster.utils.os.path.exists', side_effect=exist_mock):
@@ -123,9 +125,35 @@ def test_get_manager_status(mock_read_config):
                 assert value == 'starting'
 
             called += 1
-            status = utils.get_manager_status()
-            for value in status.values():
-                assert value == 'running'
+            with patch('wazuh.core.cluster.utils.os.kill', side_effect=PermissionError) as kill_mock:
+                status = utils.get_manager_status()
+                for value in status.values():
+                    assert value == 'running'
+                kill_mock.assert_called_with(0, 0)
+                assert kill_mock.call_count == len(status)
+
+
+@pytest.mark.parametrize('node_type', ['master', 'worker'])
+@pytest.mark.parametrize('kill_error, expected', [
+    (None, 'running'),
+    (PermissionError, 'running'),
+    (ProcessLookupError, 'failed'),
+    (OverflowError, 'failed'),
+])
+def test_get_manager_status_pid_liveness(node_type, kill_error, expected):
+    """A hidden live PID is running; a missing or unrepresentable PID is failed."""
+    with patch('wazuh.core.cluster.utils.read_config', return_value={'node_type': node_type}), \
+            patch('wazuh.core.cluster.utils.restart_in_progress', return_value=False), \
+            patch('wazuh.core.cluster.utils.os.path.exists', return_value=False), \
+            patch('wazuh.core.cluster.utils.glob', return_value=['wazuh-manager-analysisd-424242.pid']), \
+            patch('wazuh.core.cluster.utils.os.kill', side_effect=kill_error) as kill_mock:
+        status = utils.get_manager_status()
+
+    assert len(status) == (7 if node_type == 'master' else 6)
+    assert ('wazuh-manager-apid' in status) == (node_type == 'master')
+    assert set(status.values()) == {expected}
+    assert kill_mock.call_count == len(status)
+    kill_mock.assert_called_with(424242, 0)
 
 
 @pytest.mark.parametrize('marker, lock_pid, holder_alive, expected', [
