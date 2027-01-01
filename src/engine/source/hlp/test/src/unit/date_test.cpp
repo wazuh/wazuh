@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <chrono>
+
 #include <gtest/gtest.h>
 
+#include "date.hpp"
 #include "hlp_test.hpp"
 #include <base/logging.hpp>
 
@@ -10,7 +13,17 @@
 
 auto constexpr NAME = "dateParser";
 static const std::string TARGET = "/TargetField";
-auto BUILD_YEAR = std::string(__DATE__).substr(7);
+// Year a timestamp without a year resolves to when it is parsed now, so the
+// cases below hold on any date they are built and run
+std::string expectedYear(unsigned month, unsigned day, int hour, int minute, int second, int millisecond = 0)
+{
+    const auto timeOfDay = std::chrono::hours {hour} + std::chrono::minutes {minute} + std::chrono::seconds {second}
+                           + std::chrono::milliseconds {millisecond};
+    const auto now = date::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
+    const auto ymd =
+        hlp::parsers::fillMissingYear(date::month {month}, date::day {day}, timeOfDay, std::chrono::minutes {0}, now);
+    return std::to_string(static_cast<int>(ymd.year()));
+}
 
 auto initAndGetDateParser() -> hlp::ParserBuilder
 {
@@ -74,13 +87,15 @@ INSTANTIATE_TEST_SUITE_P(
                {NAME, TARGET, {}, {"%A, %d-%b-%y %T %Z", "C"}}),
         ParseT(SUCCESS,
                "Jun 14 15:16:01",
-               j(fmt::format(R"({{"{}": "{}-06-14T15:16:01.000Z"}})", TARGET.substr(1), BUILD_YEAR)),
+               j(fmt::format(R"({{"{}": "{}-06-14T15:16:01.000Z"}})", TARGET.substr(1),
+                             expectedYear(6, 14, 15, 16, 1))),
                15,
                initAndGetDateParser(),
                {NAME, TARGET, {}, {"%b %d %T", "C"}}),
         ParseT(SUCCESS,
                "June 14 15:16:01",
-               j(fmt::format(R"({{"{}": "{}-06-14T15:16:01.000Z"}})", TARGET.substr(1), BUILD_YEAR)),
+               j(fmt::format(R"({{"{}": "{}-06-14T15:16:01.000Z"}})", TARGET.substr(1),
+                             expectedYear(6, 14, 15, 16, 1))),
                16,
                initAndGetDateParser(),
                {NAME, TARGET, {}, {"%B %d %T", "C"}}),
@@ -259,25 +274,29 @@ INSTANTIATE_TEST_SUITE_P(
                {NAME, TARGET, {}, {"%FT%TZ%Ez"}}),
         ParseT(SUCCESS,
                "December 26 16:16:55.123 UTC",
-               j(fmt::format(R"({{"{}": "{}-12-26T16:16:55.123Z"}})", TARGET.substr(1), BUILD_YEAR)),
+               j(fmt::format(R"({{"{}": "{}-12-26T16:16:55.123Z"}})", TARGET.substr(1),
+                             expectedYear(12, 26, 16, 16, 55, 123))),
                strlen("December 26 16:16:55.123 UTC"),
                initAndGetDateParser(),
                {NAME, TARGET, {}, {"%B %d %R:%6S %Z"}}),
         ParseT(SUCCESS,
                "December 26 16:16:55.123 -0000",
-               j(fmt::format(R"({{"{}": "{}-12-26T16:16:55.123Z"}})", TARGET.substr(1), BUILD_YEAR)),
+               j(fmt::format(R"({{"{}": "{}-12-26T16:16:55.123Z"}})", TARGET.substr(1),
+                             expectedYear(12, 26, 16, 16, 55, 123))),
                strlen("December 26 16:16:55.123 -0000"),
                initAndGetDateParser(),
                {NAME, TARGET, {}, {"%B %d %R:%6S %z"}}),
         ParseT(SUCCESS,
                "Dec 26 16:16:55.123 UTC",
-               j(fmt::format(R"({{"{}": "{}-12-26T16:16:55.123Z"}})", TARGET.substr(1), BUILD_YEAR)),
+               j(fmt::format(R"({{"{}": "{}-12-26T16:16:55.123Z"}})", TARGET.substr(1),
+                             expectedYear(12, 26, 16, 16, 55, 123))),
                strlen("Dec 26 16:16:55.123 UTC"),
                initAndGetDateParser(),
                {NAME, TARGET, {}, {"%b %d %R:%6S %Z"}}),
         ParseT(SUCCESS,
                "Dec 26 16:16:55.123 -0000",
-               j(fmt::format(R"({{"{}": "{}-12-26T16:16:55.123Z"}})", TARGET.substr(1), BUILD_YEAR)),
+               j(fmt::format(R"({{"{}": "{}-12-26T16:16:55.123Z"}})", TARGET.substr(1),
+                             expectedYear(12, 26, 16, 16, 55, 123))),
                strlen("Dec 26 16:16:55.123 -0000"),
                initAndGetDateParser(),
                {NAME, TARGET, {}, {"%b %d %R:%6S %z"}}),
@@ -366,13 +385,15 @@ INSTANTIATE_TEST_SUITE_P(
                {NAME, TARGET, {}, {"RFC3339"}}),
         ParseT(SUCCESS,
                "Mar  1 18:48:50.483 UTC",
-               j(fmt::format(R"({{"{}": "{}-03-01T18:48:50.483Z"}})", TARGET.substr(1), BUILD_YEAR)),
+               j(fmt::format(R"({{"{}": "{}-03-01T18:48:50.483Z"}})", TARGET.substr(1),
+                             expectedYear(3, 1, 18, 48, 50, 483))),
                strlen("Mar  1 18:48:50.483 UTC"),
                initAndGetDateParser(),
                {NAME, TARGET, {}, {"RFC3164"}}),
         ParseT(SUCCESS,
                "Jun 14 15:16:01",
-               j(fmt::format(R"({{"{}": "{}-06-14T15:16:01.000Z"}})", TARGET.substr(1), BUILD_YEAR)),
+               j(fmt::format(R"({{"{}": "{}-06-14T15:16:01.000Z"}})", TARGET.substr(1),
+                             expectedYear(6, 14, 15, 16, 1))),
                strlen("Jun 14 15:16:01"),
                initAndGetDateParser(),
                {NAME, TARGET, {}, {"SYSLOG"}}),
@@ -450,3 +471,38 @@ INSTANTIATE_TEST_SUITE_P(
                strlen("0000-01-01T00:00:00+01:00"),
                initAndGetDateParser(),
                {NAME, TARGET, {}, {"ISO8601"}})));
+
+TEST(DateMissingYear, LatestYearAtMostOneDayInFuture)
+{
+    using namespace std::chrono;
+    const auto at = [](int year, unsigned month, unsigned day, milliseconds timeOfDay)
+    {
+        return date::sys_days(date::year {year} / date::month {month} / date::day {day}) + timeOfDay;
+    };
+    const auto resolvedYear = [](date::sys_time<milliseconds> now,
+                                 unsigned month,
+                                 unsigned day,
+                                 milliseconds timeOfDay,
+                                 minutes offset = minutes {0})
+    {
+        return static_cast<int>(
+            hlp::parsers::fillMissingYear(date::month {month}, date::day {day}, timeOfDay, offset, now).year());
+    };
+
+    // An older log line is not moved into the future
+    EXPECT_EQ(2026, resolvedYear(at(2026, 12, 31, hours {12}), 6, 14, hours {15} + minutes {16} + seconds {1}));
+    // Both sides of New Year
+    EXPECT_EQ(2027, resolvedYear(at(2026, 12, 31, hours {23} + minutes {30}), 1, 1, seconds {5}));
+    EXPECT_EQ(2026, resolvedYear(at(2027, 1, 1, minutes {30}), 12, 31, hours {23} + minutes {59}));
+    EXPECT_EQ(2026, resolvedYear(at(2027, 1, 1, hours {12}), 12, 26, hours {16} + minutes {16} + seconds {55}));
+    // More than one day ahead stays in the old year, exactly one day does not
+    EXPECT_EQ(2026, resolvedYear(at(2026, 12, 30, milliseconds {0}), 1, 1, seconds {5}));
+    EXPECT_EQ(2027, resolvedYear(at(2026, 12, 31, seconds {5}), 1, 1, seconds {5}));
+    EXPECT_EQ(2026, resolvedYear(at(2026, 12, 31, milliseconds {4}), 1, 1, milliseconds {5}));
+    // The UTC offset counts: Jan 1 00:30 at +01:00 is Dec 31 23:30 UTC
+    EXPECT_EQ(2027, resolvedYear(at(2026, 12, 30, hours {23} + minutes {45}), 1, 1, minutes {30}, minutes {60}));
+    EXPECT_EQ(2026, resolvedYear(at(2026, 12, 30, hours {23} + minutes {45}), 1, 1, minutes {30}));
+    // February 29 resolves to its latest occurrence
+    EXPECT_EQ(2024, resolvedYear(at(2027, 3, 1, hours {12}), 2, 29, hours {12}));
+    EXPECT_EQ(2028, resolvedYear(at(2028, 2, 28, hours {12}), 2, 29, hours {12}));
+}

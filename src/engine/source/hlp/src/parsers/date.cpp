@@ -12,6 +12,7 @@
 
 #include <base/logging.hpp>
 
+#include "date.hpp"
 #include "hlp.hpp"
 #include "syntax.hpp"
 
@@ -46,13 +47,17 @@ SemParser getSemParser(std::string_view targetField,
     return [targetField, fds, outputLocale, abbrev = std::move(abbrev), name, offset](
                std::string_view, bool enableTrace) -> std::variant<hlp::parser::Mapper, base::Error>
     {
-        // if no year is parsed, we add our current year
+        // If no year is parsed (for example a syslog timestamp such as "Jan  1 00:00:05"), fill it in
+        // against the current time, see fillMissingYear()
         date::year_month_day ymd = fds.ymd;
         if (!fds.ymd.year().ok())
         {
-            auto now = date::floor<date::days>(std::chrono::system_clock::now());
-            auto ny = date::year_month_day {now}.year();
-            ymd = ny / fds.ymd.month() / fds.ymd.day();
+            const auto now = date::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
+            ymd = parsers::fillMissingYear(fds.ymd.month(),
+                                           fds.ymd.day(),
+                                           date::floor<std::chrono::milliseconds>(fds.tod.to_duration()),
+                                           offset,
+                                           now);
         }
 
         // Milliseconds are the precision of the output. A nanosecond time point only holds the years 1677 to 2262,
