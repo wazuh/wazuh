@@ -368,3 +368,8 @@ def test_set_profile_dict_config_does_not_set_s3_or_proxy_when_absent():
 
     assert boto_config['config'].s3 is None
     assert boto_config['config'].proxies is None
+
+
+def test_new_zealand_region_is_supported():
+    """Test that 'ap-southeast-6' is included in the list of AWS regions."""
+    assert 'ap-southeast-6' in aws_tools.ALL_REGIONS
