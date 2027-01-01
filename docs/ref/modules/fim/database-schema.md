@@ -226,7 +226,7 @@ CREATE TABLE IF NOT EXISTS persistent_queue (
 | `idx` | TEXT | - | Index identifier for grouping related entries |
 | `data` | TEXT | - | JSON serialized FIM data |
 | `operation` | INTEGER | - | Type of operation (0=CREATE, 1=MODIFY, 2=DELETE) |
-| `version` | INTEGER | 0 | Version of the entry's data |
+| `version` | INTEGER | 0 | Version of the entry's data. An entry re-created over a queued DELETE gets `0`, so the manager writes it without comparing versions |
 | `sync_status` | INTEGER | 0 | Current sync state (0=PENDING, 1=SYNCING, 2=SYNCING_UPDATED) |
 | `create_status` | INTEGER | 0 | Creation tracking (0=EXISTING, 1=NEW, 2=NEW_DELETED) |
 | `operation_syncing` | INTEGER | 3 | Original operation being synchronized |
