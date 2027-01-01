@@ -1280,6 +1280,56 @@ static void test_ExecdConfig_allowlist_invalid(void **state) {
     }
 }
 
+static void assert_repeated_offenders(const int *expected, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        assert_int_equal(repeated_offenders_timeout[i], expected[i]);
+    }
+    assert_int_equal(repeated_offenders_timeout[count], 0);
+}
+
+static int teardown_repeated_config(void **state) {
+    memset(repeated_offenders_timeout, 0, 7 * sizeof(int));
+    free_allowlist();
+    return 0;
+}
+
+static void test_ExecdConfig_repeated_offenders(void **state) {
+    const int expected[] = {10, 20, 30};
+
+    expect_string(__wrap__minfo, formatted_msg, "Adding offenders timeout: 10 (for #1)");
+    expect_string(__wrap__minfo, formatted_msg, "Adding offenders timeout: 20 (for #2)");
+    expect_string(__wrap__minfo, formatted_msg, "Adding offenders timeout: 30 (for #3)");
+
+    assert_int_equal(load_config("<ossec_config><active-response>"
+                                 "<repeated_offenders>10, 20,30</repeated_offenders>"
+                                 "</active-response></ossec_config>"), 0);
+    assert_repeated_offenders(expected, 3);
+}
+
+/* A value that reads as 0 ends the list: neither it nor the values after it are logged. */
+static void test_ExecdConfig_repeated_offenders_zero_ends_list(void **state) {
+    const int expected[] = {10};
+    const char *lists[] = {"10,0,30", "10,abc,30", "10,0", NULL};
+
+    for (int i = 0; lists[i]; i++) {
+        char xml[OS_SIZE_1024];
+        snprintf(xml, sizeof(xml), "<ossec_config><active-response><repeated_offenders>%s</repeated_offenders>"
+                                   "</active-response></ossec_config>", lists[i]);
+        expect_string(__wrap__minfo, formatted_msg, "Adding offenders timeout: 10 (for #1)");
+        assert_int_equal(load_config(xml), 0);
+        assert_repeated_offenders(expected, 1);
+        teardown_repeated_config(state);
+    }
+}
+
+static void test_ExecdConfig_repeated_offenders_leading_zero(void **state) {
+    // No minfo expectation: the feature is off and nothing is logged.
+    assert_int_equal(load_config("<ossec_config><active-response>"
+                                 "<repeated_offenders>0,10,20</repeated_offenders>"
+                                 "</active-response></ossec_config>"), 0);
+    assert_repeated_offenders(NULL, 0);
+}
+
 static void test_ExecdStart_allowlisted_source(void **state) {
     int queue = 1;
     char *message = "{\"wazuh\":{\"active_response\":{\"name\":\"block-ip\",\"executable\":\"block-ip\","
@@ -1612,6 +1662,9 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_ExecdStart_long_ar_keys, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdConfig_allowlist, setup_allowlist, teardown_allowlist),
         cmocka_unit_test_setup_teardown(test_ExecdConfig_allowlist_invalid, setup_allowlist, teardown_allowlist),
+        cmocka_unit_test_setup_teardown(test_ExecdConfig_repeated_offenders, setup_allowlist, teardown_repeated_config),
+        cmocka_unit_test_setup_teardown(test_ExecdConfig_repeated_offenders_zero_ends_list, setup_allowlist, teardown_repeated_config),
+        cmocka_unit_test_setup_teardown(test_ExecdConfig_repeated_offenders_leading_zero, setup_allowlist, teardown_repeated_config),
         cmocka_unit_test_setup_teardown(test_ExecdStart_allowlisted_source, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ar_manager_kept_when_resolution_fails, setup_allowlist, teardown_allowlist),
         cmocka_unit_test_setup_teardown(test_ar_manager_resolution_rate_limited, setup_allowlist, teardown_allowlist),

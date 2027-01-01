@@ -54,7 +54,7 @@ static int test_teardown(void **state) {
 // Tests
 void test_get_ip_version_success_ipv4(void **state) {
     test_struct_t *data  = (test_struct_t *)*state;
-    char *dummy_ipaddr = "";
+    char *dummy_ipaddr = "192.168.1.100";
 
     data->addr->ai_family = AF_INET;
 
@@ -65,6 +65,22 @@ void test_get_ip_version_success_ipv4(void **state) {
     int ret = get_ip_version(dummy_ipaddr);
 
     assert_int_equal(ret, 4);
+}
+
+// getaddrinfo() accepts these as IPv4, some of them as another address
+void test_get_ip_version_rejects_non_dotted_quad(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    const char *addresses[] = {"01.02.03.004", "010.0.0.1", "1.2.3", "0x7f.0.0.1", "2130706433"};
+
+    data->addr->ai_family = AF_INET;
+
+    for (size_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+        expect_string(__wrap_getaddrinfo, node, addresses[i]);
+        will_return(__wrap_getaddrinfo, data->addr);
+        will_return(__wrap_getaddrinfo, 0);
+
+        assert_int_equal(get_ip_version(addresses[i]), OS_INVALID);
+    }
 }
 
 void test_get_ip_version_success_ipv6(void **state) {
@@ -118,6 +134,18 @@ void test_validate_srcip_ipv4(void **state) {
     (void)state;
     assert_int_equal(validate_srcip("192.168.1.100"), 4);
     assert_int_equal(validate_srcip("10.0.0.1"), 4);
+    assert_int_equal(validate_srcip("0.0.0.0"), 4);
+    assert_int_equal(validate_srcip("255.255.255.255"), 4);
+}
+
+void test_validate_srcip_rejects_non_dotted_quad(void **state) {
+    (void)state;
+    const char *addresses[] = {"01.02.03.004", "010.0.0.1", "1.2.3.00", "1.2.3", "1.2.3.", ".1.2.3", "1..2.3",
+                               "1.2.3.4.5", "1.2.3.256", "1.2.3.4294967297", "2130706433", ".."};
+
+    for (size_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+        assert_int_equal(validate_srcip(addresses[i]), OS_INVALID);
+    }
 }
 
 void test_validate_srcip_ipv6(void **state) {
@@ -581,10 +609,12 @@ void test_hosts_deny_rule_matches_null(void **state) {
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_get_ip_version_success_ipv4, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_get_ip_version_rejects_non_dotted_quad, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_ip_version_success_ipv6, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_ip_version_no_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_ip_version_success_invalid_ip, test_setup, test_teardown),
         cmocka_unit_test(test_validate_srcip_ipv4),
+        cmocka_unit_test(test_validate_srcip_rejects_non_dotted_quad),
         cmocka_unit_test(test_validate_srcip_ipv6),
         cmocka_unit_test(test_validate_srcip_ipv4_mapped_ipv6),
         cmocka_unit_test(test_validate_srcip_null_and_empty),

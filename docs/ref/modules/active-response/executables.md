@@ -52,7 +52,8 @@ pf's `wazuh_fwtable` table, npf's `wazuh_blacklist` table and their block rules 
 (`block-ip-lock`, `block-ip-hostsdeny-lock`) so two runs do not edit the firewall at once.
 
 **Input validation**: after the key exchange, `source.ip` must parse as a numeric IPv4 or IPv6
-address (`getaddrinfo` without name resolution), otherwise `Invalid IP address: '<value>'`.
+address (`getaddrinfo` without name resolution), otherwise `Invalid IP address: '<value>'`. An IPv4 address must
+have four decimal octets without leading zeros: `01.02.03.004` is rejected.
 
 **Logging**: `logs/active-responses.log` under the agent's installation directory.
 
@@ -132,7 +133,7 @@ The `remoteip` prefix matches the address family: `/32` for IPv4 and `/128` for 
 
   The chain then adds `[WARNING] Method=netsh Action=invalid_state`, as for any method that doesn't apply. The rules are kept in every case, so they take effect if the cause goes away before the unblock: for a stateful response the unblock at its timeout removes them; a stateless response has no unblock, so they stay, as any stateless block does.
   - Policy set through MDM (Intune Firewall CSP) is not read: only Group Policy and the local setting are.
-- **Input validation**: `source.ip` must consist only of the characters of a numeric IPv4 address, or of hex digits, `:` and `.` for IPv6, 2 to 45 characters long, so nothing else reaches the netsh command line.
+- **Input validation**: `source.ip` must be an IPv4 address with four decimal octets without leading zeros, or consist only of hex digits, `:` and `.` for IPv6, 2 to 45 characters long, so nothing else reaches the netsh command line.
 - **Permissions**: Requires Administrator privileges
 
 **Removal**:

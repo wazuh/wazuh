@@ -588,7 +588,7 @@ Debug lines need `execd.debug` for execd and `agent.debug` for agentd (`windows.
 | WARNING | `Active response key exceeds maximum size (4096). Truncating keys.` | the keys do not fit in the entry key |
 | WARNING | `(1308): Tracking the maximum of 10000 repeated offenders. New offenders get the base timeout until older entries expire.` | `repeated_offenders` is set and its table is full; at most once a minute (see [repeated_offenders](configuration.md#repeated_offenders)) |
 | INFO | `(1350): Active response disabled.` | `<disabled>yes</disabled>`; nothing is executed |
-| INFO | `Adding offenders timeout: <n> (for #<k>)` | one `repeated_offenders` value read at start |
+| INFO | `Adding offenders timeout: <n> (for #<k>)` | one `repeated_offenders` value in use, logged at start |
 | INFO | `(1314): Shutdown received. Deleting responses.` | execd is stopping and reverts every pending entry |
 | DEBUG | `Stateful AR '<name>' has timeout value of 0. AR will be treated as stateless.` | stateful with no usable `stateful_timeout` |
 | DEBUG | `Executing command '<path> <message>'` | an enable is starting |
@@ -618,9 +618,10 @@ Debug lines need `execd.debug` for execd and `agent.debug` for agentd (`windows.
   `root:wazuh` mode `0750`.
 - **Privileges**: executables inherit execd's privileges (root on Unix, the agent service's account
   on Windows).
-- **Input validation**: `block-ip` accepts only a numeric IP address (resolved with `getaddrinfo`
-  and no DNS on Unix and macOS, a character whitelist on Windows); `disable-account` accepts only a
-  valid local user name and never `root`.
+- **Input validation**: `block-ip` accepts only a numeric IP address, never resolved by DNS. An
+  IPv4 address must have four decimal octets without leading zeros; an IPv6 one is parsed with
+  `getaddrinfo` on Unix and macOS, and checked against a character whitelist on Windows.
+  `disable-account` accepts only a valid local user name and never `root`.
 - **Allowlist**: execd does not run a response whose `source.ip` is the manager, loopback, an
   unspecified address or an `<allowlist>` entry (see [Configuration](configuration.md#allowlist)).
 - **Commands**: the shipped executables accept only `enable` and `disable`, and only `continue` and
