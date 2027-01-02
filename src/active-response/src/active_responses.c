@@ -567,10 +567,10 @@ int lock(const char *lock_path, const char *lock_pid_path, const char *log_path,
 
             if (get_binary_path("pgrep", &pgrep_path) < 0) {
                 memset(log_msg, '\0', OS_MAXSTR);
-                snprintf(log_msg, OS_MAXSTR -1, "Binary '%s' not found in default paths, the full path will not be used.", pgrep_path);
+                snprintf(log_msg, OS_MAXSTR -1, "Binary 'pgrep' not found in default paths, the full path will not be used.");
                 write_debug_file(log_path, log_msg);
             }
-            char *command_ex_1[4] = { pgrep_path, "-f", (char *)proc_name, NULL };
+            char *command_ex_1[4] = { pgrep_path ? pgrep_path : "pgrep", "-f", (char *)proc_name, NULL };
 
             wfd_t *wfd = wpopenv(*command_ex_1, command_ex_1, W_BIND_STDOUT);
             if (!wfd) {
@@ -587,10 +587,10 @@ int lock(const char *lock_path, const char *lock_pid_path, const char *log_path,
 
                         if (get_binary_path("kill", &kill_path) < 0) {
                             memset(log_msg, '\0', OS_MAXSTR);
-                            snprintf(log_msg, OS_MAXSTR -1, "Binary '%s' not found in default paths, the full path will not be used.", kill_path);
+                            snprintf(log_msg, OS_MAXSTR -1, "Binary 'kill' not found in default paths, the full path will not be used.");
                             write_debug_file(log_path, log_msg);
                         }
-                        char *command_ex_2[4] = { kill_path, "-9", pid_str, NULL };
+                        char *command_ex_2[4] = { kill_path ? kill_path : "kill", "-9", pid_str, NULL };
 
                         wfd_t *wfd2 = wpopenv(*command_ex_2, command_ex_2, W_BIND_STDOUT);
                         if (!wfd2) {
@@ -627,6 +627,10 @@ int lock(const char *lock_path, const char *lock_pid_path, const char *log_path,
                     // Lock acquired (setting the pid)
                     pid_t pid = getpid();
                     pid_file = wfopen(lock_pid_path, "w");
+                    if (!pid_file) {
+                        write_debug_file(log_path, "Cannot write pid file");
+                        return OS_INVALID;
+                    }
                     fprintf(pid_file, "%d", (int)pid);
                     fclose(pid_file);
 
