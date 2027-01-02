@@ -1,0 +1,35 @@
+; Copyright (C) Wazuh Inc.
+;
+; This program is free software; you can redistribute it
+; and/or modify it under the terms of the GNU General Public
+; License (version 2) as published by the FSF - Free Software
+; Foundation.
+
+; wazuh.te and wazuh.fc in CIL, for the hosts whose libsepol rejects the binary module version
+; of wazuh.pp (see docs/dev/build-sources.md). Keep the three files in sync. To regenerate the rules:
+;   checkmodule -M -m -o wazuh.mod wazuh.te
+;   semodule_package -o wazuh.pp -m wazuh.mod -f wazuh.fc
+;   /usr/libexec/selinux/hll/pp wazuh.pp
+
+(typeattributeset cil_gen_require audisp_t)
+(typeattributeset cil_gen_require var_t)
+(typeattributeset cil_gen_require auditd_t)
+(typeattributeset cil_gen_require usr_t)
+(typeattributeset cil_gen_require auditd_etc_t)
+(allow audisp_t self (capability (dac_override)))
+(allow audisp_t usr_t (dir (remove_name add_name read write)))
+(allow audisp_t usr_t (file (getattr)))
+(allow audisp_t usr_t (sock_file (create setattr)))
+(allow audisp_t usr_t (file (open read)))
+(allow audisp_t var_t (dir (remove_name add_name read write)))
+(allow audisp_t var_t (file (getattr)))
+(allow audisp_t var_t (sock_file (create setattr unlink)))
+(allow audisp_t var_t (file (open read)))
+(allow auditd_t audisp_t (process (noatsecure siginh)))
+(allow auditd_t auditd_etc_t (lnk_file (read)))
+(allow auditd_t self (capability (dac_override dac_read_search)))
+(allow auditd_t var_t (file (getattr open read)))
+(allow auditd_t var_t (dir (remove_name add_name read write)))
+(allow auditd_t var_t (sock_file (create setattr unlink)))
+(allow auditd_t audisp_t (process (rlimitinh)))
+(filecon "/var/ossec/var/run(/.*)?" any (system_u object_r var_run_t ((s0) (s0))))

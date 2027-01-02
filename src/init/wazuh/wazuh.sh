@@ -9,8 +9,9 @@ InstallSELinuxPolicyPackage(){
     if command -v semodule > /dev/null && command -v getenforce > /dev/null; then
         if [ -f selinux/wazuh.pp ]; then
             if [ $(getenforce) != "Disabled" ]; then
-                cp selinux/wazuh.pp /tmp && semodule -i /tmp/wazuh.pp
-                rm -f /tmp/wazuh.pp
+                cp selinux/wazuh.pp selinux/wazuh.cil /tmp
+                semodule -i /tmp/wazuh.pp 2> /dev/null || semodule -i /tmp/wazuh.cil
+                rm -f /tmp/wazuh.pp /tmp/wazuh.cil
                 semodule -e wazuh
             fi
         fi

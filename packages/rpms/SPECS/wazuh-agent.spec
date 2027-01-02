@@ -499,7 +499,8 @@ else
   # Add the SELinux policy
   if command -v getenforce > /dev/null 2>&1 && command -v semodule > /dev/null 2>&1; then
     if [ $(getenforce) != "Disabled" ]; then
-      semodule -i %{_localstatedir}/var/selinux/wazuh.pp
+      # libsepol 3.12 (Fedora 45) rejects the binary module the build host produces: use the CIL one there
+      semodule -i %{_localstatedir}/var/selinux/wazuh.pp 2> /dev/null || semodule -i %{_localstatedir}/var/selinux/wazuh.cil
       semodule -e wazuh
       restorecon -R %{_localstatedir}/var/run
     fi
