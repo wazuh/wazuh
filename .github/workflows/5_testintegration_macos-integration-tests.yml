@@ -125,28 +125,28 @@ jobs:
             /<\/rootcheck>/ && in_block { in_block=0; print "    <disabled>yes</disabled>"; print; next }
             in_block { next }
             { print }
-          ' /Library/Ossec/etc/ossec.conf > /tmp/ossec.conf.fixed && sudo mv /tmp/ossec.conf.fixed /Library/Ossec/etc/ossec.conf
+          ' /Library/Ossec/etc/ossec.conf > /tmp/ossec.conf.fixed && sudo cp /tmp/ossec.conf.fixed /Library/Ossec/etc/ossec.conf
 
           sudo awk '
             /<syscheck>/ { in_block=1; print; next }
             /<\/syscheck>/ && in_block { in_block=0; print "    <disabled>yes</disabled>"; print; next }
             in_block { next }
             { print }
-          ' /Library/Ossec/etc/ossec.conf > /tmp/ossec.conf.fixed && sudo mv /tmp/ossec.conf.fixed /Library/Ossec/etc/ossec.conf
+          ' /Library/Ossec/etc/ossec.conf > /tmp/ossec.conf.fixed && sudo cp /tmp/ossec.conf.fixed /Library/Ossec/etc/ossec.conf
 
           sudo awk '
             /<sca>/ { in_block=1; next }
             /<\/sca>/ && in_block { in_block=0; next }
             in_block { next }
             { print }
-          ' /Library/Ossec/etc/ossec.conf > /tmp/ossec.conf.fixed && sudo mv /tmp/ossec.conf.fixed /Library/Ossec/etc/ossec.conf
+          ' /Library/Ossec/etc/ossec.conf > /tmp/ossec.conf.fixed && sudo cp /tmp/ossec.conf.fixed /Library/Ossec/etc/ossec.conf
 
           sudo awk '
             /<wodle name="syscollector">/ { in_block=1; print; next }
             /<\/wodle>/ && in_block { in_block=0; print "    <disabled>yes</disabled>"; print; next }
             in_block { next }
             { print }
-          ' /Library/Ossec/etc/ossec.conf > /tmp/ossec.conf.fixed && sudo mv /tmp/ossec.conf.fixed /Library/Ossec/etc/ossec.conf
+          ' /Library/Ossec/etc/ossec.conf > /tmp/ossec.conf.fixed && sudo cp /tmp/ossec.conf.fixed /Library/Ossec/etc/ossec.conf
 
       - name: Download and install integration tests framework
         run: |

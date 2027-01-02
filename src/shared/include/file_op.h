@@ -25,6 +25,8 @@
 #ifdef WIN32
 #include <winsock2.h>
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #ifdef __MACH__
@@ -1029,4 +1031,19 @@ int w_uncompress_bz2_gz_file(const char * path, const char * dest);
  * @return Pointer to the Wazuh installation path on success
  */
 char *w_homedir(char *arg);
+
+#if defined(CLIENT) && !defined(WIN32)
+/**
+ * @brief Whether root owns a file the root daemons trust
+ *
+ * The unit tests write their files as whoever runs them, so that user is accepted there too.
+ */
+static inline bool w_is_root_owned(const struct stat * st) {
+#ifdef WAZUH_UNIT_TESTING
+    return st->st_uid == 0 || st->st_uid == geteuid();
+#else
+    return st->st_uid == 0;
+#endif
+}
+#endif
 #endif /* FILE_OP_H */

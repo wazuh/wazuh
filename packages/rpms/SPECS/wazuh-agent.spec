@@ -328,21 +328,24 @@ if [ $1 = 2 ]; then
     cp -rp %{_localstatedir}/queue/ossec %{_localstatedir}/queue/sockets
   fi
 fi
+
+# active-responses.log belongs to root: active responses append to it as root, which
+# fs.protected_regular=2 refuses in the sticky logs/ unless the file belongs to the directory's owner.
+# The wazuh account could leave a link or a FIFO at the log's name: touch, chown and chmod follow a
+# link as root, and opening a FIFO blocks rpm. The name is never opened. A regular file with a single
+# link only gets chown -h; anything else is replaced by an empty log built in packages_files/ (root
+# only) and renamed over it.
+AR_LOG=%{_localstatedir}/logs/active-responses.log
+if [ -f ${AR_LOG} ] && [ ! -L ${AR_LOG} ] && [ "$(stat -c %%h ${AR_LOG})" = 1 ]; then
+  chown -h root:wazuh ${AR_LOG} 2> /dev/null || true
+else
+  AR_LOG_STAGE=%{_localstatedir}/packages_files/active-responses.log
+  { : > ${AR_LOG_STAGE} && chown root:wazuh ${AR_LOG_STAGE} && chmod 0660 ${AR_LOG_STAGE} \
+      && mv -fT ${AR_LOG_STAGE} ${AR_LOG}; } || echo "WARNING: could not create ${AR_LOG}." >&2
+fi
+
 # If the package is being installed
 if [ $1 = 1 ]; then
-
-  # logs/ belongs to wazuh, which could leave a link or a FIFO at the log's name: touch, chown and
-  # chmod follow a link as root, and opening a FIFO blocks rpm. The name is never opened. A regular
-  # file only gets chown -h; anything else is replaced by an empty log built in packages_files/
-  # (root only) and renamed over it.
-  AR_LOG=%{_localstatedir}/logs/active-responses.log
-  if [ -f ${AR_LOG} ] && [ ! -L ${AR_LOG} ]; then
-    chown -h wazuh:wazuh ${AR_LOG} 2> /dev/null || true
-  else
-    AR_LOG_STAGE=%{_localstatedir}/packages_files/active-responses.log
-    { : > ${AR_LOG_STAGE} && chown wazuh:wazuh ${AR_LOG_STAGE} && chmod 0660 ${AR_LOG_STAGE} \
-        && mv -fT ${AR_LOG_STAGE} ${AR_LOG}; } || echo "WARNING: could not create ${AR_LOG}." >&2
-  fi
 
   . %{_localstatedir}/packages_files/agent_installation_scripts/src/init/dist-detect.sh
 
@@ -506,13 +509,15 @@ else
   fi
 fi
 
-# Restore ossec.conf permissions after upgrading. etc/ belongs to wazuh, so ossec.conf may be a link
-# it planted, and chmod has no -h: the mode is set on a copy taken without following links, in a
-# directory only root can enter, which is then renamed back over the file.
+# Restore ossec.conf owner and permissions after upgrading: the daemons refuse it unless root owns it.
+# etc/ belongs to wazuh, so ossec.conf may be a link it planted, and chmod has no -h: both are set on a
+# copy taken without following links, in a directory only root can enter, which is then renamed back
+# over the file.
 if [ -f %{_localstatedir}/etc/ossec.conf ] && CONF_STAGE=$(mktemp -d %{_localstatedir}/.ossec-conf.XXXXXX); then
   if cp -pP %{_localstatedir}/etc/ossec.conf ${CONF_STAGE}/ossec.conf && [ -f ${CONF_STAGE}/ossec.conf ] \
       && [ ! -L ${CONF_STAGE}/ossec.conf ]; then
-    chmod 0640 ${CONF_STAGE}/ossec.conf && mv -fT ${CONF_STAGE}/ossec.conf %{_localstatedir}/etc/ossec.conf
+    chown root:wazuh ${CONF_STAGE}/ossec.conf && chmod 0640 ${CONF_STAGE}/ossec.conf \
+        && mv -fT ${CONF_STAGE}/ossec.conf %{_localstatedir}/etc/ossec.conf
   fi
   rm -rf ${CONF_STAGE}
 fi
@@ -867,10 +872,10 @@ rm -fr %{buildroot}
 %dir %attr(770, root, wazuh) %{_localstatedir}/etc/shared
 %dir %attr(750, root, wazuh) %{_localstatedir}/lib
 %attr(750, root, wazuh) %{_localstatedir}/lib/*
-%dir %attr(770, wazuh, wazuh) %{_localstatedir}/logs
-%attr(660, wazuh, wazuh) %ghost %{_localstatedir}/logs/active-responses.log
-%attr(660, root, wazuh) %ghost %{_localstatedir}/logs/ossec.log
-%attr(660, root, wazuh) %ghost %{_localstatedir}/logs/ossec.json
+%dir %attr(1770, root, wazuh) %{_localstatedir}/logs
+%attr(660, root, wazuh) %ghost %{_localstatedir}/logs/active-responses.log
+%attr(660, wazuh, wazuh) %ghost %{_localstatedir}/logs/ossec.log
+%attr(660, wazuh, wazuh) %ghost %{_localstatedir}/logs/ossec.json
 %dir %attr(750, wazuh, wazuh) %{_localstatedir}/logs/wazuh
 %dir %attr(750, root, root) %config(missingok) %{_localstatedir}/packages_files
 %dir %attr(750, root, root) %config(missingok) %{_localstatedir}/packages_files/agent_installation_scripts
@@ -890,7 +895,7 @@ rm -fr %{buildroot}
 # post-install script deleted, so an upgrade would not find it.
 %attr(750, root, root) %{_localstatedir}/packages_files/agent_installation_scripts/src/init/register_configure_agent.sh
 %dir %attr(750, root, wazuh) %{_localstatedir}/queue
-%dir %attr(770, wazuh, wazuh) %{_localstatedir}/queue/sockets
+%dir %attr(1770, root, wazuh) %{_localstatedir}/queue/sockets
 %dir %attr(750, wazuh, wazuh) %{_localstatedir}/queue/diff
 %dir %attr(750, wazuh, wazuh) %{_localstatedir}/queue/fim
 %dir %attr(750, wazuh, wazuh) %{_localstatedir}/queue/fim/db
@@ -966,7 +971,7 @@ rm -fr %{buildroot}
 %dir %attr(750, root, wazuh) %{_localstatedir}/var
 %dir %attr(750, root, wazuh) %{_localstatedir}/var/audit
 %dir %attr(770, root, wazuh) %{_localstatedir}/var/incoming
-%dir %attr(770, root, wazuh) %{_localstatedir}/var/run
+%dir %attr(1770, root, wazuh) %{_localstatedir}/var/run
 %dir %attr(770, root, wazuh) %{_localstatedir}/var/selinux
 %attr(640, root, wazuh) %{_localstatedir}/var/selinux/*
 %dir %attr(750, root, wazuh) %{_localstatedir}/var/upgrade

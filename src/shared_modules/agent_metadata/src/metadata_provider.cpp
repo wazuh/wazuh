@@ -445,7 +445,20 @@ namespace
                 // exactly what an SELinux policy denies once the child transitions into a
                 // restricted domain (e.g. passwd_t), producing a false-positive AVC even though
                 // the child never touches the file (issue #38813).
-                m_shm_fd = open(SHM_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+                // O_CREAT only when the file is missing: agentd may own it, and fs.protected_regular=2
+                // refuses O_CREAT to root on another user's file in the sticky var/run.
+                m_shm_fd = open(SHM_PATH, O_RDWR | O_CLOEXEC);
+
+                if (m_shm_fd == -1 && errno == ENOENT)
+                {
+                    m_shm_fd = open(SHM_PATH, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+
+                    if (m_shm_fd == -1 && errno == EEXIST)
+                    {
+                        // Created by another daemon in between.
+                        m_shm_fd = open(SHM_PATH, O_RDWR | O_CLOEXEC);
+                    }
+                }
 
                 if (m_shm_fd == -1 && errno == EACCES)
                 {

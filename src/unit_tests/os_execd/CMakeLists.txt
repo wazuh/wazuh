@@ -50,7 +50,7 @@ else()
                              -Wl,--wrap,wpopenv -Wl,--wrap,wpclose -Wl,--wrap,fwrite \
                              -Wl,--wrap,fopen -Wl,--wrap,fclose -Wl,--wrap,fflush -Wl,--wrap,fgets -Wl,--wrap,fread -Wl,--wrap,fseek \
                              -Wl,--wrap,remove -Wl,--wrap,fgetpos -Wl,--wrap=fgetc -Wl,--wrap,fwrite \
-                             -Wl,--wrap,fprintf -Wl,--wrap,popen ${DEBUG_OP_WRAPPERS}")
+                             -Wl,--wrap,fprintf -Wl,--wrap,popen -Wl,--wrap,config_owner_allowed ${DEBUG_OP_WRAPPERS}")
 
     # The local request listener, in its own binary so that wrapping close and accept does not
     # reach the other execd tests.

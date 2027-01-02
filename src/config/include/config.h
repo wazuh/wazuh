@@ -11,6 +11,8 @@
 #ifndef HCONFIG_H
 #define HCONFIG_H
 
+#include <stdbool.h>
+
 #define CSYSCHECK     0000000004
 #define CROOTCHECK    0000000010
 #define CLOCALFILE    0000000040
@@ -36,6 +38,9 @@
 
 /* Main function to read the config */
 int ReadConfig(int modules, const char *cfgfile, void *d1, void *d2);
+/* Whether a daemon may load its local configuration file: on a UNIX agent, only one that root owns.
+ * Logs an error when it is refused. */
+bool config_owner_allowed(const char *cfgfile);
 void PrintErrorAcordingToModules(int modules, const char *cfgfile);
 
 #ifndef CLIENT

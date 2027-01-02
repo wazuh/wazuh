@@ -1221,6 +1221,12 @@ static int teardown_allowlist(void **state) {
     return 0;
 }
 
+static bool config_refused = false;
+
+bool __wrap_config_owner_allowed(const char *cfgfile) {
+    return !config_refused;
+}
+
 static int load_config(const char *xml) {
     char path[] = "/tmp/test_execd_XXXXXX";
     int fd = mkstemp(path);
@@ -1278,6 +1284,18 @@ static void test_ExecdConfig_allowlist_invalid(void **state) {
         assert_int_equal(load_config(xml), -1);
         free_allowlist();
     }
+}
+
+static void test_ExecdConfig_refused_file(void **state) {
+    config_refused = true;
+    int ret = load_config("<ossec_config><active-response><disabled>yes</disabled>"
+                          "<allowlist>10.1.0.0/16</allowlist></active-response></ossec_config>");
+    config_refused = false;
+
+    // Nothing in a refused file is applied.
+    assert_int_equal(ret, -1);
+    assert_int_equal(is_disabled, 0);
+    assert_null(ar_allowlist);
 }
 
 static void test_ExecdStart_allowlisted_source(void **state) {
@@ -1612,6 +1630,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_ExecdStart_long_ar_keys, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdConfig_allowlist, setup_allowlist, teardown_allowlist),
         cmocka_unit_test_setup_teardown(test_ExecdConfig_allowlist_invalid, setup_allowlist, teardown_allowlist),
+        cmocka_unit_test_setup_teardown(test_ExecdConfig_refused_file, setup_allowlist, teardown_allowlist),
         cmocka_unit_test_setup_teardown(test_ExecdStart_allowlisted_source, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ar_manager_kept_when_resolution_fails, setup_allowlist, teardown_allowlist),
         cmocka_unit_test_setup_teardown(test_ar_manager_resolution_rate_limited, setup_allowlist, teardown_allowlist),
