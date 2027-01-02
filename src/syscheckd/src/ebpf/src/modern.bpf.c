@@ -22,7 +22,8 @@
 
 /* These define general path extraction and buffer limits. */
 #define LIMIT_PATH_SIZE(x)              ((x) & (MAX_PATH_LEN - 1))
-#define MAX_PATH_COMPONENTS             320
+/* FIM allows 320 levels, but above 228 the loop exit jump overflows 16 bits with bpf_jit_harden=2. */
+#define MAX_PATH_COMPONENTS             216
 
 #define MAX_PERCPU_ARRAY_SIZE           (1 << 15)
 #define HALF_PERCPU_ARRAY_SIZE          (MAX_PERCPU_ARRAY_SIZE >> 1)

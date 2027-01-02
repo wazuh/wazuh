@@ -524,6 +524,8 @@ Configures who-data monitoring options. When a directory is monitored with `whod
 
 Who-data falls back on its own: if the eBPF health check fails, FIM logs `(6959): The eBPF healthcheck has failed. Switching all whodata eBPF configuration to audit.` and uses `audit`; if the Audit who-data engine cannot start, FIM logs `(6913): Who-data engine could not start. Switching who-data to real-time.` and monitors those directories in real time. Any other element inside `<whodata>` is a configuration error.
 
+With `ebpf`, who-data events of files more than 216 levels below `/` may be lost, even if `recursion_level` allows that depth.
+
 ---
 
 ### windows_audit_interval (Windows only)
