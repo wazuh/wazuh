@@ -1362,6 +1362,7 @@ InstallCommon()
     ${INSTALL} -d -m 0770 -o root -g ${WAZUH_GROUP} ${INSTALLDIR}/var/selinux
     if [ -f selinux/wazuh.pp ]; then
       ${INSTALL} -m 0640 -o root -g ${WAZUH_GROUP} selinux/wazuh.pp ${INSTALLDIR}/var/selinux/
+      ${INSTALL} -m 0640 -o root -g ${WAZUH_GROUP} selinux/wazuh.cil ${INSTALLDIR}/var/selinux/
       InstallSELinuxPolicyPackage
     fi
   fi

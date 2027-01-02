@@ -206,7 +206,8 @@ case "$1" in
     # Check if SELinux is installed and enabled
     if command -v getenforce > /dev/null 2>&1 && command -v semodule > /dev/null 2>&1; then
         if [ $(getenforce) !=  "Disabled" ]; then
-            semodule -i ${DIR}/var/selinux/wazuh.pp
+            # Recent libsepol versions reject the binary module the build host produces: use the CIL one there
+            semodule -i ${DIR}/var/selinux/wazuh.pp 2> /dev/null || semodule -i ${DIR}/var/selinux/wazuh.cil
             semodule -e wazuh
         fi
     fi

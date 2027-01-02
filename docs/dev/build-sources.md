@@ -58,7 +58,7 @@ Less common `src/Makefile` variables:
 - `USE_INOTIFY=yes` (it also accepts `auto`) enables inotify (`INOTIFY_ENABLED`). It is already on for every Linux build, so it only matters elsewhere; ignored for `winagent`.
 - `USE_AUDIT=yes` enables the Linux audit code (`ENABLE_AUDIT`, linking libaudit). The Linux agent turns it on by itself; the manager does not need it. Ignored for `winagent`.
 - `USE_BIG_ENDIAN=yes` builds for a big-endian host (`OS_BIG_ENDIAN`).
-- `USE_SELINUX=yes` builds the agent's SELinux policy module; it is on by default when `checkmodule` and `semodule_package` are installed, and always off for the manager.
+- `USE_SELINUX=yes` builds the agent's SELinux policy module; it is on by default when `checkmodule` and `semodule_package` are installed, and always off for the manager. The module format depends on the `checkmodule` of the build host: CentOS 6 writes version 10, which libsepol 3.12 no longer reads. The agent also installs `src/selinux/wazuh.cil`, the same policy in CIL, and loads it when `wazuh.pp` is rejected: change both together.
 - `HTTP_REQUEST_BRANCH=<branch, tag or commit>` is the `wazuh-http-request` ref that `make deps` downloads when the `shared_modules/http-request` submodule is not checked out (the default is a pinned commit). It has no effect once the directory holds sources.
 - `WAZUH_USER` and `WAZUH_GROUP` (default `wazuh-manager` for the manager, `wazuh` for the agents) are only printed by `make settings`, and `WAZUH_GROUP` owns the embedded Python that the `wpython` goal installs. They do not change the user and group of an installation: `install.sh` and the packages hard-code them.
 
