@@ -190,13 +190,16 @@ size_t wcom_uncompress(const char * source, const char * target, char ** output)
     if (length < 0) {
         merror("At WCOM uncompress: Unable to read '%s'", final_source);
         os_strdup("err Unable to read source", *output);
+        fclose(ftarget);
+    } else if (fclose(ftarget) != 0) {
+        merror("At WCOM uncompress: Unable to write '%s'", final_target);
+        os_strdup("err Unable to write target", *output);
     } else {
         unlink(final_source);
         os_strdup("ok ", *output);
     }
 
     gzclose(fsource);
-    fclose(ftarget);
     return strlen(*output);
 }
 
