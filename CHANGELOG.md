@@ -81,6 +81,7 @@
 | [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting unexpanded home paths for Windows service accounts. |
 | [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting no account status for Windows users. |
 | [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting values it does not collect as `0` or `-1` instead of null. |
+| [#9164](https://github.com/wazuh/wazuh/issues/9164) | Fixed missing account names in forwarded Windows Security events by resolving `MemberSid` when `MemberName` is empty or `-`. |
 
 ## Prior versions
 
