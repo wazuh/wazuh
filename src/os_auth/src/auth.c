@@ -680,7 +680,12 @@ w_err_t w_auth_parse_data(const char* buf,
         if (!seen_version && strncmp(buf, " V:", 3) == 0) {
             char version[OS_BUFFER_SIZE+1] = {0};
             seen_version = true;
-            sscanf(buf," V:\'%2048[^\']\"",version);
+            if (buf[3] != '\'') {
+                w_auth_log_client_rejection(false, "Unterminated version field");
+                snprintf(response, OS_SIZE_2048, "ERROR: Unterminated version field");
+                return OS_INVALID;
+            }
+            sscanf(buf," V:\'%2048[^\']\'",version);
 
             /* Validate the version */
             if (buf[strlen(version) + 4] != '\'') {
@@ -708,7 +713,12 @@ w_err_t w_auth_parse_data(const char* buf,
             /* Check for valid centralized group */
             char tmp_groups[OS_SIZE_65536+1] = {0};
             seen_groups = true;
-            sscanf(buf," G:\'%65536[^\']\"",tmp_groups);
+            if (buf[3] != '\'') {
+                w_auth_log_client_rejection(false, "Unterminated group field");
+                snprintf(response, OS_SIZE_2048, "ERROR: Unterminated group field");
+                return OS_INVALID;
+            }
+            sscanf(buf," G:\'%65536[^\']\'",tmp_groups);
 
             /* Validate the group name */
             if (buf[strlen(tmp_groups) + 4] != '\'') {
@@ -737,7 +747,12 @@ w_err_t w_auth_parse_data(const char* buf,
             char client_source_ip[IPSIZE + 1] = {0};
             char format[15];
             seen_ip = true;
-            sprintf(format, " IP:\'%%%d[^\' ]\"", IPSIZE);
+            if (buf[4] != '\'') {
+                w_auth_log_client_rejection(false, "Unterminated IP field");
+                snprintf(response, OS_SIZE_2048, "ERROR: Unterminated IP field");
+                return OS_INVALID;
+            }
+            sprintf(format, " IP:\'%%%d[^\' ]\'", IPSIZE);
             sscanf(buf, format, client_source_ip);
 
             if (buf[strlen(client_source_ip) + 5] != '\'') {
@@ -766,8 +781,13 @@ w_err_t w_auth_parse_data(const char* buf,
             /* Check for key hash when the agent already has one*/
             char format[15] = {0};
             seen_key = true;
+            if (buf[3] != '\'') {
+                w_auth_log_client_rejection(false, "Unterminated key field");
+                snprintf(response, OS_SIZE_2048, "ERROR: Unterminated key field");
+                return OS_INVALID;
+            }
             os_calloc(1, sizeof(os_sha1), *key_hash);
-            sprintf(format, " K:\'%%%ld[^\']\"", sizeof(os_sha1) - 1);
+            sprintf(format, " K:\'%%%ld[^\']\'", sizeof(os_sha1) - 1);
             sscanf(buf, format, *key_hash);
 
             if (buf[strlen(*key_hash) + 4] != '\'') {
