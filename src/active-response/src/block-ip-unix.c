@@ -668,7 +668,9 @@ firewall_result_t try_hostsdeny(const char *srcip, int action, int ip_version, c
         }
 
         fclose(host_deny_fp);
-        fclose(temp_host_deny_fp);
+        if (fclose(temp_host_deny_fp) != 0) {
+            write_fail = true;
+        }
 
         // Replace the original file only when an entry was actually removed, to
         // avoid changing its inode and mode on every expiring block.
